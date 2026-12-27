@@ -164,11 +164,43 @@ def _validate_reopen(schema, content, item, request):
         raise ProjectError("ACTIVE_ITEM_NOT_CANDIDATE", 4)
 
 
+def _registration_defaults(schema):
+    # GitHub's standard workflow may populate Todo as soon as a fresh item
+    # is registered. All other tracked writable fields must start blank.
+    return {"status": (None, schema.fields["status"].options["todo"]),
+            "category": (None,), "action": (None,), "next_step": (None,)}
+
+
+def _validate_new_registration(schema, request, desired, expected):
+    """An absent row is not a stale existing row or an uncertain retry."""
+    if request.expected_item_revision is not None:
+        raise ProjectError("STALE_PROJECT_ITEM_REVISION", 4)
+    if request.retry_partial:
+        # Recovery can update an item confirmed to exist, never recreate an
+        # absent item (e.g. after a manual removal).
+        raise ProjectError("PARTIAL_RETRY_ITEM_MISSING", 4)
+    if request.resolved_action is not None:
+        # Absence supplies no existing action that could have been resolved.
+        raise ProjectError("NEW_REGISTRATION_RESOLUTION_INVALID", 4)
+    defaults = _registration_defaults(schema)
+    if any(value not in defaults[key] for key, value in expected.items()):
+        raise ProjectError("NEW_REGISTRATION_EXPECTATION_INVALID", 4)
+    if desired.get("action") is not None and desired.get("next_step") is None:
+        raise ProjectError("OWNER_ACTION_REQUIRES_NEXT_STEP", 4)
+
+
 def _check_expected(config, schema, request, content, item, desired, expected,
                     *, newly_registered=False):
     actual = item.values
     changed = {key: value for key, value in desired.items() if actual[key] != value}
     action = actual["action"]
+    if newly_registered:
+        # Validate before the no-op shortcut as well. An intervening
+        # custom workflow or manual edit is not the fresh default state,
+        # even if it has set all desired fields to the proposed values.
+        defaults = _registration_defaults(schema)
+        if any(actual[key] not in values for key, values in defaults.items()):
+            raise ProjectError("NEW_ITEM_CHANGED", 4)
     _validate_reopen(schema, content, item, request)
     # Never replace or clear a different outstanding action without specific
     # resolution. An unchanged action is not evidence that its work is done.
@@ -205,14 +237,7 @@ def _check_expected(config, schema, request, content, item, desired, expected,
     # intended values; mismatches and unknown manual values fail closed.
     if not changed:
         return changed
-    if newly_registered:
-        # GitHub standard workflow may fill Todo on add. Other automatic or
-        # manual changes are not silently overwritten. No target write ever.
-        defaults = {"status": (None, schema.fields["status"].options["todo"]),
-                    "category": (None,), "action": (None,), "next_step": (None,)}
-        if any(actual[key] not in defaults[key] for key in defaults):
-            raise ProjectError("NEW_ITEM_CHANGED", 4)
-    else:
+    if not newly_registered:
         # Dry-run is an executable plan, not an incomplete diagnostic.
         if any(key not in expected for key in desired):
             raise ProjectError("EXPECTED_FIELDS_REQUIRED", 2)
@@ -254,8 +279,6 @@ def execute(api, request):
     # reports plan but never calls add, write, or clear.
     if registered is None and registration_category is None:
         raise ProjectError("NOT_REGISTERED_EXPLICIT_SELECTION_REQUIRED", 4)
-    if registered is None and request.expected_item_revision is not None:
-        raise ProjectError("STALE_PROJECT_ITEM_REVISION", 4)
     mutations = 0
     attempted = False
 
@@ -267,14 +290,16 @@ def execute(api, request):
 
     try:
         if registered is None:
-            # Prevalidate intended action and next-step before any add.
-            if desired.get("action") is not None and desired.get("next_step") is None:
-                raise ProjectError("OWNER_ACTION_REQUIRES_NEXT_STEP", 4)
+            # Every request-derived registration precondition is evaluated
+            # identically for a preview and a write, before attempting add.
+            _validate_new_registration(schema, request, desired, expected)
+            api.require_fresh_registration(schema, content)
             if not request.apply:
                 return Result("DRY_RUN_REGISTRATION")
             check_context()
             if api.find(schema, content) is not None:
                 raise ProjectError("REGISTRATION_CHANGED", 4)
+            api.require_fresh_registration(schema, content)
             attempted = True
             new_id = api.add(schema, content)
             mutations += 1

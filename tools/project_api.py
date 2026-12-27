@@ -276,11 +276,11 @@ class Item:
 
 CONTENT_FRAGMENT = """
 __typename
-... on Issue { id number updatedAt state stateReason parent { id repository {nameWithOwner isPrivate} }
+... on Issue { id number updatedAt issueState:state stateReason parent { id repository {nameWithOwner isPrivate} }
   subIssuesSummary { total completed }
   timelineItems(last:1,itemTypes:[REOPENED_EVENT]) { nodes {... on ReopenedEvent {createdAt}} }
   repository { nameWithOwner isPrivate } }
-... on PullRequest { id number updatedAt state merged
+... on PullRequest { id number updatedAt prState:state merged
   timelineItems(last:1,itemTypes:[REOPENED_EVENT]) { nodes {... on ReopenedEvent {createdAt}} }
   repository { nameWithOwner isPrivate } }
 """
@@ -402,7 +402,7 @@ class ProjectAPI:
         number = _get(raw, "number")
         if type(number) is not int or not 0 < number <= 2**31 - 1:
             raise ProjectError("API_RESPONSE_INVALID")
-        state = _get(raw, "state")
+        state = _get(raw, "issueState" if kind == "issue" else "prState")
         if state not in (("OPEN", "CLOSED") if kind == "issue" else ("OPEN", "CLOSED", "MERGED")):
             raise ProjectError("API_RESPONSE_INVALID")
         reason = parent_content_id = None

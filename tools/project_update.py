@@ -73,12 +73,14 @@ def _validate(config, request):
     )
     if any(value is not None and value not in codes for value, codes in allowed):
         raise ProjectError("INPUT_INVALID", 2)
-    if request.apply and request.expected_revision is None:
+    if request.expected_revision is None:
         raise ProjectError("EXPECTED_REVISION_REQUIRED", 2)
-    if request.expected_revision is not None:
-        _timestamp(request.expected_revision)
+    _timestamp(request.expected_revision)
     if request.expected_item_revision is not None:
         _timestamp(request.expected_item_revision)
+    if (request.event in OWNER_ACTIONS
+            and request.next_step_code not in (None, request.event)):
+        raise ProjectError("OWNER_ACTION_NEXT_STEP_MISMATCH", 2)
     if request.event == "complete" and request.next_step_code not in (None, "clear"):
         raise ProjectError("COMPLETE_NEXT_STEP_MUST_CLEAR", 2)
     if request.event == "reopen" and (request.register != "none"
@@ -191,6 +193,13 @@ def _check_expected(config, schema, request, content, item, desired, expected,
     if final_action is not None and (final_next is None or
                                      "action" in changed and request.next_step_code is None):
         raise ProjectError("OWNER_ACTION_REQUIRES_NEXT_STEP", 4)
+    # An unchanged manually edited next step may be preserved. But known,
+    # contradictory template guidance must not be accepted as a valid plan.
+    if final_action is not None and final_next in config.next_steps.values():
+        matching = next((code for code, option in schema.fields["action"].options.items()
+                         if option == final_action), None)
+        if matching is None or final_next != config.next_steps[matching]:
+            raise ProjectError("OWNER_ACTION_NEXT_STEP_MISMATCH", 4)
     # A fully desired state is read-only/idempotent. For partially applied
     # mutations, only explicit retry mode accepts a mixture of original and
     # intended values; mismatches and unknown manual values fail closed.
@@ -203,7 +212,8 @@ def _check_expected(config, schema, request, content, item, desired, expected,
                     "category": (None,), "action": (None,), "next_step": (None,)}
         if any(actual[key] not in defaults[key] for key in defaults):
             raise ProjectError("NEW_ITEM_CHANGED", 4)
-    elif request.apply:
+    else:
+        # Dry-run is an executable plan, not an incomplete diagnostic.
         if any(key not in expected for key in desired):
             raise ProjectError("EXPECTED_FIELDS_REQUIRED", 2)
         # Validate provided expectations even for preserved fields.
@@ -213,11 +223,6 @@ def _check_expected(config, schema, request, content, item, desired, expected,
             if request.retry_partial and key in desired and actual[key] == desired[key]:
                 continue
             raise ProjectError("STALE_PROJECT_FIELDS", 4)
-    else:
-        for key, value in expected.items():
-            if actual[key] != value and not (request.retry_partial and key in desired
-                                             and actual[key] == desired[key]):
-                raise ProjectError("STALE_PROJECT_FIELDS", 4)
     return changed
 
 

@@ -479,6 +479,16 @@ class Ledger:
 
     def _append(self, snapshot, record):
         require(record.path not in snapshot.blobs, "LEDGER_DUPLICATE_RECORD")
+        # MAX_HISTORY excludes the empty anchor. Every record adds exactly
+        # one commit; a new started record must also leave room for its
+        # eventual terminal (including owner-authorized abandonment).
+        # Check the same verified snapshot used as the CAS parent before
+        # creating even dangling Git objects. Competing valid writers
+        # cannot consume the reservation: the orphan hold blocks new
+        # claims/stale receipts, and non-force advance rejects stale parents.
+        needed = 2 if record.state == "started" else 1
+        require(len(snapshot.ancestry) - 1 + needed <= MAX_HISTORY,
+                "LEDGER_CAPACITY_INSUFFICIENT")
         tree = _sha(self.api.create_tree(snapshot.tree, record.path, record.encode()))
         commit = _sha(self.api.create_commit(snapshot.head, tree))
         # A different writer's child commit is not an ancestor of ours.

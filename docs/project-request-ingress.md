@@ -34,6 +34,11 @@ R7ではfresh runnerの全履歴を固定private repo/branchからread-only Git 
 
 確定済み要求の再走査は検証済みreceiptを先に照合し、同じID/digest/target/order/modeなら公開コメントの全ページ再取得を繰り返さない。digest/metadata違いは拒否。新規候補だけを再検証し、**1 wake最大3件のfresh attempts**（既確定replayはカウントしない）で未claimの残りを次回catch-upに残す。完了していない要求を成功扱いせず、24時間の受付期限内に処理できなければ再確認して新規要求を作る。burst・他wake・レート制限・schedule欠落を完全に回避する保証はない。100ページの受付上限、台帳最大履歴、API/権限/レート/時間超過はfail closed。台帳の切詰め/削除、自動rotation、blind retryなし。詳細なモック前後比較と運用見積りは[R7性能検証](project-request-performance.md)を参照。
 
+**R8 容量の事前確保:** 台帳の固定上限は空anchorを除く10,000 commit（要求件数ではない）。新規claimは `started` と将来の `terminal`（通常完了・失敗・preview・owner承認済みabandonのいずれか）の計2 commitを予約できる場合に限る。古い順序の拒否receiptは1 commit。各appendは同じ検証済みCAS親で、tree/commit/ref作成より前に必要容量を確認する。残り1なら新規claim不可、既存orphanのterminalまたはstale receiptには使用可能（orphanがある場合はstaleも不可）。残り0では新規appendは全て不可だが、検証済み履歴の読取・確定済みreplay照合は可能。容量不足でProject APIへ進まず、Git writeも行わない。競合で古い十分な容量の親から未参照Git objectが作られ得るが、non-force CASでref更新に失敗しProjectは実行しない。再走査は最新親で再判定し、blind retryしない。
+
+上限接近時はownerがprivateな読取でanchor以降のcommit数・未確定receiptを確認し、受付量と残容量を管理すること。遅くとも残り2件分のcommit容量を切る前に新規applyを停止し、orphanがあれば承認済み回復を優先する。上限に達した旧実装由来のorphanは読取可能だがterminalを追加できないため、新規処理を停止して別途設計レビューする。上限値の変更、履歴削除・初期化・自動rotation・generation切替はR8の対象外。世代跨ぎのreplay/order fenceを維持する別設計が必要であり、旧台帳をそのまま捨てない。公開ログは従来の中立的な失敗文のみ。容量不足が疑われる場合もprivate台帳をownerが確認する。
+
+
 ## 同じ項目の要求順序（R6）
 
 同じcanonical targetに対して認証済みのコメント作成UTC時刻、同値の場合は数値comment IDの昇順を要求順序とする。承認の時刻・scanで発見した順・workflow runの順、公開Issue/PRのupdatedAtや人間が戻したフィールド値そのものを要求順序として使わない。

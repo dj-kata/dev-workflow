@@ -174,7 +174,7 @@ class ProjectWorkflowTests(unittest.TestCase):
         self.assertNotIn("pull_request_target:", text)
         self.assertNotIn("${{ inputs.", text)
         self.assertNotIn("${{ github.event.inputs.", text)
-        self.assertIn("concurrency:\n  group: project-automation\n  cancel-in-progress: false", text)
+        self.assertIn("concurrency:\n  group: project-automation\n  cancel-in-progress: false\n  queue: max", text)
         before, gated = text.split("\n  update:\n", 1)
         self.assertNotIn("PROJECT_TOKEN", before)
         self.assertNotIn("environment: project-automation", before)

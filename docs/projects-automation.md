@@ -97,7 +97,7 @@ gh workflow run project-update.yml \
 
 ### GitHub REST
 
-[Create a workflow dispatch event](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) を使う。管理元のActions writeを持つfine-grained PAT/GitHub Appトークンなど、起動用資格情報で `POST /repos/dj-kata/dev-workflow/actions/workflows/project-update.yml/dispatches` のJSON `ref=main` と上記の公開安全な入力を送る。Project PATはこの呼出しに用いない。起動先の実行IDを取得・特定し、成功/失敗/スキップ/取消を区別して確認する。起動要求が受け付けられただけでは反映成功と報告しない。実行IDを一意に特定できない場合は未確認とし、Projectや本人確認に委ねる。
+[Create a workflow dispatch event](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) を使う。管理元のActions writeを持つfine-grained PAT/GitHub Appトークンなど、起動用資格情報で `POST /repos/dj-kata/dev-workflow/actions/workflows/project-update.yml/dispatches` のJSON `ref=main` と上記の公開安全な入力を送る。Project PATはこの呼出しに用いない。最新REST仕様（API version 2026-03-10）は成功時のrun ID/URL応答を提供する。使用中のAPI版でrun IDが返ることを確認し、古い204応答などで一意に特定できなければ未確認とする。起動要求が受け付けられただけでは反映成功と報告しない。対応run ID、公開安全な要求コード、期待revisionを保持し、完了状態とguard付きjobの実行を確認する。dry-run成功は書込み完了ではない。
 
 現時点のDotの連携ではPrivate Project読取・新規dispatch起動は未対応、Actions実行結果の取得は可能。Codex/他の環境では `gh auth status` と管理元へのActions write権限を別途確認する。Project PATをエージェントへ渡して解消しない。
 
@@ -112,8 +112,16 @@ gh workflow run project-update.yml \
 - main・管理元の固定repository・承認された実行者のみ、初期無効、実行環境を固定、`permissions: contents: read`、公式Actionの固定SHA、checkoutの資格情報を残さない。外部PR/任意ref/公開コメントから実行しない。
 - 許可リポジトリは管理元とsdvx_helperの公開項目から限定開始。リポジトリ、Issue/PR種別、番号、操作・短文コード、公開revisionなどを検証。値をshellへ埋め込まない。
 - publicのrun-nameは固定、子CLIの標準出力・標準エラーは破棄、成功/失敗の汎用メッセージだけを返す。Private情報を含み得る件数、diff、ID、APIエラー詳細やトークンをログ、summary、artifactに出さない。詳細検査は本人のPrivate環境で行う。
-- 共通のconcurrency groupで同時ランを制限し、進行中ランを取り消さない。ただしGitHub Actionsはpending要求を置き換え得るため全件履歴・FIFOを保証しない。Projectの手動変更や標準Workflowは別経路にあり、完了後の再取得・楽観照合が必要。先行ランの終了・結果を確認してから次を要求する。
+- 共通の固定concurrency group `project-automation`（管理元repo内で共通）、`queue: max` / `cancel-in-progress: false` で更新と巡回を直列化する。公式[concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)・[上限](https://docs.github.com/en/actions/reference/limits)によると旧既定singleでは待ち行列1件を新要求で置換、maxでは最大100件のpendingを保持する。超過は新規要求が取消される。スケジュール/手動、同一・別項目、別導入先の要求も同じキューで共存する。FIFOは待ち始め順でありdispatch順を保証しない。手動・標準Workflowなど外部更新とのcompare-and-swapはない。
 - 定期整合性検査（P6）は独立のCLI/Workflowで追加する。初期は読取/dry-runのみ、本人が許可した後に限定修復を有効化。CompletedのIssue・Merged PR等の確実な完了情報だけを扱い、非完了Close・親全子完了・停滞・次の一手不足・登録漏れ候補・不明フィールドは検出・判断依頼にとどめる。Issue/PRのClose/Merge、アーカイブ/削除は行わない。公開環境でPrivateな検出詳細を出さない。
+
+### キューと未反映要求の復旧
+
+- 更新要求ごとに、機密情報を含めない申請内容・公開Issue/PR revision・期待値・返却run ID/URLを依頼元の信頼済み記録で保持する。100件超の取消、トリガ上限、管理者取消、schedule遅延/欠落、失敗、応答不明、guard job skip、workflow無効などをゼロにできる永続キューではない。
+- 待ち行列で処理中または一意のrun IDが取得できない状態は「未確認」。Cancelled / skipped / timed_out / failure を成功扱いしない。成功でも対象がdry-runなら書込未反映、applyならP3が要求結果を再読込し検証した成功のみ反映済み。複数要求の状態確認は個別run IDで行う。
+- 取消/失敗/不明時は、実Projectの状態を本人の信頼済み非公開環境で再読込し、現在の公開revision・期待値・操作意図を照合する。既に適用済みなら再送しない。未処理が確認でき、依然必要で新しい状態に合致する要求だけを再送する。部分実行はP3の明示再試行ガードを使い、元の期待値と照合しない盲目的な再送は禁止。旧要求が後から到着しても、P3の本体ガードに従い逆転を拒否する。
+- 定期巡回の次回実行は限定的な不整合の検出に役立つが、個々のreview/handoff等の取消された意思までは復元できない。手動fallbackで未反映記録を残す。常時稼働の永続的受付・追跡・再処理はP9で別途設計する。
+- queue:maxはGitHub.comの現在の公式構文であり、このPRの試験はYAML契約と公式キューモデルの合成テスト。実Actionsでの複数dispatch、同一項目の古いrevision、schedule競合はP7で試験用項目に限定して検証する。秘密を使う実workflowをレビュー前に起動しない。
 
 ## 未確認の事項・次の検証
 

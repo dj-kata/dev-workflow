@@ -126,16 +126,57 @@ class ProjectWorkflowTests(unittest.TestCase):
         self.assertNotIn("--apply", args)
         with self.assertRaises(w.Rejected):
             w.build_command("reconcile", self.env, self.event({"note": "private"}))
-        env = self.env | {"GITHUB_EVENT_NAME": "schedule"}
+        env = self.env | {"GITHUB_EVENT_NAME": "schedule", "GITHUB_REPOSITORY_ID": "1513457188"}
+        scheduled = {"schedule": "17 * * * *"}
         with self.assertRaises(w.Rejected):
-            w.build_command("reconcile", env, self.event({}))
+            w.build_command("reconcile", env, scheduled)
         env["PROJECT_RECONCILE_SCHEDULE_ENABLED"] = "true"
-        self.assertNotIn("--apply", w.build_command("reconcile", env, self.event({})))
+        self.assertNotIn("--apply", w.build_command("reconcile", env, scheduled))
         env["PROJECT_RECONCILE_AUTO_APPLY"] = "true"
         with self.assertRaises(w.Rejected):
-            w.build_command("reconcile", env, self.event({}))
+            w.build_command("reconcile", env, scheduled)
         env["PROJECT_AUTOMATION_APPLY_ENABLED"] = "true"
-        self.assertIn("--apply", w.build_command("reconcile", env, self.event({})))
+        self.assertIn("--apply", w.build_command("reconcile", env, scheduled))
+        for event in ({"schedule": "* * * * *"}, scheduled | {"repository": {"full_name": "other/repo"}}):
+            with self.subTest(event=event), self.assertRaises(w.Rejected):
+                w.build_command("reconcile", env, event)
+        self.assertIn("--apply", w.build_command("reconcile", env, scheduled | {
+            "repository": {"full_name": w.REPO, "id": 1513457188, "private": False}}))
+        with self.assertRaises(w.Rejected):
+            w.build_command("reconcile", env | {"GITHUB_REPOSITORY_ID": "1"}, scheduled)
+
+    def test_schedule_rechecks_fixed_repository_before_cli(self):
+        expected = {"id": 1513457188, "full_name": w.REPO, "private": False,
+                    "default_branch": "main"}
+        class Response(io.BytesIO):
+            status = 200
+            def geturl(self):
+                return w.REPO_API
+        def verify(env, value=expected):
+            def open_mock(req, timeout):
+                self.assertEqual(req.full_url, w.REPO_API)
+                self.assertEqual(req.method, "GET")
+                return Response(json.dumps(value).encode())
+            w.verify_schedule_repository(env, opener=open_mock)
+
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "schedule.json"
+            path.write_text(json.dumps({"schedule": "17 * * * *"}), encoding="utf-8")
+            env = self.env | {"GITHUB_EVENT_NAME": "schedule", "GITHUB_REPOSITORY_ID": "1513457188",
+                              "PROJECT_RECONCILE_SCHEDULE_ENABLED": "true",
+                              "GITHUB_EVENT_PATH": str(path), "GITHUB_TOKEN": "synthetic-read-token"}
+            calls = []
+            def fake_runner(args, **kwargs):
+                self.assertNotIn("GITHUB_TOKEN", kwargs["env"])
+                calls.append(args)
+                return subprocess.CompletedProcess(args, 0)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(w.run("reconcile", env, runner=fake_runner,
+                                       repository_verifier=verify), 0)
+                for bad in ({"id": 999}, {"private": True}, {"default_branch": "other"}):
+                    self.assertEqual(w.run("reconcile", env, runner=fake_runner,
+                        repository_verifier=lambda e: verify(e, expected | bad)), 1)
+            self.assertEqual(len(calls), 1)
 
     def test_public_log_only_generic_even_when_cli_leaks(self):
         with tempfile.TemporaryDirectory() as td:

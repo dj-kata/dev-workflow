@@ -1,0 +1,25 @@
+{
+  "owner": "dj-kata",
+  "project_number": 2,
+  "repositories": [
+    "dj-kata/dev-workflow",
+    "dj-kata/sdvx_helper"
+  ],
+  "fields": {
+    "status": {"name": "Status", "type": "SINGLE_SELECT", "options": {"todo": "Todo", "in_progress": "In Progress", "done": "Done"}},
+    "category": {"name": "種別", "type": "SINGLE_SELECT", "options": {"theme": "テーマ", "task": "個別作業"}},
+    "action": {"name": "本人の対応", "type": "SINGLE_SELECT", "options": {"review": "レビュー", "verification": "実機確認", "decision": "判断", "setup": "設定"}},
+    "next_step": {"name": "次の一手", "type": "TEXT"},
+    "target": {"name": "対象", "type": "SINGLE_SELECT", "options": {"now": "今", "candidate": "候補"}}
+  },
+  "next_steps": {
+    "candidate": "着手条件を確認する",
+    "working": "実装と回帰試験を進める",
+    "review": "変更内容と検証結果をレビューする",
+    "verification": "公開された手順に沿って実機確認する",
+    "decision": "公開された判断事項を確認する",
+    "setup": "公開された設定手順を確認する",
+    "resume": "レビュー指摘を修正し再検証する",
+    "handoff": "引き継ぎ記録を確認して作業を再開する"
+  }
+}

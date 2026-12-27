@@ -47,13 +47,41 @@ def lf(data):
     return data.replace(b"\r\n", b"\n")
 
 
+def version_status(version):
+    core, separator, suffix = version.partition("-")
+    require(re.fullmatch(r"(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}", core),
+            "VERSION不正")
+    if not separator:
+        return "stable"
+    for part in suffix.split("."):
+        require(re.fullmatch(r"[a-zA-Z0-9-]+", part) and
+                not (part.isdigit() and len(part) > 1 and part.startswith("0")),
+                "VERSION不正")
+    return "development"
+
+
+def encode_meta(meta):
+    return (json.dumps(meta, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
+
+
+def verify_recorded(recorded, expected):
+    # 信頼するのは旧SHAから再構築した情報だけ。旧版も完全一致を要求する。
+    if recorded == expected:
+        return
+    meta = json.loads(expected)
+    if meta["status"] == "stable":
+        meta["status"] = "untagged"
+        if recorded == encode_meta(meta):
+            return
+    raise ValueError("管理情報と旧コミットが不一致")
+
+
 def snapshot(ref):
     require(re.fullmatch(r"[\w][\w./-]*", ref), "不正なref")
     sha = git(ROOT, "rev-parse", "--verify", "--end-of-options",
               ref + "^{commit}").decode().strip()
-    version = git(ROOT, "show", sha + ":VERSION").decode().strip()
-    require(re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[\w.-]+)?",
-                         version, re.ASCII), "VERSION不正")
+    version = git(ROOT, "show", sha + ":VERSION").decode().removesuffix("\n").removesuffix("\r")
+    status = version_status(version)
     files = {}
     names = set()
     for entry in git(ROOT, "ls-tree", "-rz", sha, "workflow/").split(b"\0"):
@@ -71,10 +99,9 @@ def snapshot(ref):
     require({"README.md", "handoff.md", "issue-workflow.md"} <= files.keys(),
             "必須文書不足")
     meta = dict(schema_version=1, source_repository=SOURCE, version=version,
-                source_commit=sha, status="development" if "-" in version else "untagged",
+                source_commit=sha, status=status,
                 files={n: hashlib.sha256(b).hexdigest() for n, b in files.items()})
-    files[META] = (json.dumps(meta, ensure_ascii=False, sort_keys=True, indent=2)
-                   + "\n").encode()
+    files[META] = encode_meta(meta)
     return files
 
 
@@ -142,7 +169,9 @@ def plan(base, new):
         sha = meta.get("source_commit")
         require(isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha), "SHA不正")
         old = snapshot(sha)
-        require(lf(recorded) == old[META], "管理情報と旧コミットが不一致")
+        verify_recorded(lf(recorded), old[META])
+        # 旧形式は現状として比較し、次回同期で新形式へ移行する。
+        old[META] = lf(recorded)
     names = set(old) | set(new)
     if old.keys() - new.keys():
         indexed, committed = tracked_paths(target, names)

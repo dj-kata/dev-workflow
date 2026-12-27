@@ -113,7 +113,15 @@ gh workflow run project-update.yml \
 - 許可リポジトリは管理元とsdvx_helperの公開項目から限定開始。リポジトリ、Issue/PR種別、番号、操作・短文コード、公開revisionなどを検証。値をshellへ埋め込まない。
 - publicのrun-nameは固定、子CLIの標準出力・標準エラーは破棄、成功/失敗の汎用メッセージだけを返す。Private情報を含み得る件数、diff、ID、APIエラー詳細やトークンをログ、summary、artifactに出さない。詳細検査は本人のPrivate環境で行う。
 - 共通のconcurrency groupで同時ランを制限し、進行中ランを取り消さない。ただしGitHub Actionsはpending要求を置き換え得るため全件履歴・FIFOを保証しない。Projectの手動変更や標準Workflowは別経路にあり、完了後の再取得・楽観照合が必要。先行ランの終了・結果を確認してから次を要求する。
-- 定期整合性検査（P6）は独立のCLI/Workflowで追加する。初期は読取/dry-runのみ、本人が許可した後に限定修復を有効化。CompletedのIssue・Merged PR等の確実な完了情報だけを扱い、非完了Close・親全子完了・停滞・次の一手不足・登録漏れ候補・不明フィールドは検出・判断依頼にとどめる。Issue/PRのClose/Merge、アーカイブ/削除は行わない。公開環境でPrivateな検出詳細を出さない。
+- 定期整合性検査（P6）は独立のCLI/Workflow。初期は読取/dry-runのみ、本人が許可した後に限定修復を有効化。CompletedのIssue・Merged PR等の確実な完了情報だけを扱い、非完了Close・親全子完了・停滞・次の一手不足・登録漏れ候補・不明フィールドは検出・判断依頼にとどめる。Issue/PRのClose/Merge、アーカイブ/削除は行わない。公開環境でPrivateな検出詳細を出さない。
+
+### 整合性検査の起動・詳細確認
+
+- 手動の `project-reconcile.yml` は `apply=false` が既定。管理元main・本人・環境制限・有効化が必須で、P4と同一のconcurrency groupを使う。
+- 定期実行は `PROJECT_RECONCILE_SCHEDULE_ENABLED=true` を本人が設定した場合のみ（毎時17分の予定。実行時刻は保証されない）。自動修復にはさらに `PROJECT_RECONCILE_AUTO_APPLY=true` と共通の `PROJECT_AUTOMATION_APPLY_ENABLED=true` が必要。初期はいずれも未設定とする。
+- 公開Actionsは実Projectの検出件数や項目単位の詳細を公開しない。そのため定期実行の成功表示だけから、差分なし・修復済み・検出のみを区別しない。詳細は本人の信頼済み非公開端末から、環境変数 `PROJECT_TOKEN` を安全に用意した上で `python tools/project_reconcile.py --private-report` を実行する。これはlocal-onlyの読取dry-runであり、CI環境・applyとの併用は禁止。許可公開Issue/PR参照、定型検出コード、修正候補だけを表示し、生のProjectフィールド・内部IDを表示しない。別途非公開ランナーの導入も選択肢。
+- 全件読取完了前の修復は禁止。未解決の本人対応・未知の手動文言は検出のみ。登録漏れ候補は登録済み子Issueからたどれる未登録親に限定し、全リポジトリの網羅的な候補探索は行わない。自動登録、親IssueのClose、アーカイブ/削除は実行しない。
+- 修復候補は適用直前のProject item revision、公開Issue/PR revision、期待値と照合。途中不明・競合・失敗で停止し、本人が再読取して判断する。完了・再開を裏付けるリモート状態が検証できない場合は書き込まない。
 
 ## 未確認の事項・次の検証
 

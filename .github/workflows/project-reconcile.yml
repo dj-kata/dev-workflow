@@ -1,0 +1,78 @@
+name: Project reconciliation
+run-name: Project reconciliation
+# Public workflow: no private Project content or findings in inputs or logs.
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Apply approved safe repairs (false = dry-run)"
+        type: boolean
+        default: false
+        required: true
+  schedule:
+    - cron: '17 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-automation
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    # Unauthorized manual requests fail rather than producing a misleading
+    # green run with every privileged job skipped. No secret/checkout here.
+    # A disabled schedule intentionally skips without performing checks.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (vars.PROJECT_AUTOMATION_ENABLED == 'true' &&
+       vars.PROJECT_RECONCILE_SCHEDULE_ENABLED == 'true')
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      PROJECT_AUTOMATION_ENABLED: ${{ vars.PROJECT_AUTOMATION_ENABLED }}
+    steps:
+      - name: Verify trusted runner context
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REPOSITORY" != "dj-kata/dev-workflow" ||
+                "$GITHUB_REF" != "refs/heads/main" ||
+                "$GITHUB_ACTOR" != "dj-kata" ||
+                "$GITHUB_TRIGGERING_ACTOR" != "dj-kata" ||
+                "$GITHUB_RUN_ATTEMPT" != "1" ||
+                "$PROJECT_AUTOMATION_ENABLED" != "true" ]]; then
+            echo "Project automation was not authorized."
+            exit 1
+          fi
+  reconcile:
+    needs: gate
+    if: >-
+      github.repository == 'dj-kata/dev-workflow' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'dj-kata' &&
+      github.triggering_actor == 'dj-kata' &&
+      github.run_attempt == '1' &&
+      vars.PROJECT_AUTOMATION_ENABLED == 'true' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'schedule' &&
+          vars.PROJECT_RECONCILE_SCHEDULE_ENABLED == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: project-automation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Run guarded reconciliation
+        env:
+          PROJECT_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          PROJECT_AUTOMATION_ENABLED: ${{ vars.PROJECT_AUTOMATION_ENABLED }}
+          PROJECT_AUTOMATION_APPLY_ENABLED: ${{ vars.PROJECT_AUTOMATION_APPLY_ENABLED }}
+          PROJECT_RECONCILE_SCHEDULE_ENABLED: ${{ vars.PROJECT_RECONCILE_SCHEDULE_ENABLED }}
+          PROJECT_RECONCILE_AUTO_APPLY: ${{ vars.PROJECT_RECONCILE_AUTO_APPLY }}
+        run: python tools/project_workflow.py reconcile

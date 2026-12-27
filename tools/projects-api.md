@@ -1,6 +1,6 @@
 # Projects API / CLI（P3、試験段階）
 
-実行環境は Python 3.12、標準ライブラリのみ。設定・ツールは管理リポジトリの
+実行環境（CLI / API）は Python 3.12、標準ライブラリのみ。テストのみ固定した graphql-core を使用。設定・ツールは管理リポジトリの
 信頼済みブランチにだけ置く。管理対象は中央の `project_config.json` で固定した
 ユーザー Project 2 と先行対象2リポジトリの公開Issue/PR。フィールドの名前・型と
 選択肢は実行のたびに照合する。ここにある名前は依頼時の仕様であり、Private Project
@@ -38,11 +38,12 @@ Not planned、親の子Issue全件完了などは完了根拠にしない。旧�
 - `--next-step-code` は中央設定の公開用定型文コードのみ。省略は保持、`clear` または
   `--clear-next-step` は明示クリア。自由文、環境変数からの文言注入、任意Project ID指定は禁止。
 - `--resolved-action` は解消した本人対応コードを指定する。未解消・未知の別対応を上書きしない。
-  次の一手のない本人対応を新たに作らない。完了時の次の一手は原則クリアするが、未知の
+  次の一手のない本人対応を新たに作らない。本人対応イベントの明示コードは同じコードに限定し、
+  既存の矛盾した定型文も拒否する。一致する本人対応を保持する場合の既存手入力文は変更しない。完了時の次の一手は原則クリアするが、未知の
   手入力値は期待値が照合できないので手動判断へ戻す。
 - `--expected-revision` は対象公開Issue/PRのAPI `updatedAt` のUTC値。
-  書き込みに必須。実際に確認した時刻を用いる。
-- 既登録行への変更には、更新対象全フィールドの変更前期待コードを指定する。
+  dry-run と apply のいずれにも必須。実際に確認した時刻を用いる。
+- 既登録行への変更には、dry-run / apply とも更新対象全フィールドの変更前期待コードを指定する。
   `--expected-status`、`--expected-action`、`--expected-next-step-code`、`--expected-category`。
   `clear` は空欄。期待値は公開済みの作業記録から分かるコードに限定し、
   非公開Projectから任意の文字列や状態をコピーして公開dispatchに載せない。
@@ -83,8 +84,11 @@ Private Projectの登録有無、差分値、ID、エラーレスポンス、本
 ## ローカル模擬確認
 
 ```bash
+python -m pip install -r tests/requirements.txt
 python -B -m unittest discover -s tests
 ```
 
 APIの応答・権限不足・タイムアウト・並行変更・部分失敗は合成の模擬データだけでテストする。
+全9 GraphQL操作は、GitHubのスキーマを固定したローカルの
+[試験用フィクスチャ](../tests/fixtures/github-graphql/README.md)でオフライン検証する。
 実Projectの設定照合とテスト専用項目での読み書きは本人設定・レビュー後のP7で行う。

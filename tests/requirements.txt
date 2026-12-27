@@ -1,0 +1,2 @@
+# Offline GraphQL document validation; not needed by the CLI or API at runtime.
+graphql-core==3.2.7

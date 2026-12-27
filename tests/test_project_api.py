@@ -17,7 +17,8 @@ def page(nodes, *, next_cursor=None):
 def content(kind="issue", *, state="OPEN", reason=None, revision="2026-12-27T00:00:01Z",
             parent=False, private=False, repo="dj-kata/sdvx_helper", reopened=None):
     base = {"__typename": "Issue" if kind == "issue" else "PullRequest", "id": "C1",
-            "number": 7, "updatedAt": revision, "state": state,
+            "number": 7, "updatedAt": revision,
+            ("issueState" if kind == "issue" else "prState"): state,
             "repository": {"nameWithOwner": repo, "isPrivate": private},
             "timelineItems": {"nodes": [{"createdAt": reopened}] if reopened else []}}
     if kind == "issue":

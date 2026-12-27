@@ -51,6 +51,62 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(self.fake.values["category"], "category_task")
         self.assertNotIn("target", [x[0] for x in self.fake.writes])
 
+    def test_dry_run_rejects_missing_apply_preconditions(self):
+        self.existing()
+        for field, code in (("expected_status", "EXPECTED_FIELDS_REQUIRED"),
+                            ("expected_next_step_code", "EXPECTED_FIELDS_REQUIRED"),
+                            ("expected_revision", "EXPECTED_REVISION_REQUIRED")):
+            for apply in (False, True):
+                with self.subTest(field=field, apply=apply):
+                    with self.assertRaisesRegex(ProjectError, code):
+                        execute(self.api, self.request(apply=apply, **{field: None}))
+                    self.assertFalse(self.fake.writes)
+
+    def test_dry_run_missing_expected_action_is_not_a_valid_plan(self):
+        self.existing()
+        for apply in (False, True):
+            with self.subTest(apply=apply), self.assertRaisesRegex(
+                    ProjectError, "EXPECTED_FIELDS_REQUIRED"):
+                execute(self.api, self.request(event="review", next_step_code="review",
+                                               expected_action=None, apply=apply))
+        self.assertFalse(self.fake.writes)
+
+    def test_owner_action_rejects_unmatched_guidance_before_writes(self):
+        self.existing()
+        for event in ("review", "verification", "decision", "setup"):
+            for code in ("working", "review", "verification", "decision", "setup", "clear"):
+                if code == event:
+                    continue
+                for apply in (False, True):
+                    with self.subTest(event=event, code=code, apply=apply):
+                        with self.assertRaisesRegex(ProjectError, "OWNER_ACTION_NEXT_STEP_MISMATCH"):
+                            execute(self.api, self.request(event=event, next_step_code=code,
+                                                           apply=apply))
+                    self.assertFalse(self.fake.writes)
+
+    def test_owner_action_registration_rejects_contradiction_before_add(self):
+        self.fake.raw_content = content(parent=True)
+        for apply in (False, True):
+            with self.subTest(apply=apply), self.assertRaisesRegex(
+                    ProjectError, "OWNER_ACTION_NEXT_STEP_MISMATCH"):
+                execute(self.api, self.request(register="owner_action", event="review",
+                                               next_step_code="working", apply=apply))
+        self.assertFalse(self.fake.writes)
+
+    def test_owner_action_preserves_manual_guidance_but_refuses_known_mismatch(self):
+        self.existing(action="action_review", next_step=self.cfg.next_steps["setup"])
+        req = self.request(event="review", next_step_code=None, expected_action="review",
+                           expected_next_step_code=None)
+        for apply in (False, True):
+            with self.subTest(apply=apply), self.assertRaisesRegex(
+                    ProjectError, "OWNER_ACTION_NEXT_STEP_MISMATCH"):
+                execute(self.api, replace(req, apply=apply))
+        self.assertFalse(self.fake.writes)
+        self.fake.values["next_step"] = "private manual guidance"
+        self.assertEqual(execute(self.api, replace(req, apply=False)).status, "DRY_RUN_CHANGE")
+        self.assertEqual(execute(self.api, req).status, "UPDATED")
+        self.assertEqual(self.fake.values["next_step"], "private manual guidance")
+
     def test_unset_and_clear_distinct(self):
         self.existing(next_step=self.cfg.next_steps["candidate"])
         execute(self.api, self.request(next_step_code=None, expected_next_step_code=None))
@@ -267,7 +323,7 @@ class UpdateTest(unittest.TestCase):
 class CLITest(unittest.TestCase):
     def args(self):
         return ["--repository", "dj-kata/sdvx_helper", "--number", "7", "--kind", "issue",
-                "--event", "working", "--register", "theme"]
+                "--event", "working", "--register", "theme", "--expected-revision", REV]
 
     def test_default_dry_run_neutral_output(self):
         f = FakeGitHub()
@@ -279,11 +335,21 @@ class CLITest(unittest.TestCase):
     def test_invalid_inputs_and_secret_not_echoed(self):
         factory = Mock(side_effect=AssertionError("private token"))
         for args in (self.args() + ["--number", "raw-secret-value"],
-                     self.args() + ["--apply"],
+                     self.args()[:-2] + ["--apply"],
+                     self.args()[:-2],
                      self.args() + ["--next-step-code", "private-only manual text"],
                      self.args() + ["--repository", "user/private"],
                      self.args() + ["--invalid", "private token"]):
             out = []
+            self.assertEqual(main(args, client_factory=factory, output=out.append), 2)
+            self.assertEqual(out, ["INPUT_OR_CONFIGURATION_INVALID"])
+        factory.assert_not_called()
+
+    def test_cli_owner_action_code_mismatch_is_rejected_before_factory(self):
+        factory = Mock(side_effect=AssertionError("unexpected API access"))
+        for apply in ([], ["--apply"]):
+            out = []
+            args = self.args() + ["--event", "verification", "--next-step-code", "review"] + apply
             self.assertEqual(main(args, client_factory=factory, output=out.append), 2)
             self.assertEqual(out, ["INPUT_OR_CONFIGURATION_INVALID"])
         factory.assert_not_called()
@@ -293,7 +359,7 @@ class CLITest(unittest.TestCase):
         out = []
         f.registered = True
         f.values.update(status="status_todo", next_step="manual SECRET")
-        args = self.args() + ["--apply", "--expected-revision", REV, "--expected-status", "todo",
+        args = self.args() + ["--apply", "--expected-status", "todo",
                               "--expected-category", "clear", "--expected-next-step-code", "clear",
                               "--next-step-code", "working"]
         self.assertNotEqual(main(args, client_factory=lambda:f, output=out.append), 0)

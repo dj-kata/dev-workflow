@@ -1,0 +1,120 @@
+# GitHub Projects 自動化の設計と導入手順（レビュー用）
+
+対象は管理者が指定する個人所有の Projects と、明示的に許可された公開リポジトリ。Issue・PRを正本として、Projectsには管理に必要な状態だけを反映する。どの項目を管理対象にするか、本人の優先順位、実際の完了判断は本人に属する。
+
+この文書は公開可能な設計・設定例であり、非公開Projectの実フィールドID、実項目、実際の運用値、認証情報は含まない。実スキーマ・既存Project Workflow・実書込み・実dispatchは認証設定と試験用項目への明示許可の後に検証する（未検証を成功扱いしない）。
+
+## 構成と登録基準
+
+- 管理元にAPI/CLIとGitHub Actionsを集約する。各導入先は共通規約に従い、資格情報やスクリプトをコピーしない。
+- 主要な親Issue、本人の対応が必要な個別Issue・PRは登録候補。既に登録済みなら更新候補にできる。AI内で完結する細かい作業は原則Issue・PR内で管理し、全件を自動登録しない。同じ作業のIssueとPRの二重登録を避ける。曖昧な候補は手動判定。
+- 登録は明示したテーマまたは本人対応を要する個別項目に限る。内容の種別・親子関係・既存状態を検証してから追加する。親Issueと子Issue、関連PRの完了は独立して判断する。
+- 更新はリポジトリ・項目番号・Issue/PRの種別・公開ライフサイクル操作コードを入力とし、GitHub APIで実IDを解決する。フィールド/選択肢のIDは固定にせず、実名・型・選択肢を照合して未取得/重複/不明は停止する。
+- 自動化が利用できない場合は、既存の手動更新依頼・引き継ぎルールを使い、本来の開発作業を止めない。
+
+### フィールド
+
+| フィールド（概念） | 方針 |
+|---|---|
+| Title / Assignees / Linked pull requests / Sub-issues progress | GitHubの既存情報を参照。独自のコピー、割当変更、リンク・親子関係変更はしない |
+| Status | Todo / In Progress / Done。DoneはCompletedで閉じたIssueまたはマージ済みPRの条件を満たす場合だけ |
+| 対象（今 / 候補） | 本人の管理項目。変更・解除しない |
+| 種別（テーマ / 個別作業） | 明示登録時のルールまたは許可された変更のみ |
+| 本人の対応（レビュー / 実機確認 / 判断 / 設定） | 当該対応を本当に必要とする場合だけ設定し、解消を明示確認できた場合だけ解除 |
+| 次の一手 | 公開環境では承認済み短文プリセットのみ。任意の自由文・非公開の具体的な内容は私有環境または本人の手動操作 |
+| 作業担当 | 必要なら Codex / Dot / 本人 / 未定の新規フィールドを別途提案。実フィールドを読み、既存Assignees等との重複・表示方法を確認するまでは追加しない |
+
+現Projectの実際の名前、型、選択肢およびIDが未取得なら、上表の仮定で書き込まない。CLIは既存の構成が期待と一致しない場合は失敗として停止する。フィールドの削除・改名・型変更や選択肢追加は本人承認後に行う。
+
+### 状態の遷移
+
+| 公開操作コード | Status | 本人の対応 | 次の一手 |
+|---|---|---|---|
+| candidate | Todo | 未解決対応を勝手に解除しない | 着手候補 |
+| working | In Progress | 未解決対応を維持 | 作業中 |
+| review | In Progress | レビュー | レビュー依頼 |
+| verification | In Progress | 実機確認 | 確認依頼 |
+| decision | In Progress | 判断 | 判断待ち |
+| setup | In Progress | 設定 | 設定待ち |
+| resume | In Progress | 明示の対応解消に基づく解除のみ | 修正再開 |
+| handoff | In Progress | 未解決対応を維持 | 引き継ぎ |
+| complete | Done | 完了確認に基づき解消済みの値のみ解除 | 同様に解消済みの値のみ解除 |
+
+未指定のフィールドと明示解除は異なる。新規の自動登録や状態変更は公開済みであることと各条件を検証する。別の未解決の本人対応や人が編集した不明な項目を上書きしてはならない。
+
+操作コードに加え、公開Issue/PRの `updatedAt` および変更しようとする項目の期待コードを保持し、適用直前・各変更後に再照合する。未知の現在値や完了からの古い遷移は拒否し、再読込と新しい判断を要求する。GitHub APIにはここで使うProjects更新の全フィールドを一括でcompare-and-swapする機能がない。再取得による楽観的照合は短い競合窓を小さくするが、同時に外部から行われる操作まで完全に防げない。Projectsの手動編集とは並行させないこと。途中失敗を成功扱いにしない。
+
+## 標準Projects Workflowとの調整（本人による確認）
+
+[公式の組み込み自動化](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-built-in-automations) を参照し、Project右上のメニューから **Workflows** を開く。実設定は現在未確認。開いて実態を確認してから本人が判断する。
+
+- PRがマージされたときだけDoneにする組み込み規則は利用候補。ただし独自処理の期待値照合と競合した場合は再読込し、無理に上書きしない。
+- Issue/PRが閉じただけでDoneにする規則は、Completed/Not plannedやMerged/未マージCloseを区別できない場合は無効化を推奨。独自処理の確認付き完了判定に任せる。
+- ProjectのStatus変更からIssueを閉じる規則、Issue statusの双方向同期は自動化と競合しうるため、初期導入では無効化を推奨。親Issueが完了候補でも自動Closeしない。
+- 自動追加は広範囲の全Issue/PRを登録しない。既存ルールは登録基準に合うものだけ維持する。初期検証中は標準Workflowが追加・更新を競合させない設定にするか、テスト専用項目を使う。アーカイブ・削除に関する変更は別判断。
+- 現在有効なルールや実フィールド/選択肢は私有環境内で記録し、公開Issue・実行ログへ転記しない。
+
+## 認証方式・本人の設定
+
+[公式のProjects APIガイド](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects)、
+[ActionsによるProjects自動化](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/automating-projects-using-actions)、
+[PATとfine-grainedの制約](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) を確認した。
+
+個人所有Projectでは、現時点でclassic PATの `project` scopeを第一候補にする（読専なら `read:project`）。個人所有Projectsへのfine-grained PATの対応には制約がある。必要な公開Issue/PR読み取りが最小scopeで満たない場合は、実際のエラーに応じて `public_repo` 等の追加権限を別途判断する。最初から広範囲の `repo` 権限を付けない。将来非公開リポジトリを許可対象にする場合は改めて権限・実行環境・情報公開範囲を設計する。リポジトリの `GITHUB_TOKEN` だけでは個人Projectに直接アクセスできない。
+
+本人の設定手順（今回は操作しない）:
+
+1. GitHubアカウントの **Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate new token (classic)** を開く。期限を設定し、上記の最小権限から開始する。トークンをチャット・Issue・PR、他リポジトリや開発エージェントへ渡さない。
+2. 管理リポジトリの **Settings → Environments → New environment** で `project-automation` を作成する。
+3. **Deployment branches and tags → Selected branches and tags** で `main` ブランチだけを許可する。タグやPR、任意ブランチは許可しない。必要なら本人のRequired reviewersを設定する。環境制限を必ず先に設定し、信頼済みmainのレビュー・保護・権限管理も確認する。
+4. 環境の **Environment secrets → Add secret** に名前 `PROJECT_TOKEN` で保存する。値は本人のみが入力する。SecretをRepository Secretsや他リポジトリに複製しない。
+5. **Settings → Secrets and variables → Actions → Variables** を開く。最初は実行・書込みの両方が無効なまま（未設定/false）にする。関連Draftの独立レビュー・統合と環境確認後、テスト専用項目の読取dry-runを許可するときだけ `PROJECT_AUTOMATION_ENABLED=true`。書込を承認するまで `PROJECT_AUTOMATION_APPLY_ENABLED` を trueにしない。適用後も定期巡回は別の許可が必要。
+6. 最初に非公開の信頼できる方法でProjectの実スキーマ・標準Workflow・最小権限を読取確認する。操作対象が承認済みのテスト項目かつ予想と一致する場合だけdry-runと書込の差分確認を実施する。
+
+[Environment設定の公式ガイド](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) 参照。環境制限を外すことは禁止。期限切れ・権限不足・Secret未設定時は失敗、ログに認証値を出さない。認証は交換・期限管理・失効時の停止を前提とする。
+
+## 共通workflow_dispatchの呼び出し
+
+`project-update.yml` は信頼済みmainに入り、本人が環境と有効化を設定して初めて利用する。PR上の検証はモックのみ。呼出しトークンとProject操作トークンは分離する。
+
+**公開入力の注意:** public Actionsのイベント入力、実行名、ログや履歴にPrivate Projectの非公開情報を含めてはならない。次の例の番号は本人が公開してよい試験専用Issue/PR、revisionはその公開Issue/PRの更新時刻。Private Projectでだけ知り得た値を転記しない。期待値のコードは、以前の公開可能な操作要求から本人が確認したもののみを使う。任意の次の一手（自由文）や実フィールド値を投げない。
+
+### GitHub CLI（試験専用公開Issue、dry-run）
+
+```bash
+# number と revision は許可された公開試験項目の数字と公開updatedAtから指定する。
+gh workflow run project-update.yml \
+  --repo dj-kata/dev-workflow --ref main \
+  -f repository=dj-kata/dev-workflow -f number="$number" -f kind=issue \
+  -f event=review -f next_step_code=review \
+  -f expected_revision="$revision" \
+  -f expected_status=in_progress -f expected_action=clear \
+  -f expected_next_step_code=working \
+  -f apply=false
+```
+
+上の例は状態確認済み項目のレビュー移行で、既存作業項目に無条件に用いる手順ではない。新規登録は `register=theme` または `owner_action` を明示し、実際の対象条件を検証する。書込は本人許可の後だけ `apply=true` とし、必要な期待値を指定する。既に一部実行された結果を検査してから再送する場合は、元の期待値を保持し明示的な `retry_partial=true` を使う。失敗・不明時に自動で書き込みを再試行しない。
+
+### GitHub REST
+
+[Create a workflow dispatch event](https://docs.github.com/en/rest/actions/workflows#create-a-workflow-dispatch-event) を使う。管理元のActions writeを持つfine-grained PAT/GitHub Appトークンなど、起動用資格情報で `POST /repos/dj-kata/dev-workflow/actions/workflows/project-update.yml/dispatches` のJSON `ref=main` と上記の公開安全な入力を送る。Project PATはこの呼出しに用いない。起動先の実行IDを取得・特定し、成功/失敗/スキップ/取消を区別して確認する。起動要求が受け付けられただけでは反映成功と報告しない。実行IDを一意に特定できない場合は未確認とし、Projectや本人確認に委ねる。
+
+現時点のDotの連携ではPrivate Project読取・新規dispatch起動は未対応、Actions実行結果の取得は可能。Codex/他の環境では `gh auth status` と管理元へのActions write権限を別途確認する。Project PATをエージェントへ渡して解消しない。
+
+### Issue/PR更新権限だけの場合
+
+初期実装は#24の手動更新依頼を使用する。公開コメントの文字列を秘密付きworkflowに無条件で入力する仕組みは作らない。将来、管理元の専用の固定Issueに対してのみ、本人の作成コメント・owner確認・厳密な公開コード型・有効化の承認・main限定・同様の期待値照合を備えた入口を別レビューで検討できる。しかし同一ユーザー名義のエージェント間の区別や公開入力の漏洩、再送/編集・削除時の扱いを先に検証する必要があるため、今回は未実装。
+
+自由文の次の一手やPrivate Projectの詳細なdiffをエージェント間で扱う必要がある場合は、実行部分だけをPrivateリポジトリ/信頼済みの非公開ランナーに移す選択肢を推奨する。管理元の公開コードをレビュー済み固定SHAで利用し、秘密と詳細結果はそこでのみ管理する。生のProjectフィールド値を公開実行へ移さない。
+
+## ワークフローの安全境界・定期検査
+
+- main・管理元の固定repository・承認された実行者のみ、初期無効、実行環境を固定、`permissions: contents: read`、公式Actionの固定SHA、checkoutの資格情報を残さない。外部PR/任意ref/公開コメントから実行しない。
+- 許可リポジトリは管理元とsdvx_helperの公開項目から限定開始。リポジトリ、Issue/PR種別、番号、操作・短文コード、公開revisionなどを検証。値をshellへ埋め込まない。
+- publicのrun-nameは固定、子CLIの標準出力・標準エラーは破棄、成功/失敗の汎用メッセージだけを返す。Private情報を含み得る件数、diff、ID、APIエラー詳細やトークンをログ、summary、artifactに出さない。詳細検査は本人のPrivate環境で行う。
+- 共通のconcurrency groupで同時ランを制限し、進行中ランを取り消さない。ただしGitHub Actionsはpending要求を置き換え得るため全件履歴・FIFOを保証しない。Projectの手動変更や標準Workflowは別経路にあり、完了後の再取得・楽観照合が必要。先行ランの終了・結果を確認してから次を要求する。
+- 定期整合性検査（P6）は独立のCLI/Workflowで追加する。初期は読取/dry-runのみ、本人が許可した後に限定修復を有効化。CompletedのIssue・Merged PR等の確実な完了情報だけを扱い、非完了Close・親全子完了・停滞・次の一手不足・登録漏れ候補・不明フィールドは検出・判断依頼にとどめる。Issue/PRのClose/Merge、アーカイブ/削除は行わない。公開環境でPrivateな検出詳細を出さない。
+
+## 未確認の事項・次の検証
+
+Project実スキーマ、標準Workflow設定、実Actor/認証scope、Codex/Dot起動可否、実Project更新の反映、競合時の実動作は本人設定・承認後に分けて検証する。レビュー前に環境を設定して実Secretを使わない。検証専用項目の承認→Privateでdry-runの詳細確認→許可された書込み→再取得→再実行・異常系の確認→段階展開判断の順。実作業項目を無断でテストに使わない。

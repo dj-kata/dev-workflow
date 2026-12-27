@@ -112,3 +112,7 @@ paths.json の配列の添字（0起算）で old-番号 の原本と導入先�
 退避がない場合は未着手・復元済み・新規を区別し、今回追加したと確認できるファイルだけを取り除く。
 管理JSONも元に戻し、旧SHAの --check と git status で確認する。初回なら導入前の状態と比較する。
 無関係な変更を一括で戻さない。検証は管理元で python -m unittest discover -s tests -v を実行する。
+
+## Projects 自動化（開発中）
+
+[設計・認証設定・安全な起動手順](docs/projects-automation.md)。実Project検証・公開・各導入先への適用は承認後に行う。

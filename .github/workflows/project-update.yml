@@ -1,0 +1,204 @@
+name: Project update
+run-name: Project update
+# Public repository: inputs are PUBLIC-safe references and enumerated codes only.
+# Never supply private Project fields, notes, tokens, or arbitrary text.
+on:
+  workflow_dispatch:
+    inputs:
+      repository:
+        description: "Public repository"
+        type: choice
+        required: true
+        options:
+          - dj-kata/dev-workflow
+          - dj-kata/sdvx_helper
+      number:
+        description: "Public Issue or PR number"
+        type: number
+        required: true
+      kind:
+        description: "Public item kind"
+        type: choice
+        required: true
+        default: issue
+        options:
+          - issue
+          - pr
+      event:
+        description: "Requested lifecycle event"
+        type: choice
+        required: true
+        options:
+          - candidate
+          - working
+          - review
+          - verification
+          - decision
+          - setup
+          - resume
+          - handoff
+          - complete
+      next_step_code:
+        description: "Public-safe predefined instruction"
+        type: choice
+        required: false
+        default: unset
+        options:
+          - unset
+          - candidate
+          - working
+          - review
+          - verification
+          - decision
+          - setup
+          - resume
+          - handoff
+          - clear
+      expected_revision:
+        description: "Public Issue/PR updatedAt in UTC (YYYY-MM-DDTHH:mm:ssZ)"
+        type: string
+        required: true
+      expected_status:
+        description: "Known prior automation status code, never private values"
+        type: choice
+        required: false
+        default: unset
+        options:
+          - unset
+          - todo
+          - in_progress
+          - done
+          - clear
+      expected_action:
+        description: "Known prior automation owner-action code"
+        type: choice
+        required: false
+        default: unset
+        options:
+          - unset
+          - review
+          - verification
+          - decision
+          - setup
+          - clear
+      expected_next_step_code:
+        description: "Known prior predefined instruction code"
+        type: choice
+        required: false
+        default: unset
+        options:
+          - unset
+          - candidate
+          - working
+          - review
+          - verification
+          - decision
+          - setup
+          - resume
+          - handoff
+          - clear
+      category:
+        description: "Explicit category code (omit to preserve)"
+        type: choice
+        required: false
+        default: unset
+        options:
+          - unset
+          - theme
+          - task
+      expected_category:
+        description: "Known prior automation category code"
+        type: choice
+        required: false
+        default: unset
+        options:
+          - unset
+          - theme
+          - task
+          - clear
+      resolved_action:
+        description: "Explicitly resolved owner action"
+        type: choice
+        required: false
+        default: unset
+        options:
+          - unset
+          - review
+          - verification
+          - decision
+          - setup
+      register:
+        description: "Explicit registration eligibility"
+        type: choice
+        required: false
+        default: none
+        options:
+          - none
+          - theme
+          - owner_action
+      apply:
+        description: "Apply (false = dry-run)"
+        type: boolean
+        default: false
+        required: true
+      retry_partial:
+        description: "Retry known partially applied request with original expectations"
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: project-automation
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    # Unauthorized manual requests fail rather than producing a misleading
+    # green run with every privileged job skipped. No secret/checkout here.
+    runs-on: ubuntu-latest
+    permissions: {}
+    env:
+      PROJECT_AUTOMATION_ENABLED: ${{ vars.PROJECT_AUTOMATION_ENABLED }}
+    steps:
+      - name: Verify trusted runner context
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REPOSITORY" != "dj-kata/dev-workflow" ||
+                "$GITHUB_REF" != "refs/heads/main" ||
+                "$GITHUB_ACTOR" != "dj-kata" ||
+                "$GITHUB_TRIGGERING_ACTOR" != "dj-kata" ||
+                "$GITHUB_RUN_ATTEMPT" != "1" ||
+                "$PROJECT_AUTOMATION_ENABLED" != "true" ]]; then
+            echo "Project automation was not authorized."
+            exit 1
+          fi
+  update:
+    needs: gate
+    if: >-
+      github.repository == 'dj-kata/dev-workflow' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'dj-kata' &&
+      github.triggering_actor == 'dj-kata' &&
+      github.run_attempt == '1' &&
+      vars.PROJECT_AUTOMATION_ENABLED == 'true' &&
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: project-automation
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Run guarded command
+        env:
+          PROJECT_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          PROJECT_AUTOMATION_ENABLED: ${{ vars.PROJECT_AUTOMATION_ENABLED }}
+          PROJECT_AUTOMATION_APPLY_ENABLED: ${{ vars.PROJECT_AUTOMATION_APPLY_ENABLED }}
+        run: python tools/project_workflow.py update

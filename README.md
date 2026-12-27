@@ -2,21 +2,53 @@
 
 複数プロジェクトを扱う開発者とエージェント向け。[正本](workflow/README.md)を通常のGitファイルとして固定配布し、オフラインでも読める。アプリ側の依存は増えない。
 
-## 試験導入・更新
+## 新規導入と更新
+
+管理元を履歴付きでcloneし、導入先を隣に用意する。配布するのは規約と管理情報だけで、
+ツールや開発環境を導入先にコピーする必要はない。以下は初版のタグと
+[GitHub Release](https://github.com/dj-kata/dev-workflow/releases) の公開を確認し、
+管理元にタグを取得した後の例。公開前の検証ではタグをレビュー対象の完全SHAに置き換える。
 
 Python 3.11以上とGit 2.31以上を用意する。導入先の作業ブランチで既存変更を保全し、管理元のルートから実行する。
 
 ```sh
-python tools/sync.py --target ../sdvx_helper --dry-run
-python tools/sync.py --target ../sdvx_helper
-python tools/sync.py --target ../sdvx_helper --check
+python tools/sync.py --target ../sdvx_helper --ref v1.0.0 --dry-run
+python tools/sync.py --target ../sdvx_helper --ref v1.0.0
+python tools/sync.py --target ../sdvx_helper --ref v1.0.0 --check
+```
+
+Windows PowerShellでは同じ引数で、Pythonの起動方法とパスを次のように指定できる。
+予定を確認したら `--dry-run` を外して同期し、最後に `--check` に替えて `$LASTEXITCODE` を確認する。
+
+```powershell
+py -3.12 tools/sync.py --target "..\sdvx_helper" --ref v1.0.0 --dry-run
 ```
 
 別の導入先ではパスをそのGitルートに替える。初回だけ[追記例](templates/agents-snippet.md)を固有指示に統合する。
 docs/development が公開対象ならサイトから除外する。管理情報を含む全差分をレビューし導入先のPRにする。
-更新・復元は各コマンドに同じ `--ref <完全SHAまたはタグ>` を付ける。既定は管理元のローカルHEADで未コミット分を含まない。
+更新・復元は各コマンドに同じ `--ref <完全SHAまたはタグ>` を指定する。既定は管理元のローカルHEADで未コミット分を含まない。
 旧版の維持も可能。管理情報の source_commit と候補を `git diff OLD NEW -- VERSION workflow CHANGELOG.md` で比較する。
 squash前の履歴は管理元で保持する。正式公開後はタグ v1.0.0 を手元に取得して再同期し、SHAの差も確認する。
+
+## 管理情報と旧形式の移行
+
+導入先の `docs/development/.dev-workflow.json` を配布物と一緒にGit管理する。
+
+|項目|意味|
+|---|---|
+|schema_version|管理形式。初版は1|
+|source_repository|配布元 dj-kata/dev-workflow|
+|source_commit|指定した参照を解決した完全なコミットSHA|
+|version|そのコミットのVERSION。数値3区分に任意のプレリリース識別子を付ける。ビルドメタデータは対象外|
+|status|識別子あり（例 1.0.0-rc.1）は development、なし（例 1.0.0）は stable|
+|files|配布先相対パスとLF正規化後のSHA-256。管理JSON自身は含まない|
+
+**stableは版番号の形式だけを示す。** 公開前の候補も該当する。タグの有無や指定方法では変化しない。
+正式公開はタグの指すコミットと公開済みReleaseで別途確認する。
+
+旧ツールはstableを拒否するため、管理元のツールを先に更新する。既存のdevelopmentはそのまま使える。
+旧untaggedはプレリリース識別子のない旧SHAから旧形式を再構築し、管理情報全体が一致する場合だけ受理する。
+同じSHAでも移行前の --check は1、同期するとstableになる。手編集で移行しない。
 
 ## 削除を伴う更新と切り戻し
 
@@ -39,7 +71,7 @@ dry-run、同期、--check、Git差分の確認を経て、切り戻しを新し
 
 ## 保守
 
-番号は VERSION のみで決める。初版は開発中。互換性を壊す運用・手順変更はMajor、規約・任意機能・書式追加はMinor、意味を変えない訂正はPatch。
+番号は VERSION のみで決める。互換性を壊す運用・手順変更はMajor、規約・任意機能・書式追加はMinor、意味を変えない訂正はPatch。
 [変更履歴](CHANGELOG.md)を更新し、開発中はプレリリース識別子を付ける。
 競合時は停止し差分を別途保存する。固有補足をAGENTS.mdへ、共通改善をこのリポジトリへのPRに分離する。
 管理情報と配布物を確認済みの同期時点へ戻してから再試行する。未管理の同名ファイルは所有者と移動先を決める。
@@ -48,7 +80,8 @@ dry-run、同期、--check、Git差分の確認を経て、切り戻しを新し
 
 Git 2.31以上、完全なローカル履歴を使う。旧SHAがない場合は配布に使ったブランチや保全したbundleから復元する。
 指定はHEAD、ブランチ、タグ、SHA。VERSION と workflow 直下・templates 直下の通常のUTF-8 Markdownを同一コミットから読む。
-改行はLFで比較し、新規書込はLF。status はプレリリースなら development、それ以外も公開を推定せず untagged とする。正式公開は別途タグとReleaseで確認する。
+改行はLFで比較し、新規書込はLF。ネットワークや同期時刻には依存しない。
+通常同期とdry-runの成功は0。競合や入力エラーは2。
 --dry-run は変更予定を列挙する。--check は一致0、差分1、競合・実行エラー2。競合は全モードで停止する。
 同期対象に未解決のマージ競合や削除作業があれば、HEAD・index・作業ツリーを照合して停止する。無関係な変更は許容し、indexは更新しない。
 

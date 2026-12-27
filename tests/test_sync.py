@@ -164,13 +164,17 @@ class Sync(unittest.TestCase):
         self.assertEqual(self.call("--check"), 1)
         self.assertEqual(self.call("--dry-run"), 0)
         self.assertEqual(before, state(self.dst))
+        self.assertEqual(index.read_bytes(), saved)
         self.readme.write_bytes(b"local")
         self.reject("README.md: ローカル変更")
         self.readme.write_bytes(before[self.readme.relative_to(self.dst)])
         self.call()
         self.assertEqual(json.loads(self.meta.read_bytes()), dict(legacy, status="stable"))
         self.assertEqual(self.call("--check"), 0)
-        self.assertEqual(git(self.dst, "diff", "--name-only"), "docs/development/" + sync.META)
+        self.assertEqual(index.read_bytes(), saved)
+        # diff 自身による作業ツリーの時刻情報の書き戻しを防ぐ。
+        changed = git(self.dst, "--no-optional-locks", "diff", "--name-only")
+        self.assertEqual(changed, "docs/development/" + sync.META)
         self.assertEqual(subprocess.run(cli + ["--check"], capture_output=True).returncode, 2)
         self.assertEqual(index.read_bytes(), saved)
 

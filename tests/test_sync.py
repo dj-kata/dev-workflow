@@ -62,11 +62,17 @@ class Sync(unittest.TestCase):
         with patch("sys.argv", ["sync", "--target", str(target or self.dst), *args]):
             return sync.run()
 
-    def reject(self, **kwargs):
-        before = state(self.dst)
-        with self.assertRaises((ValueError, OSError)):
-            self.call(**kwargs)
-        self.assertEqual(before, state(self.dst))
+    def reject(self, reason, *args, **kwargs):
+        def protected():
+            index = self.dst / ".git/index"
+            return (state(self.dst), state(self.src),
+                    index.read_bytes() if index.exists() else None,
+                    list(self.dst.glob(".workflow-*")))
+
+        before = protected()
+        with self.assertRaisesRegex(ValueError, reason):
+            self.call(*args, **kwargs)
+        self.assertEqual(before, protected())
 
     def test_lifecycle(self):
         for n in ("AGENTS.md", "work"):
@@ -107,38 +113,64 @@ class Sync(unittest.TestCase):
         self.assertEqual(self.readme.read_bytes(), b"old\r\n")
 
     def test_conflicts(self):
+        self.assertEqual(self.call("--check"), 1)
         self.base.mkdir(parents=True)
         self.readme.write_bytes(b"mine")
-        self.reject()
-        self.readme.unlink()
+        self.reject("README.md: 未管理")
+
+    def test_local_edits(self):
         self.call()
         self.update()
         extra = self.base / "mine.md"
         extra.write_bytes(b"keep")
-        self.readme.write_bytes(b"local")
-        self.reject()
-        self.readme.write_bytes(b"old\n")
-        (self.base / "旧 文書.md").write_bytes(b"edited")
-        self.reject()
-        info = json.loads(self.meta.read_bytes())
-        self.meta.write_bytes(b"{")
-        self.reject()
-        for name in ("../x.md", "C:evil.md", "NUL.md", "mine.md"):
-            forged = dict(info, files={name: hashlib.sha256(b"keep").hexdigest()})
-            self.meta.write_text(json.dumps(forged))
-            self.reject()
+        for path in (self.readme, self.base / "旧 文書.md"):
+            with self.subTest(path=path):
+                self.assertEqual(self.call("--check", "--ref", self.old), 0)
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(b"edited")
+                    self.reject(re.escape(path.name) + ": ローカル変更")
+                finally:
+                    path.write_bytes(original)
+
+    def test_invalid_metadata(self):
+        self.call()
+        (self.base / "mine.md").write_bytes(b"keep")
+        original = self.meta.read_bytes()
+        info = json.loads(original)
+        cases = [
+            ("管理JSON", b"{", "管理JSON"),
+            ("schema", dict(info, schema_version=2), "schema_version"),
+            ("version", dict(info, version="wrong"), "旧コミットが不一致"),
+            ("commit", dict(info, source_commit="0" * 40), "Git失敗.*rev-parse"),
+            ("mine", dict(info, files={"mine.md": hashlib.sha256(b"keep").hexdigest()}),
+             "旧コミットが不一致"),
+        ]
+        for name in ("../x.md", "/abs.md", "C:evil.md", "C:/abs.md", "NUL.md"):
+            cases.append((name, dict(info, files={name: "0" * 64}), "不正なパス"))
+        for label, forged, reason in cases:
+            with self.subTest(label=label):
+                self.assertEqual(self.call("--check"), 0)
+                try:
+                    data = forged if isinstance(forged, bytes) else json.dumps(forged).encode()
+                    self.meta.write_bytes(data)
+                    self.reject(reason)
+                finally:
+                    self.meta.write_bytes(original)
 
     def test_invalid(self):
-        with self.assertRaises(ValueError):
-            self.call("--ref", "missing")
-        self.reject(target=self.src)
-        self.reject(target=self.w)
-        self.reject(target=self.dst / "absent")
-        with patch.object(sync, "ROOT", Path(sync.__file__).resolve().parents[1]):
-            cli = ["python", "tools/sync.py", "--target", str(self.dst)]
-            self.assertEqual(subprocess.call(cli + ["--check", "--ref", "missing"]), 2)
+        self.assertEqual(self.call("--check"), 1)
+        self.reject("Git失敗.*missing", "--ref", "missing")
+        self.reject("管理元への同期禁止", target=self.src)
+        self.reject("Gitルート", target=self.w)
+        self.reject("Gitルート", target=self.dst / "absent")
+        cli = ["python", "tools/sync.py", "--target", str(self.dst)]
+        result = subprocess.run(cli + ["--check", "--ref", "missing"], capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn(b"missing", result.stderr)
 
     def test_link(self):
+        self.assertEqual(self.call("--check"), 1)
         outside = self.src / "outside"
         outside.mkdir()
         link = self.dst / "docs"
@@ -146,7 +178,7 @@ class Sync(unittest.TestCase):
             subprocess.check_call(["cmd", "/c", "mklink", "/J", str(link), str(outside)])
         else:
             link.symlink_to(outside, target_is_directory=True)
-        self.reject()
+        self.reject("リンク禁止")
         self.assertEqual(list(outside.iterdir()), [])
 
     def assert_git_conflict(self, path, reason):

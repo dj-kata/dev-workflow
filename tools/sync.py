@@ -129,9 +129,14 @@ def plan(base, new):
     recorded = read(base / META)
     old = {}
     if recorded is not None:
-        meta = json.loads(recorded)
+        try:
+            meta = json.loads(recorded)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError("管理JSON不正") from exc
         require(isinstance(meta, dict) and isinstance(meta.get("files"), dict),
                 "管理情報の形式不正")
+        require(type(meta.get("schema_version")) is int and meta["schema_version"] == 1,
+                "schema_version不正")
         for name in meta["files"]:
             portable(name)
         sha = meta.get("source_commit")

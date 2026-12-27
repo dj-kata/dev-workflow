@@ -1,0 +1,308 @@
+import unittest
+from dataclasses import replace
+from unittest.mock import Mock, patch
+
+from tools.project_api import ProjectAPI, ProjectError, load_config
+from tools.project_update import Request, execute, main
+from test_project_api import FakeGitHub, content
+
+REV = "2026-12-27T00:00:01Z"
+
+
+class UpdateTest(unittest.TestCase):
+    def setUp(self):
+        self.fake = FakeGitHub()
+        self.api = ProjectAPI(self.fake)
+        self.cfg = self.api.config
+
+    def request(self, **kw):
+        defaults = dict(repository="dj-kata/sdvx_helper", number=7, kind="issue",
+                        event="working", expected_revision=REV, expected_status="todo",
+                        expected_action="clear", expected_next_step_code="clear",
+                        next_step_code="working", apply=True)
+        defaults.update(kw)
+        return Request(**defaults)
+
+    def existing(self, **values):
+        self.fake.registered = True
+        self.fake.values.update(status="status_todo", category="category_task", target="target_now",
+                                **values)
+
+    def test_new_registration_dry_run_and_idempotent_apply(self):
+        req = self.request(register="theme", expected_category="clear")
+        dry = execute(self.api, replace(req, apply=False))
+        self.assertEqual(dry.status, "DRY_RUN_REGISTRATION")
+        self.assertEqual(self.fake.writes, [])
+        result = execute(self.api, req)
+        self.assertEqual(result.status, "UPDATED")
+        self.assertEqual(self.fake.values["category"], "category_theme")
+        self.assertEqual(self.fake.values["status"], "status_in_progress")
+        self.assertEqual(self.fake.values["next_step"], self.cfg.next_steps["working"])
+        self.assertEqual(execute(self.api, req).status, "UNCHANGED")
+        self.assertEqual(self.fake.writes.count(("add",)), 1)
+
+    def test_registered_update_dry_run_and_target_preserved(self):
+        self.existing()
+        req = self.request()
+        self.assertEqual(execute(self.api, replace(req, apply=False)).status, "DRY_RUN_CHANGE")
+        self.assertFalse(self.fake.writes)
+        self.assertEqual(execute(self.api, req).mutation_count, 2)
+        self.assertEqual(self.fake.values["target"], "target_now")
+        self.assertEqual(self.fake.values["category"], "category_task")
+        self.assertNotIn("target", [x[0] for x in self.fake.writes])
+
+    def test_unset_and_clear_distinct(self):
+        self.existing(next_step=self.cfg.next_steps["candidate"])
+        execute(self.api, self.request(next_step_code=None, expected_next_step_code=None))
+        self.assertEqual(self.fake.values["next_step"], self.cfg.next_steps["candidate"])
+        execute(self.api, self.request(next_step_code="clear", expected_status="in_progress",
+                                       expected_next_step_code="candidate"))
+        self.assertIsNone(self.fake.values["next_step"])
+        self.assertIn(("next_step", None), self.fake.writes)
+
+    def test_explicit_registration_kind_and_parent(self):
+        for raw, register, event in (
+            (content(parent=True), "theme", "working"),
+            (content("pr"), "theme", "working"),
+            (content(), "owner_action", "review"),
+            (content(parent=True), "owner_action", "working"),
+        ):
+            self.fake.raw_content = raw
+            with self.assertRaises(ProjectError):
+                execute(self.api, self.request(kind="pr" if raw["__typename"] == "PullRequest" else "issue",
+                    register=register, event=event, next_step_code="review"))
+        self.assertFalse(self.fake.writes)
+        self.fake.raw_content = content(parent=True)
+        execute(self.api, self.request(register="owner_action", event="review",
+                                      next_step_code="review", expected_category="clear"))
+        self.assertEqual(self.fake.values["category"], "category_task")
+        self.assertEqual(self.fake.values["action"], "action_review")
+
+    def test_no_registration_without_explicit_reason_or_category_only(self):
+        for category in (None, "theme"):
+            with self.assertRaisesRegex(ProjectError, "NOT_REGISTERED"):
+                execute(self.api, self.request(category=category))
+        self.assertFalse(self.fake.writes)
+
+    def test_required_owner_action_guidance_validated_before_add(self):
+        self.fake.raw_content = content(parent=True)
+        with self.assertRaisesRegex(ProjectError, "OWNER_ACTION_REQUIRES_NEXT_STEP"):
+            execute(self.api, self.request(register="owner_action", event="review", next_step_code=None))
+        self.assertFalse(self.fake.writes)
+
+    def test_clear_requires_specific_resolution(self):
+        self.existing(action="action_review", next_step=self.cfg.next_steps["review"])
+        req = self.request(event="resume", next_step_code="resume", expected_action="review",
+                           expected_next_step_code="review", resolved_action="setup")
+        with self.assertRaisesRegex(ProjectError, "OWNER_ACTION_NOT_RESOLVED"):
+            execute(self.api, req)
+        self.assertFalse(self.fake.writes)
+        execute(self.api, replace(req, resolved_action="review"))
+        self.assertIsNone(self.fake.values["action"])
+        self.assertEqual(self.fake.values["next_step"], self.cfg.next_steps["resume"])
+
+    def test_pending_action_not_erased_or_overwritten(self):
+        self.existing(action="action_review", next_step=self.cfg.next_steps["review"])
+        req = self.request(event="working", next_step_code="working", expected_action="review",
+                           expected_next_step_code="review")
+        with self.assertRaisesRegex(ProjectError, "OWNER_ACTION_PENDING"):
+            execute(self.api, req)
+        with self.assertRaisesRegex(ProjectError, "OWNER_ACTION_NOT_RESOLVED"):
+            execute(self.api, replace(req, event="verification", next_step_code="verification"))
+        self.assertFalse(self.fake.writes)
+        execute(self.api, replace(req, event="verification", next_step_code="verification",
+                                  resolved_action="review"))
+        self.assertEqual(self.fake.values["action"], "action_verification")
+
+    def test_manual_next_step_unknown_not_overwritten(self):
+        self.existing(next_step="private-only manual text")
+        with self.assertRaisesRegex(ProjectError, "STALE_PROJECT_FIELDS"):
+            execute(self.api, self.request())
+        self.assertFalse(self.fake.writes)
+        # An unrelated status update leaves manual text untouched.
+        execute(self.api, self.request(next_step_code=None, expected_next_step_code=None))
+        self.assertEqual(self.fake.values["next_step"], "private-only manual text")
+
+    def test_terminal_completed_vs_not_planned_merged_vs_closed(self):
+        for raw in (content(state="OPEN"), content(state="CLOSED", reason="NOT_PLANNED"),
+                    content("pr", state="CLOSED")):
+            self.fake.raw_content = raw
+            with self.assertRaisesRegex(ProjectError, "CONTENT_NOT_COMPLETED"):
+                execute(self.api, self.request(event="complete", next_step_code=None,
+                    kind="pr" if raw["__typename"] == "PullRequest" else "issue"))
+        self.fake.raw_content = content(state="CLOSED", reason="COMPLETED")
+        self.existing(next_step=self.cfg.next_steps["working"])
+        result = execute(self.api, self.request(event="complete", next_step_code=None,
+                                               expected_next_step_code="working"))
+        self.assertEqual(result.status, "UPDATED")
+        self.assertEqual(self.fake.values["status"], "status_done")
+        self.assertIsNone(self.fake.values["next_step"])
+        self.assertEqual(self.fake.writes[-1], ("status", "status_done"))
+        self.fake.raw_content = content("pr", state="MERGED")
+        self.fake.values["status"] = "status_todo"
+        execute(self.api, self.request(kind="pr", event="complete", next_step_code=None))
+        self.assertEqual(self.fake.values["status"], "status_done")
+
+    def test_stale_done_and_proven_reopen(self):
+        self.existing()
+        self.fake.values["status"] = "status_done"
+        with self.assertRaisesRegex(ProjectError, "DONE_ITEM_GUARD"):
+            execute(self.api, self.request(expected_status="done"))
+        req = self.request(event="reopen", next_step_code=None, expected_status="done")
+        with self.assertRaisesRegex(ProjectError, "REOPEN_NOT_PROVEN"):
+            execute(self.api, req)
+        self.fake.raw_content = content(reopened=self.fake.item_revision)
+        with self.assertRaisesRegex(ProjectError, "REOPEN_NOT_PROVEN"):
+            execute(self.api, req)
+        self.fake.raw_content = content(reopened=REV)
+        result = execute(self.api, req)
+        self.assertEqual(result.status, "UPDATED")
+        self.assertEqual(execute(self.api, req).status, "UNCHANGED")
+
+    def test_stale_content_item_and_missing_expected_values(self):
+        self.existing()
+        cases = (
+            self.request(expected_revision="2026-12-27T00:00:00Z"),
+            self.request(expected_item_revision="2026-12-26T00:00:00Z"),
+            self.request(expected_revision=None),
+            self.request(expected_status=None),
+            self.request(expected_next_step_code=None),
+        )
+        for req in cases:
+            with self.subTest(req=req):
+                with self.assertRaises(ProjectError):
+                    execute(self.api, req)
+        self.assertFalse(self.fake.writes)
+
+    def test_competing_manual_change_detected_before_write(self):
+        self.existing()
+        reads = 0
+        def hook(fake, variables):
+            nonlocal reads
+            if not variables["cursor"]:
+                reads += 1
+                if reads == 2:
+                    fake.values["target"] = "target_candidate"
+                    fake.item_revision = "2026-12-27T00:03:00Z"
+        self.fake.read_hook = hook
+        with self.assertRaisesRegex(ProjectError, "PROJECT_ITEM_CONFLICT"):
+            execute(self.api, self.request())
+        self.assertFalse(self.fake.writes)
+
+    def test_competing_manual_change_after_write_detected(self):
+        self.existing()
+        self.fake.mutate_hook = lambda fake, key: fake.values.update(action="action_setup")
+        with self.assertRaisesRegex(ProjectError, "PARTIAL_OR_UNCERTAIN"):
+            execute(self.api, self.request())
+        self.assertEqual(len(self.fake.writes), 1)
+        self.assertEqual(self.fake.values["status"], "status_todo")
+        self.assertEqual(self.fake.values["action"], "action_setup")
+
+    def test_partial_failure_and_explicit_retry(self):
+        self.existing()
+        self.fake.fail_write_number = 2
+        req = self.request()
+        with self.assertRaisesRegex(ProjectError, "PARTIAL_OR_UNCERTAIN"):
+            execute(self.api, req)
+        self.assertEqual(self.fake.values["next_step"], self.cfg.next_steps["working"])
+        self.assertEqual(self.fake.values["status"], "status_todo")
+        self.fake.fail_write_number = None
+        with self.assertRaisesRegex(ProjectError, "STALE_PROJECT_FIELDS"):
+            execute(self.api, req)
+        writes = len(self.fake.writes)
+        result = execute(self.api, replace(req, retry_partial=True))
+        self.assertEqual(result.status, "UPDATED")
+        self.assertEqual(len(self.fake.writes), writes + 1)
+        self.assertEqual(self.fake.writes[-1], ("status", "status_in_progress"))
+
+    def test_uncertain_write_then_no_duplicate(self):
+        self.existing()
+        self.fake.fail_write_number = 2
+        self.fake.fail_after_write = True
+        req = self.request()
+        with self.assertRaisesRegex(ProjectError, "PARTIAL_OR_UNCERTAIN"):
+            execute(self.api, req)
+        writes = len(self.fake.writes)
+        self.assertEqual(execute(self.api, req).status, "UNCHANGED")
+        self.assertEqual(len(self.fake.writes), writes)
+
+    def test_registration_uncertainty_retry_no_duplicate(self):
+        self.fake.omit_registration = True
+        req = self.request(register="theme", expected_category="clear", expected_status="todo")
+        with self.assertRaisesRegex(ProjectError, "PARTIAL_OR_UNCERTAIN"):
+            execute(self.api, req)
+        self.assertEqual(self.fake.writes, [("add",)])
+        self.fake.omit_registration = False
+        result = execute(self.api, replace(req, retry_partial=True))
+        self.assertEqual(result.status, "UPDATED")
+        self.assertEqual(self.fake.writes.count(("add",)), 1)
+
+    def test_content_revision_changes_between_plan_and_mutation(self):
+        self.existing()
+        calls = 0
+        def hook(fake):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                fake.raw_content = content(revision="2026-12-27T00:09:00Z")
+        self.fake.content_hook = hook
+        with self.assertRaisesRegex(ProjectError, "STALE_CONTENT_REVISION"):
+            execute(self.api, self.request())
+        self.assertFalse(self.fake.writes)
+
+    def test_schema_change_before_update(self):
+        self.existing()
+        reads = 0
+        def hook(fake, variables):
+            nonlocal reads
+            if reads == 0:
+                fake.fields[0]["id"] = "REPLACED_FIELD"
+            reads += 1
+        self.fake.read_hook = hook
+        with self.assertRaisesRegex(ProjectError, "PROJECT_SCHEMA_CHANGED"):
+            execute(self.api, self.request())
+        self.assertFalse(self.fake.writes)
+
+
+class CLITest(unittest.TestCase):
+    def args(self):
+        return ["--repository", "dj-kata/sdvx_helper", "--number", "7", "--kind", "issue",
+                "--event", "working", "--register", "theme"]
+
+    def test_default_dry_run_neutral_output(self):
+        f = FakeGitHub()
+        out = []
+        self.assertEqual(main(self.args(), client_factory=lambda:f, output=out.append), 0)
+        self.assertEqual(out, ["DRY_RUN_COMPLETED"])
+        self.assertFalse(f.writes)
+
+    def test_invalid_inputs_and_secret_not_echoed(self):
+        factory = Mock(side_effect=AssertionError("private token"))
+        for args in (self.args() + ["--number", "raw-secret-value"],
+                     self.args() + ["--apply"],
+                     self.args() + ["--next-step-code", "private-only manual text"],
+                     self.args() + ["--repository", "user/private"],
+                     self.args() + ["--invalid", "private token"]):
+            out = []
+            self.assertEqual(main(args, client_factory=factory, output=out.append), 2)
+            self.assertEqual(out, ["INPUT_OR_CONFIGURATION_INVALID"])
+        factory.assert_not_called()
+
+    def test_private_conflicts_and_unexpected_errors_neutral(self):
+        f = FakeGitHub()
+        out = []
+        f.registered = True
+        f.values.update(status="status_todo", next_step="manual SECRET")
+        args = self.args() + ["--apply", "--expected-revision", REV, "--expected-status", "todo",
+                              "--expected-category", "clear", "--expected-next-step-code", "clear",
+                              "--next-step-code", "working"]
+        self.assertNotEqual(main(args, client_factory=lambda:f, output=out.append), 0)
+        self.assertEqual(out, ["UPDATE_BLOCKED"])
+        out.clear()
+        self.assertEqual(main(self.args(), client_factory=Mock(side_effect=RuntimeError("SECRET")),
+                              output=out.append), 1)
+        self.assertEqual(out, ["UNEXPECTED_FAILURE"])
+
+
+if __name__ == "__main__":
+    unittest.main()

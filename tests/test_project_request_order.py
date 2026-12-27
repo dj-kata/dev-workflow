@@ -51,6 +51,30 @@ class ProjectRequestOrderTest(unittest.TestCase):
                 self.assertEqual(Ledger(git, ANCHOR).read().terminal[101].state, "stale")
 
 
+class VerifiedNoopOrderTest(unittest.TestCase):
+    setup_project = ProjectRequestOrderTest.setup_project
+
+    def test_verified_unchanged_apply_advances_order(self):
+        fake, api = self.setup_project()
+        fake.values.update(action="action_verification",
+                           next_step=api.config.next_steps["verification"])
+        new = envelope(102, number=7, expected_revision="2026-12-27T00:00:01Z",
+                       event="verification", next_step_code="verification",
+                       expected_action="verification", expected_next_step_code="verification")
+        old = envelope(101, number=7, expected_revision="2026-12-27T00:00:01Z")
+        git = FakeGit()
+        self.assertTrue(w.process(FakeIngress([new]), Ledger(git, ANCHOR),
+                                  lambda: api, cfg(), clock=lambda: NOW))
+        self.assertEqual(fake.writes, [])  # P3 verified UNCHANGED, still an apply intent
+        self.assertEqual(Ledger(git, ANCHOR).read().terminal[102].state, "succeeded")
+        fake.values.update(action=None, next_step=api.config.next_steps["working"])
+        accesses = []
+        self.assertFalse(w.process(FakeIngress([old]), Ledger(git, ANCHOR),
+                                   lambda: accesses.append(True), cfg(), clock=lambda: NOW))
+        self.assertEqual(accesses, [])
+        self.assertEqual(Ledger(git, ANCHOR).read().terminal[101].state, "stale")
+
+
 class PrivateRevisionOrderTest(unittest.TestCase):
     setup_project = ProjectRequestOrderTest.setup_project
 

@@ -90,6 +90,21 @@ class GitHistoryTests(unittest.TestCase):
         directory = self.enterContext(TemporaryDirectory())
         return LocalFixture(directory, count)
 
+    def test_private_git_history_accepts_verified_stale_terminal_without_started(self):
+        fixture = self.start(1)
+        # Actual Git tree append of a standalone stale rejection against a
+        # previously confirmed apply to this exact synthetic target.
+        record = Record(2, D, 3, "stale", target_key=f"{1:064x}",
+                        request_created_at="2026-12-26T23:59:59.000000Z", apply=True)
+        fixture.git("read-tree", fixture.tree_sha(fixture.head))
+        blob = fixture.git("hash-object", "-w", "--stdin", data=record.encode()).decode().strip()
+        fixture.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{record.path}")
+        tree = fixture.git("write-tree").decode().strip()
+        head = fixture.commit_tree(tree, fixture.head)
+        snapshot = Ledger(LocalAPI(fixture, head), fixture.anchor).read()
+        self.assertEqual(snapshot.terminal[2], record)
+        self.assertNotIn(2, snapshot.started)
+
     def test_fresh_history_matches_ledger_and_head_unchanged_skips_transfer(self):
         fixture = self.start(10)
         api = LocalAPI(fixture)

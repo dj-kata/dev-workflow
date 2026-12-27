@@ -172,9 +172,11 @@ class Sync(unittest.TestCase):
         self.assertEqual(json.loads(self.meta.read_bytes()), dict(legacy, status="stable"))
         self.assertEqual(self.call("--check"), 0)
         self.assertEqual(index.read_bytes(), saved)
-        # diff 自身による作業ツリーの時刻情報の書き戻しを防ぐ。
-        changed = git(self.dst, "--no-optional-locks", "diff", "--name-only")
-        self.assertEqual(changed, "docs/development/" + sync.META)
+        # Gitのstatキャッシュ更新を避け、追加・削除も含め全ファイルを直接比較。
+        expected = dict(before)
+        expected[self.meta.relative_to(self.dst)] = sync.encode_meta(dict(legacy, status="stable"))
+        self.assertEqual(state(self.dst), expected)
+        self.assertEqual(index.read_bytes(), saved)
         self.assertEqual(subprocess.run(cli + ["--check"], capture_output=True).returncode, 2)
         self.assertEqual(index.read_bytes(), saved)
 

@@ -1,3 +1,6 @@
+from contextlib import redirect_stderr
+from io import StringIO
+import shutil
 import hashlib
 import json
 import os
@@ -145,6 +148,91 @@ class Sync(unittest.TestCase):
             link.symlink_to(outside, target_is_directory=True)
         self.reject()
         self.assertEqual(list(outside.iterdir()), [])
+
+    def transaction(self):
+        self.call()
+        self.update()
+        (self.base / "mine.md").write_bytes(b"keep")
+        return sync.plan(self.base, sync.snapshot("HEAD"))
+
+    def test_replace_boundaries(self):
+        changes = self.transaction()
+        before = state(self.dst)
+        original = Path.replace
+        # 新規、更新、削除、最後の管理情報について実移動の前後に注入。
+        for path, raw, data in changes:
+            for phase, enabled in (("backup", raw is not None), ("install", data is not None)):
+                if not enabled:
+                    continue
+                for after in (False, True):
+                    for error in (KeyboardInterrupt, OSError):
+                        with self.subTest(path=path, phase=phase, after=after, error=error):
+                            def inject(src, dst):
+                                hit = (src == path if phase == "backup"
+                                       else dst == path and src.name.isdigit())
+                                if hit and not after:
+                                    raise error("before")
+                                result = original(src, dst)
+                                if hit:
+                                    raise error("after")
+                                return result
+
+                            with patch.object(Path, "replace", inject):
+                                with self.assertRaisesRegex(error, "after" if after else "before"):
+                                    sync.apply(self.dst, changes)
+                            self.assertEqual(before, state(self.dst))
+                            self.assertFalse(list(self.dst.glob(".workflow-*")))
+        self.call()
+        self.assertEqual(self.call("--check"), 0)
+
+    def test_interrupted_rollback(self):
+        changes = self.transaction()
+        before = state(self.dst)
+        original = Path.replace
+        for first, second in [(OSError, OSError), (OSError, KeyboardInterrupt),
+                              (KeyboardInterrupt, KeyboardInterrupt)]:
+            with self.subTest(first=first, second=second):
+                def inject(src, dst):
+                    if dst == self.meta:
+                        if src.name.isdigit():
+                            raise first("write")
+                        raise second("restore")
+                    return original(src, dst)
+
+                with patch.object(Path, "replace", inject), redirect_stderr(StringIO()) as log:
+                    with self.assertRaisesRegex(second, "restore") as caught:
+                        sync.apply(self.dst, changes)
+                self.assertIsInstance(caught.exception.__context__, first)
+                work, = self.dst.glob(".workflow-*")
+                self.assertIn(str(work), log.getvalue())
+                paths = json.loads((work / "paths.json").read_bytes())
+                for i, (p, raw, _) in enumerate(changes):
+                    self.assertEqual(self.dst / paths[i], p)
+                    if raw is not None:
+                        self.assertEqual((work / f"old-{i}").read_bytes(), raw)
+                undo = [(*change, work / f"old-{i}") for i, change in enumerate(changes)]
+                sync.rollback(undo, [])
+                shutil.rmtree(work)
+                self.assertEqual(state(self.dst), before)
+        self.call()
+        self.assertEqual(self.call("--check"), 0)
+
+    def test_prepare_and_cleanup(self):
+        changes = self.transaction()
+        before = state(self.dst)
+        with patch.object(Path, "write_bytes", side_effect=OSError("prepare")):
+            with self.assertRaisesRegex(OSError, "prepare"):
+                sync.apply(self.dst, changes)
+        self.assertEqual(state(self.dst), before)
+        self.assertFalse(list(self.dst.glob(".workflow-*")))
+        with patch.object(shutil, "rmtree", side_effect=OSError("cleanup")), redirect_stderr(StringIO()) as log:
+            sync.apply(self.dst, changes)
+        work, = self.dst.glob(".workflow-*")
+        self.assertIn("後片付け失敗", log.getvalue())
+        saved = state(work)
+        self.call()
+        self.assertEqual(self.call("--check"), 0)
+        self.assertEqual(state(work), saved)
 
     def test_recovery(self):
         self.call()

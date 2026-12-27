@@ -132,43 +132,63 @@ def plan(base, new):
     return changes
 
 
+def rollback(undo, created):
+    for path, raw, data, backup in reversed(undo):
+        if raw is not None:
+            # 退避前に失敗した場合は元ファイルをそのまま残す。
+            if inspect(backup) is not None:
+                require(read(backup) == raw, f"退避内容不一致: {backup}")
+                require(read(path) in (None, data), f"復元先に別の変更: {path}")
+                backup.replace(path)
+        elif inspect(path) is not None:
+            require(read(path) == data, f"追加先に別の変更: {path}")
+            path.unlink()
+        require(read(path) == raw, f"復元未確認: {path}")
+    for folder in reversed(created):
+        if inspect(folder) is not None:
+            folder.rmdir()
+
+
 def apply(target, changes):
-    # 全データを先に準備。失敗時は逆順で旧ファイルを戻す。
     work = Path(tempfile.mkdtemp(prefix=".workflow-", dir=target))
     undo, created = [], []
-    preserve = False
+    cleanup = False
     try:
-        for i, (path, raw, data) in enumerate(changes):
+        paths = [p.relative_to(target).as_posix() for p, _, _ in changes]
+        (work / "paths.json").write_text(json.dumps(paths), encoding="utf-8")
+        for i, (_, _, data) in enumerate(changes):
             if data is not None:
                 (work / str(i)).write_bytes(data)
         for i, (path, raw, data) in enumerate(changes):
             require(read(path) == raw, f"検査後に変更: {path}")
             for parent in reversed(path.parents):
                 if inspect(parent) is None:
-                    parent.mkdir()
                     created.append(parent)
+                    parent.mkdir()
             backup = work / ("old-" + str(i))
+            undo.append((path, raw, data, backup))
             if raw is not None:
                 path.replace(backup)
-            undo.append((path, backup if raw is not None else None))
             if data is not None:
                 (work / str(i)).replace(path)
+            require(read(path) == data, f"配置未確認: {path}")
     except BaseException:
         try:
-            for path, backup in reversed(undo):
-                if backup:
-                    backup.replace(path)
-                else:
-                    path.unlink(missing_ok=True)
-            for folder in reversed(created):
-                folder.rmdir()
-        except OSError as exc:
-            preserve = True
-            raise RuntimeError(f"復元要確認: {work}") from exc
+            rollback(undo, created)
+        except BaseException:
+            print(f"復元未完了: {work} を保全し、paths.json の番号と old-番号を"
+                  "照合して原本を戻してください。README参照。", file=sys.stderr)
+            raise
+        cleanup = True
         raise
+    else:
+        cleanup = True
     finally:
-        if not preserve:
-            shutil.rmtree(work)
+        if cleanup:
+            try:
+                shutil.rmtree(work)
+            except OSError as exc:
+                print(f"後片付け失敗: {work} を確認してください: {exc}", file=sys.stderr)
 
 
 def run():

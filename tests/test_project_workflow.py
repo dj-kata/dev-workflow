@@ -43,7 +43,7 @@ class ProjectWorkflowTests(unittest.TestCase):
 
     def test_update_dryrun_command(self):
         args = w.build_command("update", self.env, self.event())
-        self.assertTrue(args[1].endswith("tools/project_update.py"))
+        self.assertEqual(Path(args[1]), w.ROOT / "tools" / "project_update.py")
         self.assertNotIn("--apply", args)
         self.assertNotIn("--register", args)
         self.assertIn("--expected-revision", args)
@@ -118,7 +118,7 @@ class ProjectWorkflowTests(unittest.TestCase):
 
     def test_reconcile_manual_and_schedule(self):
         args = w.build_command("reconcile", self.env, self.event({}))
-        self.assertTrue(args[1].endswith("tools/project_reconcile.py"))
+        self.assertEqual(Path(args[1]), w.ROOT / "tools" / "project_reconcile.py")
         self.assertNotIn("--apply", args)
         with self.assertRaises(w.Rejected):
             w.build_command("reconcile", self.env, self.event({"note": "private"}))

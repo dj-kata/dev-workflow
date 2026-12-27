@@ -293,11 +293,13 @@ def execute(api, request):
             # Every request-derived registration precondition is evaluated
             # identically for a preview and a write, before attempting add.
             _validate_new_registration(schema, request, desired, expected)
+            api.require_fresh_registration(schema, content)
             if not request.apply:
                 return Result("DRY_RUN_REGISTRATION")
             check_context()
             if api.find(schema, content) is not None:
                 raise ProjectError("REGISTRATION_CHANGED", 4)
+            api.require_fresh_registration(schema, content)
             attempted = True
             new_id = api.add(schema, content)
             mutations += 1

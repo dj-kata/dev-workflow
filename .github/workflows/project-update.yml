@@ -153,6 +153,7 @@ permissions:
 concurrency:
   group: project-automation
   cancel-in-progress: false
+  queue: max
 
 jobs:
   gate:

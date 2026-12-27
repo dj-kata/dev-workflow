@@ -123,7 +123,6 @@ def build_command(mode, env, event):
             cmd += ["--register", registration]
         apply = boolean(inputs, "apply")
         retry = boolean(inputs, "retry_partial")
-        require(not retry or apply)
         if retry:
             cmd += ["--retry-partial"]
     else:

@@ -100,7 +100,15 @@ class FakeLedger:
         return tuple((ident, digest, run) for ident, (digest, run) in self.records.items()
                      if ident not in self.terminal)
 
-    def claim(self, ident, digest, run):
+    def replay_status(self, ident, digest, **metadata):
+        if ident not in self.records:
+            return "UNKNOWN"
+        if self.records[ident][0] != digest:
+            return "DIGEST_CONFLICT"
+        return "REPLAY_TERMINAL" if ident in self.terminal else "UNCERTAIN_STARTED"
+
+    def claim(self, ident, digest, run, *, target_key, request_created_at, apply):
+        assert len(target_key) == 64 and request_created_at.endswith("Z") and type(apply) is bool
         self.events.append(("claim", ident))
         if self.claim_outcome:
             return self.claim_outcome

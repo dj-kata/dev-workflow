@@ -10,12 +10,12 @@ try:
     from .project_api import GraphQLClient, ProjectAPI, ProjectError, load_config
     from .project_update import execute, _timestamp
     from .project_request_ingress import IngressClient, IngressConfig, IngressError, REQUEST_EVENTS
-    from .project_request_ledger import Ledger
+    from .project_request_ledger import Ledger, target_key, canonical_created_at
 except ImportError:
     from project_api import GraphQLClient, ProjectAPI, ProjectError, load_config
     from project_update import execute, _timestamp
     from project_request_ingress import IngressClient, IngressConfig, IngressError, REQUEST_EVENTS
-    from project_request_ledger import Ledger
+    from project_request_ledger import Ledger, target_key, canonical_created_at
 
 OWNER = "dj-kata"
 OWNER_ID = 61326119
@@ -268,6 +268,16 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
             continue
         if req.apply and (config.apply_not_before is None or envelope.created_at < config.apply_not_before):
             continue
+        metadata = dict(target_key=target_key(req.repository, req.kind, req.number),
+                        request_created_at=canonical_created_at(envelope.created_at),
+                        apply=req.apply)
+        # A complete verified ledger snapshot precedes this scan. Terminal
+        # replays do not require re-listing every public comment: they can
+        # never authorize a write. A new claim still rechecks head/CAS.
+        replay = ledger.replay_status(envelope.comment_id, envelope.digest, **metadata)
+        if replay == "REPLAY_TERMINAL":
+            continue
+        require(replay == "UNKNOWN")
         # Revalidation before claim and once more immediately before P3.
         # Claim is a durable private receipt, not a Project mutation.
         def revalidate():
@@ -284,8 +294,13 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
         except (IngressError, Rejected):
             failed = True
             continue
-        outcome = ledger.claim(envelope.comment_id, envelope.digest, config.run_id)
+        outcome = ledger.claim(envelope.comment_id, envelope.digest, config.run_id, **metadata)
         if outcome == "REPLAY_TERMINAL":
+            continue
+        if outcome == "STALE_ORDER":
+            # The private ledger already recorded the rejection. Never
+            # instantiate the Project API for this older request.
+            failed = True
             continue
         require(outcome == "CLAIMED")
         state = "uncertain"

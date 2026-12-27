@@ -7,13 +7,29 @@ from unittest.mock import Mock, MagicMock, patch
 import urllib.error
 
 from tools import project_request_ledger as ledger
-from tools.project_request_ledger import Commit, GitHubLedgerAPI, Ledger, LedgerError, Record
+from tools.project_request_ledger import Commit, GitHubLedgerAPI, Ledger as ProductionLedger, LedgerError, Record
 
 
 D1 = "1" * 64
 D2 = "2" * 64
 ANCHOR = "a" * 40
 EMPTY = "b" * 40
+
+
+def fixture_metadata(request_id, apply=True):
+    return {"target_key": ledger.target_key("dj-kata/sdvx_helper", "issue", request_id),
+            "request_created_at": "2026-12-27T00:00:00.000000Z", "apply": apply}
+
+
+def fixture_record(request_id, digest, run_id, state, recovery_run_id=None):
+    return Record(request_id, digest, run_id, state, recovery_run_id,
+                  **fixture_metadata(request_id, state != "previewed"))
+
+
+class Ledger(ProductionLedger):
+    def claim(self, request_id, digest, run_id, **metadata):
+        return super().claim(request_id, digest, run_id,
+                             **(metadata or fixture_metadata(request_id)))
 
 
 class FakeGit:
@@ -98,13 +114,13 @@ class LedgerTests(unittest.TestCase):
         self.book.claim(5, D1, 10)
         tree = self.git.trees[self.git.commits[self.git.tip].tree]
         key = tree["requests/5/started.json"]
-        self.git.blobs[key] = Record(5, D2, 10, "started").encode()
+        self.git.blobs[key] = fixture_record(5, D2, 10, "started").encode()
         with self.assertRaises(LedgerError):
             Ledger(self.git, ANCHOR).read()
 
     def test_history_with_two_concurrent_claims_is_rejected(self):
         self.book.claim(5, D1, 10)
-        record = Record(6, D2, 11, "started")
+        record = fixture_record(6, D2, 11, "started")
         self.git.raw_append(record.path, record.encode())
         with self.assertRaises(LedgerError):
             Ledger(self.git, ANCHOR).read()
@@ -113,8 +129,8 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.book.claim(5, D1, 10), "CLAIMED")
         self.assertEqual(self.book.finish(5, D1, 10, "succeeded"), "FINISHED")
         snapshot = self.book.read()
-        self.assertEqual(snapshot.started[5], Record(5, D1, 10, "started"))
-        self.assertEqual(snapshot.terminal[5], Record(5, D1, 10, "succeeded"))
+        self.assertEqual(snapshot.started[5], fixture_record(5, D1, 10, "started"))
+        self.assertEqual(snapshot.terminal[5], fixture_record(5, D1, 10, "succeeded"))
         before = list(self.git.writes)
         self.assertEqual(self.book.claim(5, D1, 11), "REPLAY_TERMINAL")
         self.assertEqual(self.book.claim(5, D2, 11), "DIGEST_CONFLICT")
@@ -122,12 +138,12 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.git.writes, before)
 
     def test_preview_is_distinct_from_apply_and_orphan_is_uncertain(self):
-        self.assertEqual(self.book.claim(1, D1, 10), "CLAIMED")
-        self.assertEqual(self.book.claim(1, D1, 10), "UNCERTAIN_STARTED")
-        self.assertEqual(Ledger(self.git, ANCHOR).claim(1, D1, 11), "UNCERTAIN_STARTED")
+        self.assertEqual(self.book.claim(1, D1, 10, **fixture_metadata(1, False)), "CLAIMED")
+        self.assertEqual(self.book.claim(1, D1, 10, **fixture_metadata(1, False)), "UNCERTAIN_STARTED")
+        self.assertEqual(Ledger(self.git, ANCHOR).claim(1, D1, 11, **fixture_metadata(1, False)), "UNCERTAIN_STARTED")
         self.book.finish(1, D1, 10, "previewed")
         self.assertEqual(self.book.read().terminal[1].state, "previewed")
-        self.assertEqual(self.book.claim(1, D1, 12), "REPLAY_TERMINAL")
+        self.assertEqual(self.book.claim(1, D1, 12, **fixture_metadata(1, False)), "REPLAY_TERMINAL")
         with self.assertRaises(LedgerError):
             self.book.finish(1, D1, 10, "succeeded")
 
@@ -229,8 +245,8 @@ class LedgerTests(unittest.TestCase):
     def test_modified_and_deleted_history_require_stop(self):
         self.book.claim(1, D1, 10)
         saved_head = self.git.tip
-        path = Record(1, D1, 10, "started").path
-        self.git.raw_append(path, Record(1, D2, 10, "started").encode())
+        path = fixture_record(1, D1, 10, "started").path
+        self.git.raw_append(path, fixture_record(1, D2, 10, "started").encode())
         with self.assertRaises(LedgerError):
             Ledger(self.git, ANCHOR).claim(2, D1, 11)
         self.git.tip = saved_head
@@ -242,9 +258,9 @@ class LedgerTests(unittest.TestCase):
 
     def test_invalid_record_path_extra_field_and_forged_terminal(self):
         for path, raw in (
-            ("unrelated.txt", Record(1, D1, 10, "started").encode()),
-            (Record(1, D1, 10, "started").path, b'{"private": "raw data"}\n'),
-            (Record(1, D1, 10, "succeeded").path, Record(1, D1, 10, "succeeded").encode()),
+            ("unrelated.txt", fixture_record(1, D1, 10, "started").encode()),
+            (fixture_record(1, D1, 10, "started").path, b'{"private": "raw data"}\n'),
+            (fixture_record(1, D1, 10, "succeeded").path, fixture_record(1, D1, 10, "succeeded").encode()),
         ):
             with self.subTest(path=path):
                 self.git.tip = ANCHOR
@@ -280,8 +296,8 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(Ledger(self.git, ANCHOR).read().started, {})
 
     def test_invalid_record_fields_and_noncanonical_rejected(self):
-        valid = Record(2, D1, 10, "started")
-        for raw in (valid.encode().rstrip(), valid.encode().replace(b'"schema":1', b'"schema":true'),
+        valid = fixture_record(2, D1, 10, "started")
+        for raw in (valid.encode().rstrip(), valid.encode().replace(b'"schema":2', b'"schema":true'),
                     valid.encode().replace(b'"request_id":2', b'"request_id":2,"request_id":2'),
                     valid.encode().replace(b'"run_id":10', b'"run_id":0'),
                     valid.encode().replace(D1.encode(), b"invalid")):
@@ -386,7 +402,7 @@ class GitHubBoundaryTests(unittest.TestCase):
 
     def test_create_tree_only_canonical_public_record(self):
         api = GitHubLedgerAPI("synthetic", 123, opener=Mock())
-        record = Record(5, D1, 10, "started")
+        record = fixture_record(5, D1, 10, "started")
         with patch.object(api, "_call", return_value=({"sha": EMPTY}, None)) as call:
             self.assertEqual(api.create_tree(ANCHOR, record.path, record.encode()), EMPTY)
             payload = call.call_args.args[2]

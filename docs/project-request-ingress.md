@@ -24,13 +24,22 @@
 | 分離したprivate repoの専用branch | **採用**。固定 `dj-kata/project-request-ledger`、数値repo IDとPrivate状態を各API時に照合。専用のledger tokenのみに技術的な書込経路を限定、ownerの設定/認可が必須。管理repo/連携Appにはprivate repoアクセスを与えない |
 | Artifact/cache/runnerのローカルファイル | 有効期限・欠落・キャッシュ失効/再起動で耐久性なし。台帳として使わない |
 
-private ledgerの `project-request-ledger` branchは空treeのroot commitをownerが用意し、その固定SHAをanchorに設定する。各要求について `requests/<comment-id>/started.json`、その後の `terminal.json` を1ファイル1commitの線形履歴に追記。記録するのは要求comment ID、本文digest、run ID、定型状態（および放棄した場合の回復run ID）だけ。Project情報や要求本文を保存しない。既存recordの変更/削除/duplicate、foreign path、非線形親、tree不一致、破損、履歴欠落、repo identity/Private不一致を停止条件にする。
+private ledgerの `project-request-ledger` branchは空treeのroot commitをownerが用意し、その固定SHAをanchorに設定する。各要求について `requests/<comment-id>/started.json`、その後の `terminal.json` を1ファイル1commitの線形履歴に追記。schema 2では要求comment ID、本文digest、run ID、定型状態（および放棄した場合の回復run ID）に、privateなcanonical target key（公開repo/kind/numberの組のSHA-256）、実コメント作成UTC時刻（固定小数6桁）、apply/preview区分を加える。Projectの実フィールド・内部ID、要求本文や生targetは保存しない。target key・時刻・receiptはprivateだけに置き、公開入力/ログへ出さない。未有効化のschema 1は対象順序の証拠を持たないため、既存recordがあればfail closed。今回の前提は既存空台帳（実台帳未作成）であり、既存履歴を勝手に初期化・移行・消去しない。既存recordの変更/削除/duplicate、foreign path、非線形親、tree不一致、破損、履歴欠落、repo identity/Private不一致を停止条件にする。
 
-claimのcommitをvalidな親に対してnon-force ref updateし、読み戻しを検証してからProject処理する。同じID/違うdigest、同時競合、過去の処理済み要求は再実行しない。1つでも未確定のstartedがあれば、別要求も含めて全体を停止する。terminalは `previewed`（read-only検査）、`succeeded`（実apply後P3が最終状態検証）、`failed`（Project mutation前または確実な拒否）、`abandoned`（本人再確認後の未確定処理放棄）のみ。部分書込み/秘密通信エラー/中断/ack保存失敗など結果不明をterminal成功/失敗で埋めず、startedのまま停止する。dry-runでも耐久receiptを書込むが、Projectへの書込はゼロ。
+claimのcommitをvalidな親に対してnon-force ref updateし、読み戻しを検証してからProject処理する。同じID/違うdigest、同時競合、過去の処理済み要求は再実行しない。1つでも未確定のstartedがあれば、別要求も含めて全体を停止する。terminalは `previewed`（read-only検査）、`succeeded`（実apply後P3が最終状態検証）、`failed`（Project mutation前または確実な拒否）、`abandoned`（本人再確認後の未確定処理放棄）、`stale`（順序上の旧要求拒否）のみ。staleは実行権限を作らず単独terminalを追記するため、Project APIは初期化も呼出しもしない。部分書込み/秘密通信エラー/中断/ack保存失敗など結果不明をterminal成功/失敗で埋めず、startedのまま停止する。dry-runでも耐久receiptを書込むが、Projectへの書込はゼロ。
 
 **信頼境界:** private repoに連携App/第三者workflowを入れず、専用writer資格情報を保護Environmentだけに保存し、branchの強制push・削除を許さず管理者bypassを含めた保護を本人が確認する。Git commit author文字列やhash-chainだけでは、書込権限を持つ攻撃者の偽appendを防げない。owner自身または専用tokenを保有する者は信頼主体。コードは設定のowner attestationと固定private repo IDを要求するが、実際のtoken scope/Ruleset/bypass/connector未導入を低権限tokenで完全証明できないためpilotで確認する。古い正当なprefixへのforce-resetは前回の独立checkpointを持たないstateless runnerだけでは検出できない。保護が必須、重要な節目の信頼済みhead SHAを別途ownerが保存しcheckpointに設定する。保護解除・repo公開・token漏洩疑いでは停止、資格情報失効、owner再監査、機械的な履歴修復/再送禁止。
 
 履歴完全検証はfresh runnerでO(N)件のREST呼出しが必要。毎回すべての履歴・treeを厳密に検査するため、実サービスのレート制限や実行時間はMAX_HISTORYに達する前にも問題になる。pilotの少量運用向けであり、高頻度・長期の規模には未評価。100ページの受付上限、台帳最大履歴、API/権限/レート/時間超過はfail closed。自動切詰め・削除・rotating ledgerを実装しない。将来のscale/分割/checkpoint移行は別レビュー。
+
+## 同じ項目の要求順序（R6）
+
+同じcanonical targetに対して認証済みのコメント作成UTC時刻、同値の場合は数値comment IDの昇順を要求順序とする。承認の時刻・scanで発見した順・workflow runの順、公開Issue/PRのupdatedAtや人間が戻したフィールド値そのものを要求順序として使わない。
+
+- 最新の実apply（P3のUPDATEDまたは読み戻し確認済みUNCHANGED）を適用済みwatermarkとし、同じtargetのそれ以前の要求は拒否する。後で旧承認が届いた/定期catch-upで発見した場合も異なるrunnerから台帳全履歴を検証して拒否する。同じ秒はcomment IDの大小で判定。別repo/kind/numberの項目には影響しない。
+- Previewed・確実な失敗は適用済み順序を進めない。不明なstartedは全体hold。本人が再確認したabandoned applyは「成功」ではないが、部分変更の可能性があるため別の安全fenceとしてそれより古い同じtargetの要求を拒否する。abandoned previewはProject書込が無いのでfenceを進めない。
+- 先着の旧要求を後から遅れて承認して、ユーザーが一時的に元のProject状態へ戻した後でもobsoleteな指示を発動させない。意図的に同じ操作を再度行いたい場合は現在状態を確認し、別の新しいコメント/認可を作る。P3で実Project item revision・値の競合再照合は維持し、公開入力にPrivateなProjectV2Item revisionを要求しない。watermarkはP9の実行順序に関する独立のガードであり、手動編集の全履歴やP4/P6の操作履歴まですべて把握するものではない。
+- 順序検証・既存ID/digest/metadataの確認は同じ検証済みheadで行い、通常のnon-force追記/CAS/readbackに失敗したら実行しない。誤ったstale receipt・target/時刻/apply modeの変更等も台帳再読取時に拒否する。確定済みの同一receiptは検証済みin-process snapshotで判別して公開コメントを毎回全ページ再取得しないが、これは再実行権限ではない。未知の新規claimは引き続き公開情報の直前再読取・head検証・CASを行う。
 
 ## 本人の設定（レビュー・正式許可後）
 

@@ -8,7 +8,8 @@ uncertain: it is never authority for another execution.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -22,7 +23,7 @@ REPOSITORY = "dj-kata/project-request-ledger"
 BRANCH = "project-request-ledger"
 REF = "refs/heads/" + BRANCH
 API_BASE = "https://api.github.com/repos/" + REPOSITORY
-STATES = frozenset(("started", "previewed", "succeeded", "failed", "abandoned"))
+STATES = frozenset(("started", "previewed", "succeeded", "failed", "abandoned", "stale"))
 MAX_HISTORY = 10_000
 MAX_RESPONSE = 16 * 1024 * 1024
 MAX_RECORD = 512
@@ -53,6 +54,33 @@ def _id(value):
     return value
 
 
+def target_key(repository, kind, number):
+    """Private, canonical target key for the explicitly allowed public refs."""
+    require(repository in ("dj-kata/dev-workflow", "dj-kata/sdvx_helper")
+            and kind in ("issue", "pr") and type(number) is int and 0 < number <= 2**31 - 1,
+            "LEDGER_TARGET_INVALID")
+    return hashlib.sha256(json.dumps([repository, kind, number],
+                                    separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def canonical_created_at(value):
+    require(isinstance(value, datetime) and value.tzinfo is not None,
+            "LEDGER_CREATED_AT_INVALID")
+    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _created_at(value):
+    require(type(value) is str and re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z", value),
+        "LEDGER_CREATED_AT_INVALID")
+    try:
+        parsed = datetime.fromisoformat(value[:-1] + "+00:00")
+        require(canonical_created_at(parsed) == value, "LEDGER_CREATED_AT_INVALID")
+    except ValueError:
+        raise LedgerError("LEDGER_CREATED_AT_INVALID") from None
+    return value
+
+
 @dataclass(frozen=True, repr=False)
 class Record:
     request_id: int
@@ -60,16 +88,30 @@ class Record:
     run_id: int
     state: str
     recovery_run_id: int | None = None
+    target_key: str | None = None
+    request_created_at: str | None = None
+    apply: bool | None = None
 
     def __post_init__(self):
         _id(self.request_id)
         _digest(self.digest)
         _id(self.run_id)
         require(isinstance(self.state, str) and self.state in STATES)
+        _digest(self.target_key)
+        _created_at(self.request_created_at)
+        require(type(self.apply) is bool, "LEDGER_APPLY_MODE_INVALID")
+        require(self.state != "succeeded" or self.apply, "LEDGER_APPLY_MODE_INVALID")
+        require(self.state != "previewed" or not self.apply, "LEDGER_APPLY_MODE_INVALID")
         if self.state == "abandoned":
             _id(self.recovery_run_id)
         else:
             require(self.recovery_run_id is None)
+
+    @property
+    def order(self):
+        # Canonical fixed-width UTC timestamp compares lexically; comment
+        # numeric id disambiguates same-second requests.
+        return self.request_created_at, self.request_id
 
     @property
     def path(self):
@@ -78,8 +120,9 @@ class Record:
 
     def encode(self):
         value = {
-            "schema": 1, "request_id": self.request_id, "digest": self.digest,
-            "run_id": self.run_id, "state": self.state,
+            "schema": 2, "request_id": self.request_id, "digest": self.digest,
+            "run_id": self.run_id, "state": self.state, "target_key": self.target_key,
+            "request_created_at": self.request_created_at, "apply": self.apply,
         }
         if self.recovery_run_id is not None:
             value["recovery_run_id"] = self.recovery_run_id
@@ -90,11 +133,16 @@ class Record:
         try:
             require(isinstance(raw, bytes) and len(raw) <= MAX_RECORD)
             value = json.loads(raw)
-            fields = {"schema", "request_id", "digest", "run_id", "state"}
+            fields = {"schema", "request_id", "digest", "run_id", "state",
+                      "target_key", "request_created_at", "apply"}
+            # v1 has no target/order metadata; processing it as empty would
+            # make old successful requests invisible. No live v1 activation
+            # was approved; fail closed on any unorderable legacy record.
             require(type(value) is dict and set(value) in (fields, fields | {"recovery_run_id"})
-                    and type(value["schema"]) is int and value["schema"] == 1)
+                    and type(value["schema"]) is int and value["schema"] == 2)
             record = cls(value["request_id"], value["digest"], value["run_id"], value["state"],
-                         value.get("recovery_run_id"))
+                         value.get("recovery_run_id"), value["target_key"],
+                         value["request_created_at"], value["apply"])
             # Reject duplicate keys, alternative numeric forms, extra fields,
             # noncanonical encodings and any hidden/non-ledger data.
             require(raw == record.encode())
@@ -120,6 +168,31 @@ class Snapshot:
     blobs: dict = field(repr=False)
     started: dict = field(repr=False)
     terminal: dict = field(repr=False)
+
+
+def _same_request(a, b):
+    return (a.request_id, a.digest, a.target_key, a.request_created_at, a.apply) == (
+        b.request_id, b.digest, b.target_key, b.request_created_at, b.apply)
+
+
+def _advance_orders(applied, fences, record):
+    if record.state == "succeeded":
+        applied[record.target_key] = max(applied.get(record.target_key, record.order), record.order)
+    if record.state == "succeeded" or record.state == "abandoned" and record.apply:
+        # An abandoned apply may have changed Project fields. This is a
+        # conservative safety fence, NOT a confirmed applied watermark.
+        fences[record.target_key] = max(fences.get(record.target_key, record.order), record.order)
+
+
+def _orders(terminal):
+    applied, fences = {}, {}
+    for record in terminal.values():
+        _advance_orders(applied, fences, record)
+    return applied, fences
+
+
+def _is_stale(fences, record):
+    return record.target_key in fences and record.order <= fences[record.target_key]
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -329,6 +402,7 @@ class Ledger:
         if self.checkpoint is not None:
             require(self.checkpoint in ancestry or self.checkpoint in seen,
                     "LEDGER_CHECKPOINT_NOT_REACHED")
+        applied, fences = _orders(terminal)
         for value in reversed(commits):
             path, status, blob = value.files[0]
             require(status == "added" and isinstance(path, str) and path not in blobs,
@@ -339,16 +413,23 @@ class Ledger:
                 "LEDGER_BLOB_HASH_MISMATCH")
             record = Record.decode(raw)
             require(path == record.path, "LEDGER_RECORD_PATH_INVALID")
-            if record.state == "started":
-                require(record.request_id not in started, "LEDGER_DUPLICATE_CLAIM")
+            if record.state in ("started", "stale"):
+                require(record.request_id not in started and record.request_id not in terminal,
+                        "LEDGER_DUPLICATE_CLAIM")
                 require(not set(started) - set(terminal), "LEDGER_CONCURRENT_CLAIMS")
-                started[record.request_id] = record
+                stale = _is_stale(fences, record)
+                require(stale == (record.state == "stale"), "LEDGER_REQUEST_ORDER_INVALID")
+                if stale:
+                    terminal[record.request_id] = record
+                else:
+                    started[record.request_id] = record
             else:
                 original = started.get(record.request_id)
                 require(original is not None and record.request_id not in terminal
-                        and original.digest == record.digest and original.run_id == record.run_id,
+                        and _same_request(original, record) and original.run_id == record.run_id,
                         "LEDGER_TERMINAL_MISMATCH")
                 terminal[record.request_id] = record
+                _advance_orders(applied, fences, record)
             blobs[path] = blob
             ancestry.add(value.sha)
             tree = value.tree
@@ -375,13 +456,32 @@ class Ledger:
         if record.state == "started":
             require(record.request_id not in verified.terminal, "LEDGER_ALREADY_TERMINAL")
 
-    def claim(self, request_id, digest, run_id):
-        """Claim one immutable ID/digest before Project mutation."""
-        record = Record(request_id, digest, run_id, "started")
+    def replay_status(self, request_id, digest, *, target_key, request_created_at, apply):
+        """Verified in-process receipt lookup; not a mutation authorization.
+
+        Worker calls this only after unresolved()/read() authenticated the
+        current ledger. A later write still performs full head/CAS checks.
+        """
+        probe = Record(request_id, digest, 1, "started", target_key=target_key,
+                       request_created_at=request_created_at, apply=apply)
+        snapshot = self._verified if self._verified is not None else self.read()
+        existing = snapshot.started.get(request_id) or snapshot.terminal.get(request_id)
+        if existing is None:
+            return "UNKNOWN"
+        if not _same_request(existing, probe):
+            return "DIGEST_CONFLICT"
+        if request_id in snapshot.terminal:
+            return "REPLAY_TERMINAL"
+        return "UNCERTAIN_STARTED"
+
+    def claim(self, request_id, digest, run_id, *, target_key, request_created_at, apply):
+        """Claim a request or append an immutable stale rejection before API access."""
+        record = Record(request_id, digest, run_id, "started", target_key=target_key,
+                        request_created_at=request_created_at, apply=apply)
         snapshot = self.read()
-        original = snapshot.started.get(record.request_id)
+        original = snapshot.started.get(record.request_id) or snapshot.terminal.get(record.request_id)
         if original is not None:
-            if original.digest != record.digest:
+            if not _same_request(original, record):
                 return "DIGEST_CONFLICT"
             if record.request_id in snapshot.terminal:
                 return "REPLAY_TERMINAL"
@@ -391,6 +491,12 @@ class Ledger:
         # the same validated parent that is used for the CAS.
         if set(snapshot.started) - set(snapshot.terminal):
             return "UNRESOLVED_OTHER"
+        _, fences = _orders(snapshot.terminal)
+        if _is_stale(fences, record):
+            # A single terminal receipt makes rejection durable without a
+            # started orphan or access to the Project API.
+            self._append(snapshot, replace(record, state="stale"))
+            return "STALE_ORDER"
         self._append(snapshot, record)
         return "CLAIMED"
 
@@ -398,11 +504,14 @@ class Ledger:
         """Append a terminal state only for the original, verified claimant."""
         require(state in ("previewed", "succeeded", "failed"),
                 "LEDGER_TERMINAL_REQUIRED")
-        record = Record(request_id, digest, run_id, state)
+        _id(request_id)
+        _digest(digest)
+        _id(run_id)
         snapshot = self.read()
-        original = snapshot.started.get(record.request_id)
-        require(original is not None and original.digest == record.digest
-                and original.run_id == record.run_id, "LEDGER_CLAIM_MISMATCH")
+        original = snapshot.started.get(request_id)
+        require(original is not None and original.digest == digest
+                and original.run_id == run_id, "LEDGER_CLAIM_MISMATCH")
+        record = replace(original, state=state)
         existing = snapshot.terminal.get(record.request_id)
         if existing is not None:
             require(existing == record, "LEDGER_TERMINAL_MISMATCH")
@@ -434,7 +543,7 @@ class Ledger:
                 and original.run_id != recovery_run_id, "LEDGER_CLAIM_MISMATCH")
         # Abandon carries both the original claim and the separately approved
         # recovery run. It is not a second claim or permission to replay.
-        record = Record(request_id, digest, original.run_id, "abandoned", recovery_run_id)
+        record = replace(original, state="abandoned", recovery_run_id=recovery_run_id)
         existing = snapshot.terminal.get(request_id)
         if existing is not None:
             require(existing == record, "LEDGER_TERMINAL_MISMATCH")

@@ -12,9 +12,13 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from urllib import request as urllib_request
 
 REPO = "dj-kata/dev-workflow"
 OWNER = "dj-kata"
+REPO_ID = 1513457188
+RECONCILE_CRON = "17 * * * *"
+REPO_API = "https://api.github.com/repos/" + REPO
 ALLOWED_REPOS = frozenset({REPO, "dj-kata/sdvx_helper"})
 EVENTS = frozenset({
     "candidate", "working", "review", "verification", "decision", "setup",
@@ -76,10 +80,18 @@ def _context(mode, env, event):
     require(env.get("PROJECT_AUTOMATION_ENABLED") == "true")
     require(type(event) is dict)
     event_repo = event.get("repository")
-    require(isinstance(event_repo, dict) and event_repo.get("full_name") == REPO)
     event_name = env.get("GITHUB_EVENT_NAME")
     require(event_name in ({"workflow_dispatch"} if mode == "update" else {"workflow_dispatch", "schedule"}))
-    if event_name == "workflow_dispatch":
+    if event_name == "schedule":
+        # GitHub documents schedule's cron expression, not a repository
+        # webhook object. Pin the runner identity and verify REST in run().
+        require(env.get("GITHUB_REPOSITORY_ID") == str(REPO_ID)
+                and event.get("schedule") == RECONCILE_CRON)
+        if "repository" in event:
+            require(type(event_repo) is dict and event_repo.get("full_name") == REPO
+                    and event_repo.get("id") == REPO_ID and event_repo.get("private") is False)
+    else:
+        require(isinstance(event_repo, dict) and event_repo.get("full_name") == REPO)
         sender = event.get("sender")
         require(isinstance(sender, dict) and sender.get("login") == OWNER)
     return event_name
@@ -140,7 +152,29 @@ def build_command(mode, env, event):
     return cmd
 
 
-def run(mode, env=None, *, runner=subprocess.run):
+class _NoRedirect(urllib_request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Rejected()
+
+
+def verify_schedule_repository(env, *, opener=None):
+    token = env.get("GITHUB_TOKEN", "")
+    require(type(token) is str and token and not any(c.isspace() for c in token))
+    req = urllib_request.Request(REPO_API, method="GET", headers={
+        "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28"})
+    opener = opener or urllib_request.build_opener(_NoRedirect()).open
+    with opener(req, timeout=20) as response:
+        require(response.status == 200 and response.geturl() == REPO_API)
+        body = response.read(MAX_EVENT_BYTES + 1)
+    require(len(body) <= MAX_EVENT_BYTES)
+    repo = json.loads(body)
+    require(type(repo) is dict and repo.get("id") == REPO_ID
+            and repo.get("full_name") == REPO and repo.get("private") is False
+            and repo.get("default_branch") == "main")
+
+
+def run(mode, env=None, *, runner=subprocess.run, repository_verifier=verify_schedule_repository):
     env = os.environ if env is None else env
     try:
         # Read the runner-provided JSON directly; no user values are interpolated
@@ -151,8 +185,12 @@ def run(mode, env=None, *, runner=subprocess.run):
         require(len(event_bytes) <= MAX_EVENT_BYTES)
         event = json.loads(event_bytes)
         cmd = build_command(mode, env, event)
+        child_env = dict(env)
+        if env.get("GITHUB_EVENT_NAME") == "schedule":
+            repository_verifier(env)
+            child_env.pop("GITHUB_TOKEN", None)
         result = runner(
-            cmd, cwd=ROOT, env=dict(env), stdout=subprocess.DEVNULL,
+            cmd, cwd=ROOT, env=child_env, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=600, check=False, shell=False,
         )
         require(result.returncode == 0)

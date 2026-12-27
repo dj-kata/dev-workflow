@@ -107,6 +107,108 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(execute(self.api, req).status, "UPDATED")
         self.assertEqual(self.fake.values["next_step"], "private manual guidance")
 
+    def test_r5_unregistered_resolution_request_never_adds(self):
+        # Exact review repro: this request expects an existing review action
+        # and therefore cannot constitute a fresh child-Issue registration.
+        for apply in (False, True):
+            with self.subTest(apply=apply):
+                fake = FakeGitHub()
+                fake.raw_content = content(parent=True)
+                api = ProjectAPI(fake)
+                req = self.request(register="owner_action", event="review",
+                    next_step_code="review", resolved_action="verification",
+                    expected_action="verification", expected_next_step_code="verification",
+                    apply=apply)
+                with self.assertRaisesRegex(ProjectError, "NEW_REGISTRATION_RESOLUTION_INVALID"):
+                    execute(api, req)
+                self.assertEqual(fake.writes, [])
+                self.assertFalse(fake.registered)
+
+    def test_r5_absent_item_with_noninitial_expectations_never_adds(self):
+        for key, value in (
+            ("expected_status", "in_progress"), ("expected_status", "done"),
+            ("expected_category", "task"), ("expected_category", "theme"),
+            ("expected_action", "verification"), ("expected_next_step_code", "working"),
+        ):
+            for apply in (False, True):
+                with self.subTest(key=key, value=value, apply=apply):
+                    fake = FakeGitHub()
+                    req = self.request(register="theme", apply=apply, **{key: value})
+                    with self.assertRaisesRegex(ProjectError, "NEW_REGISTRATION_EXPECTATION_INVALID"):
+                        execute(ProjectAPI(fake), req)
+                    self.assertEqual(fake.writes, [])
+                    self.assertFalse(fake.registered)
+
+    def test_r5_removed_item_cannot_be_readded_by_stale_recovery(self):
+        req = self.request(register="theme", expected_category="clear")
+        for apply in (False, True):
+            for case in ("retry_partial", "item_revision", "existing_expectation"):
+                with self.subTest(apply=apply, case=case):
+                    fake = FakeGitHub()
+                    api = ProjectAPI(fake)
+                    execute(api, req)
+                    self.assertEqual(fake.writes.count(("add",)), 1)
+                    old_revision = fake.item_revision
+                    fake.registered = False
+                    fake.values = {key: None for key in fake.values}
+                    fake.writes.clear()
+                    recovery = {
+                        "retry_partial": replace(req, retry_partial=True, apply=apply),
+                        "item_revision": replace(req, expected_item_revision=old_revision, apply=apply),
+                        "existing_expectation": replace(req, expected_status="in_progress",
+                                                        expected_category="theme", apply=apply),
+                    }[case]
+                    with self.assertRaises(ProjectError):
+                        execute(api, recovery)
+                    self.assertEqual(fake.writes, [])
+                    self.assertFalse(fake.registered)
+
+    def test_r5_fresh_registration_allows_absence_defaults_and_replay(self):
+        for expected_status in (None, "clear", "todo"):
+            for default_status in (None, "status_todo"):
+                with self.subTest(expected_status=expected_status, default_status=default_status):
+                    fake = FakeGitHub()
+                    fake.raw_content = content(parent=True)
+                    fake.add_default_status = default_status
+                    api = ProjectAPI(fake)
+                    req = self.request(register="owner_action", event="review",
+                        next_step_code="review", expected_status=expected_status,
+                        expected_category="clear", expected_action="clear",
+                        expected_next_step_code="clear")
+                    self.assertEqual(execute(api, replace(req, apply=False)).status,
+                                     "DRY_RUN_REGISTRATION")
+                    self.assertEqual(fake.writes, [])
+                    self.assertEqual(execute(api, req).status, "UPDATED")
+                    self.assertEqual(execute(api, req).status, "UNCHANGED")
+                    self.assertEqual(fake.writes.count(("add",)), 1)
+
+    def test_r5_fresh_registration_without_field_expectations(self):
+        self.fake.raw_content = content(parent=True)
+        req = self.request(register="owner_action", event="review", next_step_code="review",
+            expected_category=None, expected_action=None, expected_status=None,
+            expected_next_step_code=None)
+        self.assertEqual(execute(self.api, replace(req, apply=False)).status,
+                         "DRY_RUN_REGISTRATION")
+        self.assertEqual(self.fake.writes, [])
+        self.assertEqual(execute(self.api, req).status, "UPDATED")
+        self.assertEqual(execute(self.api, req).status, "UNCHANGED")
+        self.assertEqual(self.fake.writes.count(("add",)), 1)
+
+    def test_r5_after_add_external_values_even_exact_desired_are_not_fresh_defaults(self):
+        self.fake.raw_content = content(parent=True)
+        # A custom workflow or manual change after add is not proof that
+        # this request initialized a fresh item, even if all desired fields
+        # happen to match. No subsequent field mutation is allowed.
+        def external_change(fake, variables):
+            if not variables["cursor"]:
+                fake.values.update(status="status_in_progress", category="category_task",
+                                   action="action_review", next_step=self.cfg.next_steps["review"])
+        self.fake.read_hook = external_change
+        req = self.request(register="owner_action", event="review", next_step_code="review")
+        with self.assertRaisesRegex(ProjectError, "PARTIAL_OR_UNCERTAIN"):
+            execute(self.api, req)
+        self.assertEqual(self.fake.writes, [("add",)])
+
     def test_unset_and_clear_distinct(self):
         self.existing(next_step=self.cfg.next_steps["candidate"])
         execute(self.api, self.request(next_step_code=None, expected_next_step_code=None))
@@ -353,6 +455,19 @@ class CLITest(unittest.TestCase):
             self.assertEqual(main(args, client_factory=factory, output=out.append), 2)
             self.assertEqual(out, ["INPUT_OR_CONFIGURATION_INVALID"])
         factory.assert_not_called()
+
+    def test_r5_cli_refuses_absent_existing_action_without_mutation(self):
+        for mode in ([], ["--apply"]):
+            fake = FakeGitHub()
+            fake.raw_content = content(parent=True)
+            out = []
+            args = self.args() + ["--register", "owner_action", "--event", "review",
+                                  "--next-step-code", "review", "--resolved-action", "verification",
+                                  "--expected-action", "verification",
+                                  "--expected-next-step-code", "verification"] + mode
+            self.assertEqual(main(args, client_factory=lambda: fake, output=out.append), 4)
+            self.assertEqual(out, ["UPDATE_BLOCKED"])
+            self.assertFalse(fake.writes)
 
     def test_private_conflicts_and_unexpected_errors_neutral(self):
         f = FakeGitHub()

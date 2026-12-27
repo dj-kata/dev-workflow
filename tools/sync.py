@@ -102,7 +102,30 @@ def read(path):
     return path.read_bytes()
 
 
+def tracked_paths(target, names):
+    """欠落した追跡ファイルも保護する。indexは読み取りだけに使う。"""
+    prefix = "docs/development/"
+    wanted = {(prefix + name).casefold() for name in names}
+    indexed = set()
+    for entry in git(target, "ls-files", "--stage", "-z", "--", "docs").split(b"\0"):
+        if not entry:
+            continue
+        fields, path = entry.split(b"\t", 1)
+        key = os.fsdecode(path).casefold()
+        if key in wanted:
+            require(fields.split()[-1] == b"0", f"未解決のマージ競合: {os.fsdecode(path)}")
+            indexed.add(key)
+    # 初回コミット前は HEAD がなく、ステージ済みの追加だけを検査する。
+    committed = set()
+    if git(target, "rev-parse", "--revs-only", "HEAD").strip():
+        paths = git(target, "ls-tree", "-rz", "--name-only", "HEAD", "--", "docs")
+        committed = {os.fsdecode(p).casefold() for p in paths.split(b"\0") if p}
+    return indexed, committed
+
+
 def plan(base, new):
+    target = base.parent.parent
+    indexed, committed = tracked_paths(target, new)
     recorded = read(base / META)
     old = {}
     if recorded is not None:
@@ -116,13 +139,20 @@ def plan(base, new):
         old = snapshot(sha)
         require(lf(recorded) == old[META], "管理情報と旧コミットが不一致")
     names = set(old) | set(new)
+    if old.keys() - new.keys():
+        indexed, committed = tracked_paths(target, names)
     require(len({n.casefold() for n in names}) == len(names), "大小文字の衝突")
     changes, conflicts = [], []
     for name in sorted(names - {META}) + [META]:
         path = base / name
         raw = read(path)
         current = lf(raw) if raw is not None else None
-        if current != old.get(name):
+        key = path.relative_to(target).as_posix().casefold()
+        if raw is None and key in indexed:
+            conflicts.append(f"{name}: indexにあるファイルの作業ツリー削除")
+        elif key in committed and key not in indexed and current != new.get(name):
+            conflicts.append(f"{name}: ステージ済み削除")
+        elif current != old.get(name):
             conflicts.append(f"{name}: " + ("ローカル変更・欠落" if name in old else "未管理"))
         elif current != new.get(name):
             action = "追加" if raw is None else "更新" if name in new else "削除"

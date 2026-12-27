@@ -149,6 +149,85 @@ class Sync(unittest.TestCase):
         self.reject()
         self.assertEqual(list(outside.iterdir()), [])
 
+    def assert_git_conflict(self, path, reason):
+        before = state(self.dst)
+        index = self.dst / ".git/index"
+        saved = index.read_bytes()
+        for mode in ([], ["--dry-run"], ["--check"]):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, reason) as error:
+                    self.call(*mode)
+                self.assertIn(path.name, str(error.exception))
+                self.assertEqual(state(self.dst), before)
+                self.assertEqual(index.read_bytes(), saved)
+                self.assertFalse(list(self.dst.glob(".workflow-*")))
+
+    def staged_file(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"user")
+        git(self.dst, "add", ".")
+
+    def test_unstaged_deletion(self):
+        self.staged_file(self.readme)
+        git(self.dst, "commit", "-qm", "base")
+        self.readme.unlink()
+        self.assert_git_conflict(self.readme, "作業ツリー削除")
+
+    def test_staged_deletion(self):
+        self.staged_file(self.readme)
+        git(self.dst, "commit", "-qm", "base")
+        git(self.dst, "rm", "-q", str(self.readme))
+        self.assert_git_conflict(self.readme, "ステージ済み削除")
+
+    def test_deleted_addition(self):
+        self.staged_file(self.readme)
+        self.readme.unlink()
+        self.assert_git_conflict(self.readme, "作業ツリー削除")
+
+    def test_new_version_collision(self):
+        self.call()
+        path = self.base / "add.md"
+        self.staged_file(path)
+        git(self.dst, "commit", "-qm", "base")
+        self.assertEqual(self.call("--check"), 0)
+        self.update()
+        path.unlink()
+        self.assert_git_conflict(path, "作業ツリー削除")
+
+    def test_unmerged(self):
+        self.staged_file(self.readme)
+        git(self.dst, "commit", "-qm", "base")
+        git(self.dst, "switch", "-qc", "left")
+        self.readme.write_bytes(b"left")
+        git(self.dst, "commit", "-qam", "left")
+        git(self.dst, "switch", "-qc", "right", "HEAD~")
+        self.readme.write_bytes(b"right")
+        git(self.dst, "commit", "-qam", "right")
+        with self.assertRaises(subprocess.CalledProcessError):
+            git(self.dst, "merge", "left")
+        self.assertTrue(git(self.dst, "ls-files", "-u"))
+        self.assert_git_conflict(self.readme, "未解決のマージ競合")
+
+    def test_unrelated_changes(self):
+        for name in ("staged", "local", "deleted"):
+            self.staged_file(self.dst / name)
+        git(self.dst, "commit", "-qm", "base")
+        (self.dst / "staged").write_bytes(b"stage")
+        git(self.dst, "add", "staged")
+        (self.dst / "local").write_bytes(b"local")
+        (self.dst / "deleted").unlink()
+        index = self.dst / ".git/index"
+        saved = index.read_bytes()
+        self.call()
+        self.update()
+        self.call()
+        self.call("--ref", self.old)
+        self.assertEqual(self.call("--check", "--ref", self.old), 0)
+        self.assertEqual(index.read_bytes(), saved)
+        self.assertEqual((self.dst / "staged").read_bytes(), b"stage")
+        self.assertEqual((self.dst / "local").read_bytes(), b"local")
+        self.assertFalse((self.dst / "deleted").exists())
+
     def transaction(self):
         self.call()
         self.update()

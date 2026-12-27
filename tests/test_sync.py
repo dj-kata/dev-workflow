@@ -181,14 +181,83 @@ class Sync(unittest.TestCase):
         self.reject("リンク禁止")
         self.assertEqual(list(outside.iterdir()), [])
 
-    def assert_git_conflict(self, path, reason):
+    def assert_distribution(self, ref):
+        info = json.loads(self.meta.read_bytes())
+        expected = {p.as_posix(): data for p, data in self.sources[ref].items()}
+        actual = {p.as_posix(): data for p, data in state(self.base).items()
+                  if p.name not in (sync.META, "private.md")}
+        self.assertEqual(actual, expected)
+        self.assertEqual(info["source_commit"], ref)
+        self.assertEqual(info["version"], git(self.src, "show", ref + ":VERSION"))
+        self.assertEqual(info["files"], {name: hashlib.sha256(data).hexdigest()
+                                         for name, data in expected.items()})
+        self.assertEqual(self.call("--ref", ref, "--check"), 0)
+
+    def committed_install(self):
+        self.sources = {self.old: state(self.w)}
+        self.base.mkdir(parents=True)
+        for name in ("AGENTS.md", "local", "staged", "docs/development/private.md"):
+            (self.dst / name).write_bytes(b"project")
+        self.assertEqual(self.call("--ref", self.old), 0)
+        git(self.dst, "add", ".")
+        git(self.dst, "commit", "-qm", "initial install")
+        self.assert_distribution(self.old)
+        (self.dst / "local").write_bytes(b"unstaged edit")
+        (self.dst / "staged").write_bytes(b"staged edit")
+        git(self.dst, "add", "staged")
+
+    def sync_version(self, ref):
+        index = self.dst / ".git/index"
+        saved = index.read_bytes()
+        self.assertEqual(self.call("--ref", ref), 0)
+        self.assert_distribution(ref)
+        before = state(self.dst)
+        self.assertEqual(self.call("--ref", ref), 0)
+        self.assertEqual(before, state(self.dst))
+        self.assertEqual(index.read_bytes(), saved)
+        self.assertEqual((self.dst / "AGENTS.md").read_bytes(), b"project")
+        self.assertEqual((self.base / "private.md").read_bytes(), b"project")
+        self.assertEqual((self.dst / "local").read_bytes(), b"unstaged edit")
+        self.assertEqual((self.dst / "staged").read_bytes(), b"staged edit")
+        self.assertEqual(git(self.dst, "show", ":staged"), "staged edit")
+        self.assertEqual(git(self.dst, "show", "HEAD:staged"), "project")
+        self.assertFalse(list(self.dst.glob(".workflow-*")))
+
+    def test_rollback_after_deletion(self):
+        self.committed_install()
+        new = self.update()
+        self.sources[new] = state(self.w)
+        self.sync_version(new)
+        removed = self.base / "旧 文書.md"
+        self.assertFalse(removed.exists())
+        self.assert_git_conflict(removed, "作業ツリー削除", "--ref", self.old)
+        git(self.dst, "add", "-A", "--", "docs/development")
+        self.assert_distribution(new)
+        self.assert_git_conflict(removed, "ステージ済み削除", "--ref", self.old)
+        git(self.dst, "commit", "-qm", "update", "--only", "--", "docs/development")
+        self.sync_version(self.old)
+        self.assertEqual(removed.read_bytes(), b"old\n")
+        self.assertFalse((self.base / "add.md").exists())
+        git(self.dst, "add", "-A", "--", "docs/development")
+        git(self.dst, "commit", "-qm", "rollback", "--only", "--", "docs/development")
+        self.sync_version(new)
+
+    def test_content_only_rollback(self):
+        self.committed_install()
+        (self.w / "README.md").write_bytes(b"content only")
+        new = self.commit("1.0.0-dev.2")
+        self.sources[new] = state(self.w)
+        self.sync_version(new)
+        self.sync_version(self.old)
+
+    def assert_git_conflict(self, path, reason, *args):
         before = state(self.dst)
         index = self.dst / ".git/index"
         saved = index.read_bytes()
         for mode in ([], ["--dry-run"], ["--check"]):
             with self.subTest(mode=mode):
                 with self.assertRaisesRegex(ValueError, reason) as error:
-                    self.call(*mode)
+                    self.call(*mode, *args)
                 self.assertIn(path.name, str(error.exception))
                 self.assertEqual(state(self.dst), before)
                 self.assertEqual(index.read_bytes(), saved)

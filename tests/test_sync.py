@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -73,6 +74,120 @@ class Sync(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, reason):
             self.call(*args, **kwargs)
         self.assertEqual(before, protected())
+
+    def test_version_classes(self):
+        for version in ("1.0.0-dev.1", "1.0.0-alpha.1", "1.0.0-beta.1", "1.0.0-rc.1",
+                        "1.0.0", "1.0.1", "1.1.0", "2.0.0"):
+            with self.subTest(version=version):
+                ref = self.old if version == "1.0.0-dev.1" else self.commit(version)
+                self.assertEqual(self.call("--ref", ref), 0)
+                info = json.loads(self.meta.read_bytes())
+                self.assertEqual(info["status"], "development" if "-" in version else "stable")
+                self.assertEqual(info["source_commit"], ref)
+                self.assertEqual(info["version"], version)
+                self.assertEqual(self.call("--check", "--ref", ref), 0)
+        self.call("--ref", self.old)
+        self.assertEqual(self.call("--check", "--ref", self.old), 0)
+
+    def test_tag_independence(self):
+        sha = self.commit("1.0.0")
+        self.call("--ref", sha)
+        before = state(self.dst)
+        git(self.src, "tag", "-a", "v1.0.0", "-m", "test", sha)
+        git(self.src, "tag", "rc-name", sha)
+        for ref in ("v1.0.0", sha, "rc-name"):
+            with self.subTest(ref=ref):
+                self.assertEqual(self.call("--check", "--ref", ref), 0)
+                self.call("--ref", ref)
+                self.assertEqual(before, state(self.dst))
+        clone = self.src.parent / "without-tags"
+        git(self.src, "clone", "-q", "--no-tags", "--no-hardlinks", str(self.src), str(clone))
+        self.assertEqual(git(clone, "tag"), "")
+        with patch.object(sync, "ROOT", clone):
+            self.assertEqual(self.call("--check", "--ref", sha), 0)
+            self.assertEqual(before, state(self.dst))
+
+    def test_invalid_versions(self):
+        self.committed_install()
+        for version in ("1.0", "01.0.0", "1.0.01", "1.0.0-", "1.0.0-rc..1",
+                        "1.0.0-01", "1.0.0-rc_1", "1.0.0+build", " 1.0.0", "v1.0.0"):
+            with self.subTest(version=version):
+                self.commit(version)
+                self.assertEqual(self.call("--ref", self.old, "--check"), 0)
+                self.reject("VERSION不正")
+
+    def test_forged_metadata(self):
+        self.committed_install()
+        for version, wrong in (("development", ["stable", "untagged"]), ("stable", ["development"])):
+            if version == "stable":
+                self.commit("1.0.0")
+                self.call()
+            original = self.meta.read_bytes()
+            info = json.loads(original)
+            self.assertEqual(info["status"], version)
+            cases = [({"status": value}, "旧コミットが不一致") for value in wrong + ["unknown"]]
+            cases.extend([({"source_commit": "invalid"}, "SHA不正"),
+                          ({"schema_version": True}, "schema_version不正"),
+                          ({"files": dict(info["files"], **{"README.md": "0" * 64})},
+                           "旧コミットが不一致")])
+            if version == "stable":
+                for change in ({"files": {}}, {"version": "1.0.1"}, {"extra": "forged"},
+                               {"source_commit": self.old}, {"source_repository": "other"}):
+                    cases.append((dict(change, status="untagged"), "旧コミットが不一致"))
+            for fields, reason in cases:
+                with self.subTest(version=version, fields=fields):
+                    self.assertEqual(self.call("--check"), 0)
+                    try:
+                        self.meta.write_bytes(sync.encode_meta(dict(info, **fields)))
+                        self.reject(reason)
+                    finally:
+                        self.meta.write_bytes(original)
+
+    def test_real_legacy_tool(self):
+        # 初版準備前の固定済み実装を一時リポジトリにだけ展開する。
+        root = Path(sync.__file__).resolve().parents[1]
+        old = "5455627fc48b98c5b00ac60ad082372642361fe7"
+        script = self.src / "tools/sync.py"
+        script.parent.mkdir()
+        script.write_bytes(subprocess.check_output(
+            ["git", "show", old + ":tools/sync.py"], cwd=root))
+        sha = self.commit("1.0.0")
+        cli = [sys.executable, str(script), "--target", str(self.dst), "--ref", sha]
+        subprocess.run(cli, check=True, capture_output=True)
+        legacy = json.loads(self.meta.read_bytes())
+        self.assertEqual(legacy["status"], "untagged")
+        git(self.dst, "add", ".")
+        git(self.dst, "commit", "-qm", "legacy")
+        before = state(self.dst)
+        index = self.dst / ".git/index"
+        saved = index.read_bytes()
+        self.assertEqual(self.call("--check"), 1)
+        self.assertEqual(self.call("--dry-run"), 0)
+        self.assertEqual(before, state(self.dst))
+        self.readme.write_bytes(b"local")
+        self.reject("README.md: ローカル変更")
+        self.readme.write_bytes(before[self.readme.relative_to(self.dst)])
+        self.call()
+        self.assertEqual(json.loads(self.meta.read_bytes()), dict(legacy, status="stable"))
+        self.assertEqual(self.call("--check"), 0)
+        self.assertEqual(git(self.dst, "diff", "--name-only"), "docs/development/" + sync.META)
+        self.assertEqual(subprocess.run(cli + ["--check"], capture_output=True).returncode, 2)
+        self.assertEqual(index.read_bytes(), saved)
+
+    def test_initial_distribution(self):
+        root = Path(sync.__file__).resolve().parents[1]
+        ref = "aec00b74ae4f4b4f6592b88f1af5e330ef363b79"
+        with patch.object(sync, "ROOT", root):
+            self.call("--ref", ref)
+            # 試験導入時にコミットされた管理JSONのSHA-256
+            self.assertEqual(hashlib.sha256(self.meta.read_bytes()).hexdigest(),
+                             "d6cf62b350a5960bbee182c1dd74ebb953b6c70962f5147652e1f9919a5de67a")
+            before = state(self.dst)
+            self.assertEqual(self.call("--ref", ref, "--check"), 0)
+            self.call("--ref", ref)
+            self.assertEqual(before, state(self.dst))
+            self.readme.write_bytes(b"local")
+            self.reject("README.md: ローカル変更", "--ref", ref)
 
     def test_lifecycle(self):
         for n in ("AGENTS.md", "work"):

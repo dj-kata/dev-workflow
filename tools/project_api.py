@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 
@@ -298,6 +299,24 @@ CONTENT_QUERY = """query Content($owner:String!,$name:String!,$number:Int!) {
   repository(owner:$owner,name:$name) { nameWithOwner isPrivate issueOrPullRequest(number:$number) {""" + CONTENT_FRAGMENT + """}
   }
 }"""
+_REGISTRATION_HISTORY_FIELDS = """{
+    updatedAt
+    nodes { __typename
+      ... on AddedToProjectV2Event { id createdAt project {id} }
+      ... on RemovedFromProjectV2Event { id createdAt project {id} }
+    }
+    pageInfo { hasNextPage endCursor }
+  }"""
+REGISTRATION_HISTORY_QUERY = """query RegistrationHistory($content:ID!,$cursor:String) {
+  node(id:$content) { __typename
+    ... on Issue { id updatedAt
+      issueHistory:timelineItems(first:50,after:$cursor,itemTypes:[ADDED_TO_PROJECT_V2_EVENT,REMOVED_FROM_PROJECT_V2_EVENT])
+      """ + _REGISTRATION_HISTORY_FIELDS + """ }
+    ... on PullRequest { id updatedAt
+      prHistory:timelineItems(first:50,after:$cursor,itemTypes:[ADDED_TO_PROJECT_V2_EVENT,REMOVED_FROM_PROJECT_V2_EVENT])
+      """ + _REGISTRATION_HISTORY_FIELDS + """ }
+  }
+}"""
 CONTENT_ITEMS_QUERY = """query ContentItems($content:ID!,$cursor:String) {
   node(id:$content) { __typename
     ... on Issue { id projectItems(first:50,after:$cursor,includeArchived:true) {
@@ -499,6 +518,66 @@ class ProjectAPI:
         if len(found) > 1 or (found and found[0].archived):
             raise ProjectError("DUPLICATE_OR_ARCHIVED_ITEM", 4)
         return found[0] if found else None
+
+    def require_fresh_registration(self, schema, content):
+        """Fail closed on visible prior membership or ambiguous history.
+
+        Only target content, event type, opaque IDs, and timestamps are read.
+        Absence of visible history is not proof of complete visibility; actual
+        permissions/event coverage must be checked before enabling operation.
+        """
+        self._check_schema(schema)
+        if content.repository not in self.config.repositories or content.kind not in ("issue", "pr"):
+            raise ProjectError("TARGET_NOT_ALLOWED", 2)
+        expected_type = "Issue" if content.kind == "issue" else "PullRequest"
+        key = "issueHistory" if content.kind == "issue" else "prHistory"
+        timeline_revision = None
+
+        def timestamp(value):
+            if (not isinstance(value, str)
+                    or not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", value)):
+                raise ProjectError("REGISTRATION_HISTORY_AMBIGUOUS", 4)
+            try:
+                return datetime.fromisoformat(value[:-1] + "+00:00")
+            except ValueError:
+                raise ProjectError("REGISTRATION_HISTORY_AMBIGUOUS", 4) from None
+
+        def fetch(cursor):
+            nonlocal timeline_revision
+            node = _get(self.client.call(REGISTRATION_HISTORY_QUERY, {
+                "content": content.id, "cursor": cursor}), "node")
+            if (_get(node, "__typename") != expected_type or _get(node, "id") != content.id
+                    or _get(node, "updatedAt") != content.revision):
+                raise ProjectError("CONTENT_CHANGED", 4)
+            history = _object(_get(node, key))
+            # Require even a terminal page's cursor field to be present.
+            # A malformed response must not be mistaken for empty history.
+            info = _object(_get(history, "pageInfo"))
+            end_cursor = _get(info, "endCursor")
+            if end_cursor is not None:
+                _string(end_cursor)
+            revision = timestamp(_get(history, "updatedAt"))
+            if timeline_revision is not None and revision != timeline_revision:
+                raise ProjectError("REGISTRATION_HISTORY_CHANGED", 4)
+            timeline_revision = revision
+            return history
+
+        seen = set()
+        for event in _pages(fetch):
+            if _get(event, "__typename") not in ("AddedToProjectV2Event", "RemovedFromProjectV2Event"):
+                raise ProjectError("REGISTRATION_HISTORY_AMBIGUOUS", 4)
+            event_id = _string(_get(event, "id"))
+            if event_id in seen:
+                raise ProjectError("REGISTRATION_HISTORY_AMBIGUOUS", 4)
+            seen.add(event_id)
+            timestamp(_get(event, "createdAt"))
+            project = _get(event, "project")
+            if project is None:
+                # Inaccessible/deleted project cannot prove this event was
+                # unrelated to our dashboard. Do not expose its identity.
+                raise ProjectError("REGISTRATION_HISTORY_AMBIGUOUS", 4)
+            if _string(_get(project, "id")) == schema.id:
+                raise ProjectError("REGISTRATION_HISTORY_EXISTS", 4)
 
     def read_item(self, schema, registered):
         self._check_schema(schema)

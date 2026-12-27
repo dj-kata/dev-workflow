@@ -40,6 +40,12 @@ def fields():
             for key, spec in cfg.fields.items()]
 
 
+def project_event(kind="RemovedFromProjectV2Event", *, project_id="PROJECT",
+                  event_id="EVENT", created_at="2026-12-27T00:00:01Z"):
+    return {"__typename": kind, "id": event_id, "createdAt": created_at,
+            "project": {"id": project_id} if project_id is not None else None}
+
+
 class FakeGitHub:
     """Stateful synthetic GraphQL server. No network, no real Project data."""
 
@@ -63,6 +69,10 @@ class FakeGitHub:
         self.extra_items = []
         self.field_page_size = 2
         self.value_page_size = 2
+        self.history = []
+        self.history_page_size = 1
+        self.history_revision = "2026-12-27T00:00:01Z"
+        self.history_hook = None
 
     def call(self, query, variables, *, mutation=False):
         operation = query.split()[1].split("(")[0]
@@ -89,6 +99,18 @@ class FakeGitHub:
             c = int(variables["cursor"] or "0")
             return {"node": {"__typename": self.raw_content["__typename"], "id": "C1",
                       "projectItems": page(rows[c:c+1], next_cursor=str(c+1) if c+1 < len(rows) else None)}}
+        if operation == "RegistrationHistory":
+            assert not mutation and variables["content"] == self.raw_content["id"]
+            if self.history_hook:
+                self.history_hook(self, variables)
+            c = int(variables["cursor"] or "0")
+            end = c + self.history_page_size
+            history = page(self.history[c:end], next_cursor=str(end) if end < len(self.history) else None)
+            history["updatedAt"] = self.history_revision
+            typename = self.raw_content["__typename"]
+            key = "issueHistory" if typename == "Issue" else "prHistory"
+            return {"node": {"__typename": typename, "id": self.raw_content["id"],
+                             "updatedAt": self.raw_content["updatedAt"], key: history}}
         if operation == "Items":
             rows = list(self.extra_items)
             if self.registered and not self.omit_registration:
@@ -121,6 +143,8 @@ class FakeGitHub:
             if not self.registered:
                 self.registered = True
                 self.values["status"] = self.add_default_status
+                self.history.append(project_event("AddedToProjectV2Event",
+                    project_id=self.project_id, event_id=f"ADDED{self.writes.count(('add',))}"))
             return {"addProjectV2ItemById": {"item": {"id": "ITEM"}}}
         if operation in ("Update", "Clear"):
             assert mutation

@@ -43,6 +43,11 @@ Not planned、親の子Issue全件完了などは完了根拠にしない。旧�
   手入力値は期待値が照合できないので手動判断へ戻す。
 - `--expected-revision` は対象公開Issue/PRのAPI `updatedAt` のUTC値。
   dry-run と apply のいずれにも必須。実際に確認した時刻を用いる。
+- 未登録行への新規登録は、dry-run / apply とも `--resolved-action`、`--retry-partial`、
+  `--expected-item-revision` を指定しない。既登録行の解消・部分更新・復旧を新規登録として
+  扱わない。初期状態の期待値は省略または `clear`（Statusのみ標準WorkflowのTodoも許容）。
+  既存値を想定する他の期待コードは登録前に拒否する。新規登録に必要な本人対応の
+  定型文コードも登録前に確認する。
 - 既登録行への変更には、dry-run / apply とも更新対象全フィールドの変更前期待コードを指定する。
   `--expected-status`、`--expected-action`、`--expected-next-step-code`、`--expected-category`。
   `clear` は空欄。期待値は公開済みの作業記録から分かるコードに限定し、
@@ -73,6 +78,16 @@ GitHub GraphQLにはこの処理全体を一括実行するトランザクショ
 検出した不整合では追加書込みを中止する。書込み失敗や応答不明時には
 `PARTIAL_OR_UNCERTAIN_UPDATE_RECHECK`（exit 5）を返す。再取得し、元の全期待値か
 要求した値かが照合でき、同じ要求を再開してよい場合にだけ `--retry-partial` を明示する。
+部分更新の再試行には登録済み項目の実在が必須。項目が手動で削除された場合などは、
+旧登録要求を再利用して登録しない。新規登録には本人の改めての確認・明示選択が必要。
+未登録の場合は対象Issue/PRの追加・削除イベント（Projects v2）も全ページ確認し、
+固定Project IDの登録履歴がある場合、参照先がnull・不明、取得不完全または不整合な場合は
+dry-run/applyとも追加せず、本人による手動再登録に戻す。書込み直前にも再確認する。
+別Projectの履歴は固定IDと異なることを確認できた場合のみ許容する。P3は実行をまたぐ
+要求履歴を保持しない。APIで見えない履歴や権限・保持期間による欠落は識別できないため、
+実Projectでの履歴可視性・実際の追加/削除イベント発生確認をP7の運用開始条件とする。
+登録直後にTodo/空欄以外の管理対象値を観測した場合は、要求値との一致にかかわらず
+外部変更として停止する（手動の優先度「対象」は変更しない）。
 不明な手編集は上書きせず手動で確認する。失敗時の自動ロールバックは行わない。
 GitHub標準WorkflowやProject反映が原因でIssue/PRの `updatedAt` が変わった場合も停止する。
 
@@ -89,6 +104,6 @@ python -B -m unittest discover -s tests
 ```
 
 APIの応答・権限不足・タイムアウト・並行変更・部分失敗は合成の模擬データだけでテストする。
-全9 GraphQL操作は、GitHubのスキーマを固定したローカルの
+全10 GraphQL操作は、GitHubのスキーマを固定したローカルの
 [試験用フィクスチャ](../tests/fixtures/github-graphql/README.md)でオフライン検証する。
 実Projectの設定照合とテスト専用項目での読み書きは本人設定・レビュー後のP7で行う。

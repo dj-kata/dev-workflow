@@ -20,6 +20,7 @@ class GraphQLSchemaTests(unittest.TestCase):
         self.assertEqual(set(operations), {
             "PROJECT_QUERY", "FIELDS_QUERY", "CONTENT_QUERY", "CONTENT_ITEMS_QUERY",
             "ITEMS_QUERY", "ITEM_QUERY", "ADD_QUERY", "UPDATE_QUERY", "CLEAR_QUERY",
+            "REGISTRATION_HISTORY_QUERY",
         })
         for name, document in operations.items():
             with self.subTest(name=name):

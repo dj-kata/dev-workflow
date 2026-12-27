@@ -1,0 +1,106 @@
+name: Project request processing
+run-name: Project request processing
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+
+permissions: {}
+
+jobs:
+  # Public comments are wake events only. Reject before checkout/secret/queue.
+  # Even valid comments may contain arbitrary public text; never interpolate it.
+  gate:
+    if: >-
+      github.repository == 'dj-kata/dev-workflow' &&
+      github.repository_id == '1513457188' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'dj-kata' &&
+      github.actor_id == '61326119' &&
+      github.triggering_actor == 'dj-kata' &&
+      github.run_attempt == '1' &&
+      vars.PROJECT_AUTOMATION_ENABLED == 'true' &&
+      vars.PROJECT_REQUESTS_ENABLED == 'true' &&
+      vars.PROJECT_REQUESTS_ENV_READY == 'true' &&
+      vars.PROJECT_REQUEST_LEDGER_PROTECTED == 'true' &&
+      vars.PROJECT_REQUEST_LEDGER_ISOLATED == 'true' &&
+      ((github.event_name == 'issue_comment' &&
+        github.event.action == 'created' &&
+        !github.event.issue.pull_request &&
+        github.event.sender.id == 61326119 &&
+        github.event.comment.user.id == 61326119 &&
+        github.event.comment.author_association == 'OWNER' &&
+        format('{0}', github.event.issue.number) == vars.PROJECT_REQUEST_ISSUE_NUMBER &&
+        format('{0}', github.event.issue.id) == vars.PROJECT_REQUEST_ISSUE_ID) ||
+       github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'schedule' && vars.PROJECT_REQUESTS_SCHEDULE_ENABLED == 'true'))
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Eligible wake
+        run: echo "Eligible request scan wake."
+
+  process:
+    needs: gate
+    if: >-
+      needs.gate.result == 'success' &&
+      github.repository == 'dj-kata/dev-workflow' &&
+      github.repository_id == '1513457188' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'dj-kata' &&
+      github.actor_id == '61326119' &&
+      github.triggering_actor == 'dj-kata' &&
+      github.run_attempt == '1' &&
+      vars.PROJECT_AUTOMATION_ENABLED == 'true' &&
+      vars.PROJECT_REQUESTS_ENABLED == 'true' &&
+      vars.PROJECT_REQUESTS_ENV_READY == 'true' &&
+      vars.PROJECT_REQUEST_LEDGER_PROTECTED == 'true' &&
+      vars.PROJECT_REQUEST_LEDGER_ISOLATED == 'true'
+    # Same group as P4/P6; only the eligible worker enters the queue.
+    concurrency:
+      group: project-automation
+      cancel-in-progress: false
+      queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: project-requests
+    # No writes to the public management repository. A dedicated Environment
+    # token, confined to the separate PRIVATE ledger repository, writes receipts.
+    permissions:
+      contents: read
+      issues: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Process approved requests
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PROJECT_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+          PROJECT_REQUEST_LEDGER_TOKEN: ${{ secrets.PROJECT_REQUEST_LEDGER_TOKEN }}
+          PROJECT_REQUEST_LEDGER_REPOSITORY_ID: ${{ secrets.PROJECT_REQUEST_LEDGER_REPOSITORY_ID }}
+          PROJECT_REQUEST_LEDGER_ANCHOR: ${{ secrets.PROJECT_REQUEST_LEDGER_ANCHOR }}
+          PROJECT_REQUEST_LEDGER_CHECKPOINT: ${{ secrets.PROJECT_REQUEST_LEDGER_CHECKPOINT }}
+          PROJECT_REQUEST_LEDGER_PROTECTED: ${{ vars.PROJECT_REQUEST_LEDGER_PROTECTED }}
+          PROJECT_REQUEST_LEDGER_ISOLATED: ${{ vars.PROJECT_REQUEST_LEDGER_ISOLATED }}
+          PROJECT_AUTOMATION_ENABLED: ${{ vars.PROJECT_AUTOMATION_ENABLED }}
+          PROJECT_AUTOMATION_APPLY_ENABLED: ${{ vars.PROJECT_AUTOMATION_APPLY_ENABLED }}
+          PROJECT_REQUESTS_ENABLED: ${{ vars.PROJECT_REQUESTS_ENABLED }}
+          PROJECT_REQUESTS_ENV_READY: ${{ vars.PROJECT_REQUESTS_ENV_READY }}
+          PROJECT_REQUESTS_APPLY_ENABLED: ${{ vars.PROJECT_REQUESTS_APPLY_ENABLED }}
+          PROJECT_REQUESTS_SCHEDULE_ENABLED: ${{ vars.PROJECT_REQUESTS_SCHEDULE_ENABLED }}
+          PROJECT_REQUESTS_STANDING_ENABLED: ${{ vars.PROJECT_REQUESTS_STANDING_ENABLED }}
+          PROJECT_REQUEST_STANDING_POLICY: ${{ secrets.PROJECT_REQUEST_STANDING_POLICY }}
+          PROJECT_REQUESTS_NOT_BEFORE: ${{ vars.PROJECT_REQUESTS_NOT_BEFORE }}
+          PROJECT_REQUESTS_APPLY_NOT_BEFORE: ${{ vars.PROJECT_REQUESTS_APPLY_NOT_BEFORE }}
+          PROJECT_REQUEST_ISSUE_NUMBER: ${{ vars.PROJECT_REQUEST_ISSUE_NUMBER }}
+          PROJECT_REQUEST_ISSUE_ID: ${{ vars.PROJECT_REQUEST_ISSUE_ID }}
+        run: python tools/project_request_worker.py

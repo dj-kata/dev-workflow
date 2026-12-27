@@ -24,6 +24,9 @@ REPO_ID = 1513457188
 MAX_EVENT_BYTES = 1_048_576
 MAX_ITEMS = 100
 MAX_POLICY_BYTES = 16384
+# Low-volume pilot budget. Do not claim/defer more than this many fresh
+# requests in a wake; terminal replays consume no budget.
+MAX_FRESH_ATTEMPTS = 3
 
 
 class Rejected(Exception):
@@ -283,6 +286,7 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
             if envelope.comment_id not in candidates and config.standing.allows(envelope, clock()):
                 candidates[envelope.comment_id] = (envelope, None)
     failed = False
+    fresh_attempts = 0
     for envelope, approval in sorted(candidates.values(), key=lambda pair: (
             pair[0].created_at, pair[0].comment_id)):
         req = envelope.request
@@ -300,6 +304,11 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
         if replay == "REPLAY_TERMINAL":
             continue
         require(replay == "UNKNOWN")
+        if fresh_attempts >= MAX_FRESH_ATTEMPTS:
+            # Stop without claiming further requests. Fresh candidates
+            # remain discoverable at a later wake; never mark them applied.
+            break
+        fresh_attempts += 1
         # Revalidation before claim and once more immediately before P3.
         # Claim is a durable private receipt, not a Project mutation.
         def revalidate():
@@ -364,6 +373,8 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
 def main(*, env=None, output=print, ingress_factory=IngressClient,
          ledger_factory=Ledger.from_env, api_factory=None):
     env = os.environ if env is None else env
+    ledger = None
+    ok = False
     try:
         path = Path(env["GITHUB_EVENT_PATH"])
         with path.open("rb") as stream:
@@ -385,7 +396,17 @@ def main(*, env=None, output=print, ingress_factory=IngressClient,
         if api_factory is None:
             api_factory = lambda: ProjectAPI(GraphQLClient.from_env())
         require(process(ingress, ledger, api_factory, cfg))
+        ok = True
     except Exception:
+        ok = False
+    finally:
+        closer = getattr(ledger, "close", None)
+        if closer is not None:
+            try:
+                closer()
+            except Exception:
+                ok = False
+    if not ok:
         output("Project request scan failed or requires review.")
         return 1
     # A successful scan is not a claim that every request was applied.

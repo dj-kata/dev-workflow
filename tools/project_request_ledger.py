@@ -8,6 +8,7 @@ uncertain: it is never authority for another execution.
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
@@ -209,6 +210,7 @@ class GitHubLedgerAPI:
         self._token = token
         self._repository_id = _id(repository_id)
         self._opener = opener or urllib.request.build_opener(_NoRedirect())
+        self._git_workspace = None
 
     def _verify_repository(self):
         # The repository name alone is not durable identity (delete/recreate
@@ -258,6 +260,26 @@ class GitHubLedgerAPI:
             return _sha(value["object"]["sha"])
         except (KeyError, TypeError):
             raise LedgerError("LEDGER_REF_INVALID") from None
+
+    @contextmanager
+    def reader(self, head):
+        try:
+            from .project_request_git import GitHistoryWorkspace
+        except ImportError:
+            from project_request_git import GitHistoryWorkspace
+        if self._git_workspace is None:
+            self._git_workspace = GitHistoryWorkspace()
+        try:
+            with self._git_workspace.reader(self, head) as reader:
+                yield reader
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        workspace, self._git_workspace = self._git_workspace, None
+        if workspace is not None:
+            workspace.close()
 
     def commit(self, sha):
         value, link = self._call("GET", "/commits/" + _sha(sha) + "?per_page=2")
@@ -368,9 +390,23 @@ class Ledger:
                    env.get("PROJECT_REQUEST_LEDGER_ANCHOR", ""),
                    env.get("PROJECT_REQUEST_LEDGER_CHECKPOINT") or None)
 
+    def close(self):
+        closer = getattr(self.api, "close", None)
+        if closer is not None:
+            closer()
+
     def read(self):
         head = _sha(self.api.head())
         previous = self._verified
+        # The REST head still verifies repository identity on every read.
+        # Only a previously validated immutable SHA can bypass a new fetch.
+        if previous is not None and head == previous.head:
+            return previous
+        factory = getattr(self.api, "reader", None)
+        with factory(head) if factory is not None else nullcontext(self.api) as reader:
+            return self._read_history(reader, head, previous)
+
+    def _read_history(self, reader, head, previous):
         base = self.anchor if previous is None else previous.head
         commits = []
         seen = set()
@@ -379,16 +415,16 @@ class Ledger:
             require(current not in seen and len(seen) < MAX_HISTORY,
                     "LEDGER_HISTORY_INVALID")
             seen.add(current)
-            value = self.api.commit(current)
+            value = reader.commit(current)
             require(value.sha == current and len(value.parents) == 1,
                     "LEDGER_HISTORY_ROLLBACK_OR_TAMPER")
             require(len(value.files) == 1, "LEDGER_HISTORY_TAMPER")
             commits.append(value)
             current = _sha(value.parents[0])
         if previous is None:
-            origin = self.api.commit(base)
+            origin = reader.commit(base)
             require(origin.sha == base and not origin.parents and not origin.files
-                    and not self.api.tree(origin.tree), "LEDGER_ANCHOR_INVALID")
+                    and not reader.tree(origin.tree), "LEDGER_ANCHOR_INVALID")
             ancestry = {base}
             blobs, started, terminal = {}, {}, {}
             tree = origin.tree
@@ -407,7 +443,7 @@ class Ledger:
             path, status, blob = value.files[0]
             require(status == "added" and isinstance(path, str) and path not in blobs,
                     "LEDGER_HISTORY_TAMPER")
-            raw = self.api.blob(_sha(blob))
+            raw = reader.blob(_sha(blob))
             require(type(raw) is bytes and hashlib.sha1(
                 b"blob " + str(len(raw)).encode("ascii") + b"\0" + raw).hexdigest() == blob,
                 "LEDGER_BLOB_HASH_MISMATCH")
@@ -435,7 +471,7 @@ class Ledger:
             tree = value.tree
         # Check actual tip tree against *every* immutable historical record.
         # A changed/deleted file, hidden path, symlink or truncated tree fails.
-        require(self.api.tree(_sha(tree)) == blobs, "LEDGER_TREE_TAMPER")
+        require(reader.tree(_sha(tree)) == blobs, "LEDGER_TREE_TAMPER")
         snapshot = Snapshot(head, tree, frozenset(ancestry), MappingProxyType(blobs),
                             MappingProxyType(started), MappingProxyType(terminal))
         self._verified = snapshot

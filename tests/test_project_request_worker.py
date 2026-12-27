@@ -296,6 +296,29 @@ class WorkerTests(unittest.TestCase):
             with self.subTest(data=data), self.assertRaises(w.Rejected):
                 w.StandingPolicy.parse(json.dumps(data))
 
+    def test_bounded_fresh_attempts_leave_unclaimed_for_next_wake(self):
+        self.book.records[100] = (D, 42)
+        self.book.terminal[100] = "previewed"
+        ingress = FakeIngress([envelope(i) for i in range(100, 106)])
+        self.assertTrue(self.run_scan(ingress))
+        self.assertEqual([r.number for r in self.writes], [76,76,76])
+        self.assertEqual(set(self.book.terminal), {100,101,102,103})
+        self.assertNotIn(104, self.book.records)
+        self.assertNotIn(105, self.book.records)
+        # Full enumeration and terminal replay skips do not consume budget.
+        self.assertTrue(self.run_scan(ingress))
+        self.assertEqual(len(self.writes), 5)
+        self.assertEqual(set(self.book.terminal), set(range(100,106)))
+
+    def test_cached_terminal_digest_conflict_stops_before_revalidation(self):
+        self.book.records[101] = ("c"*64, 42)
+        self.book.terminal[101] = "succeeded"
+        ingress = FakeIngress([envelope()])
+        with self.assertRaises(w.Rejected):
+            self.run_scan(ingress)
+        self.assertEqual(ingress.validations, 0)
+        self.assertEqual(self.writes, [])
+
     def test_stale_main_blocks_before_any_ledger_claim(self):
         ingress = FakeIngress([envelope()])
         ingress.head_ok = False
@@ -368,6 +391,30 @@ class ContextTests(unittest.TestCase):
                                    ledger_factory=lambda *_: called.append(True)), 1)
             self.assertEqual(out, ["Project request scan failed or requires review."])
             self.assertFalse(called)
+
+    def test_main_closes_ledger_workspace_on_success_and_failure(self):
+        class Closable(FakeLedger):
+            def __init__(self):
+                super().__init__()
+                self.closed = False
+            def close(self):
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "event.json"
+            path.write_text(json.dumps(self.event), encoding="utf-8")
+            env = self.env | {"GITHUB_EVENT_PATH": str(path), "GITHUB_TOKEN": "synthetic-one",
+                              "PROJECT_TOKEN": "synthetic-two", "PROJECT_REQUEST_LEDGER_TOKEN": "synthetic-three",
+                              "PROJECT_REQUEST_LEDGER_PROTECTED": "true", "PROJECT_REQUEST_LEDGER_ISOLATED": "true"}
+            for fail in (False, True):
+                ledger = Closable()
+                ingress = FakeIngress([])
+                ingress.head_ok = not fail
+                output = []
+                self.assertEqual(w.main(env=env, output=output.append,
+                    ledger_factory=lambda *_: ledger, ingress_factory=lambda *_: ingress),
+                    int(fail))
+                self.assertTrue(ledger.closed)
 
     def test_workflow_secret_and_queue_boundaries(self):
         text = (ROOT / ".github/workflows/project-requests.yml").read_text(encoding="utf-8")

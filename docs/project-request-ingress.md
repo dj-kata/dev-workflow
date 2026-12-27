@@ -30,7 +30,9 @@ claimのcommitをvalidな親に対してnon-force ref updateし、読み戻し�
 
 **信頼境界:** private repoに連携App/第三者workflowを入れず、専用writer資格情報を保護Environmentだけに保存し、branchの強制push・削除を許さず管理者bypassを含めた保護を本人が確認する。Git commit author文字列やhash-chainだけでは、書込権限を持つ攻撃者の偽appendを防げない。owner自身または専用tokenを保有する者は信頼主体。コードは設定のowner attestationと固定private repo IDを要求するが、実際のtoken scope/Ruleset/bypass/connector未導入を低権限tokenで完全証明できないためpilotで確認する。古い正当なprefixへのforce-resetは前回の独立checkpointを持たないstateless runnerだけでは検出できない。保護が必須、重要な節目の信頼済みhead SHAを別途ownerが保存しcheckpointに設定する。保護解除・repo公開・token漏洩疑いでは停止、資格情報失効、owner再監査、機械的な履歴修復/再送禁止。
 
-履歴完全検証はfresh runnerでO(N)件のREST呼出しが必要。毎回すべての履歴・treeを厳密に検査するため、実サービスのレート制限や実行時間はMAX_HISTORYに達する前にも問題になる。pilotの少量運用向けであり、高頻度・長期の規模には未評価。100ページの受付上限、台帳最大履歴、API/権限/レート/時間超過はfail closed。自動切詰め・削除・rotating ledgerを実装しない。将来のscale/分割/checkpoint移行は別レビュー。
+R7ではfresh runnerの全履歴を固定private repo/branchからread-only Git fetchし、一時bare repository内で全commit/parent/各世代のcanonical tree・blob hash・immutable record/anchor/checkpointを検証する。REST headとrepo identityは毎回確認し、同じ実行内の検証済み不変headのみ再fetch不要。変更headは同じ一時bare repositoryへnon-force fetchして再検証する。実ledgerの伸長はREST normal non-force appendと読み戻しで確認する。cross-run cache/Artifactや要約を信頼せず、資格情報をGit config/URL/argv/ログへ置かない。最大時間/一時Git storage/履歴上限を超えたらfail closed、正常/例外終了で一時workspaceをcloseする（runner強制終了時はephemeral環境の隔離）。REST/ネットワーク・実GitHubのレート/実時間は未検証。
+
+確定済み要求の再走査は検証済みreceiptを先に照合し、同じID/digest/target/order/modeなら公開コメントの全ページ再取得を繰り返さない。digest/metadata違いは拒否。新規候補だけを再検証し、**1 wake最大3件のfresh attempts**（既確定replayはカウントしない）で未claimの残りを次回catch-upに残す。完了していない要求を成功扱いせず、24時間の受付期限内に処理できなければ再確認して新規要求を作る。burst・他wake・レート制限・schedule欠落を完全に回避する保証はない。100ページの受付上限、台帳最大履歴、API/権限/レート/時間超過はfail closed。台帳の切詰め/削除、自動rotation、blind retryなし。詳細なモック前後比較と運用見積りは[R7性能検証](project-request-performance.md)を参照。
 
 ## 同じ項目の要求順序（R6）
 

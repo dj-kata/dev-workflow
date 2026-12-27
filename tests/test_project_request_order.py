@@ -51,6 +51,44 @@ class ProjectRequestOrderTest(unittest.TestCase):
                 self.assertEqual(Ledger(git, ANCHOR).read().terminal[101].state, "stale")
 
 
+class PrivateRevisionOrderTest(unittest.TestCase):
+    setup_project = ProjectRequestOrderTest.setup_project
+
+    def test_manual_change_without_newer_ledger_request_is_stale_even_same_second(self):
+        for equal in (False, True):
+            with self.subTest(equal=equal):
+                fake, api = self.setup_project()
+                old = envelope(101, number=7, expected_revision="2026-12-27T00:00:01Z")
+                # Owner's manual edits returned the expected field values;
+                # issue updatedAt did not change, but private item did.
+                changed = old.created_at + timedelta(seconds=0 if equal else 1)
+                fake.item_revision = changed.strftime("%Y-%m-%dT%H:%M:%SZ")
+                git = FakeGit()
+                self.assertFalse(w.process(FakeIngress([old]), Ledger(git, ANCHOR),
+                                           lambda: api, cfg(), clock=lambda: NOW))
+                self.assertEqual(fake.writes, [])
+                self.assertEqual(Ledger(git, ANCHOR).read().terminal[101].state, "failed")
+                # A genuinely new request after the item change can proceed.
+                fresh = replace(old, comment_id=102, created_at=changed + timedelta(seconds=1))
+                self.assertTrue(w.process(FakeIngress([fresh]), Ledger(git, ANCHOR),
+                                          lambda: api, cfg(), clock=lambda: NOW))
+                self.assertEqual(fake.values["action"], "action_review")
+
+    def test_item_revision_changed_after_preflight_is_rejected_by_p3(self):
+        fake, api = self.setup_project()
+        req = envelope(101, number=7, expected_revision="2026-12-27T00:00:01Z")
+        git = FakeGit()
+        def guard(api, request, created_at):
+            bound = w.bind_private_item_revision(api, request, created_at)
+            self.assertEqual(bound.expected_item_revision, fake.item_revision)
+            fake.item_revision = "2026-12-27T11:30:00Z"
+            return bound
+        self.assertFalse(w.process(FakeIngress([req]), Ledger(git, ANCHOR),
+                                   lambda: api, cfg(), clock=lambda: NOW, revision_guard=guard))
+        self.assertEqual(fake.writes, [])
+        self.assertEqual(Ledger(git, ANCHOR).read().terminal[101].state, "failed")
+
+
 class LedgerOrderSemantics(unittest.TestCase):
     def setUp(self):
         from tools.project_request_ledger import target_key

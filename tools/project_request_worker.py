@@ -1,5 +1,5 @@
 """P9 trusted Actions worker; durable private receipts, no public details."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -225,8 +225,30 @@ def settings(env, event):
     return Settings(run_id, issue_number, issue_id, sha, start, apply_start, standing, individual)
 
 
+def bind_private_item_revision(api, request, created_at):
+    """Refuse a prior manual change, including ambiguous equal timestamps.
+
+    Bind the privately read revision to P3's existing compare-before-write
+    guard. No Private Project revision is requested in public inputs or
+    exposed to the ledger or logs.
+    """
+    require(request.expected_item_revision is None)
+    content = api.content(request.repository, request.number, request.kind)
+    schema = api.resolve()
+    registered = api.find(schema, content)
+    if registered is None:
+        raise ProjectError("NOT_REGISTERED_EXPLICIT_SELECTION_REQUIRED", 4)
+    item = api.read_item(schema, registered)
+    revision = _timestamp(item.revision)
+    # Equality is ambiguous at GitHub timestamp precision: manual edits
+    # might have happened after request creation in the same second.
+    if revision >= created_at:
+        raise ProjectError("STALE_PRIVATE_ITEM_REVISION", 4)
+    return replace(request, expected_item_revision=item.revision)
+
+
 def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(timezone.utc),
-            executor=execute):
+            executor=execute, revision_guard=bind_private_item_revision):
     # All API and ledger state must be complete and authenticated before any
     # attempt, including recovery of orphaned claims from deleted comments.
     ingress.check_main_head(config.main_sha)
@@ -314,7 +336,9 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
                 # P3 registration, category mutation, or blind partial retry.
                 require(req.register == "none" and req.category is None
                         and not req.retry_partial and req.event in REQUEST_EVENTS)
-                result = executor(api_factory(), req)
+                api = api_factory()
+                bound = revision_guard(api, req, envelope.created_at)
+                result = executor(api, bound)
                 if req.apply and result.status in {"UPDATED", "UNCHANGED"}:
                     state = "succeeded"
                 elif not req.apply and result.status in {"DRY_RUN_CHANGE", "UNCHANGED"}:

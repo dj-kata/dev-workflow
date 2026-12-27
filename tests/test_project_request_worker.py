@@ -142,7 +142,8 @@ class WorkerTests(unittest.TestCase):
     def run_scan(self, ingress, config=None, executor=None):
         return w.process(ingress, self.book, lambda: object(),
                          config or cfg(), clock=lambda: NOW,
-                         executor=executor or self.execute)
+                         executor=executor or self.execute,
+                         revision_guard=lambda api, request, created_at: request)
 
     def execute(self, api, request):
         self.assertTrue(self.book.unresolved(), "receipt must precede Project access")

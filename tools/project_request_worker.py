@@ -120,6 +120,39 @@ class StandingPolicy:
 
 
 @dataclass(frozen=True)
+class IndividualPolicy:
+    """Owner configuration independent of any same-owner App comment edit."""
+    not_before: datetime
+    expires_at: datetime
+    approvals: tuple
+
+    @classmethod
+    def parse(cls, raw):
+        require(type(raw) is str and len(raw.encode("utf-8")) <= MAX_POLICY_BYTES)
+        data = json_exact(raw)
+        require(type(data) is dict and set(data) == {"version", "not_before", "expires_at", "approvals"})
+        require(type(data["version"]) is int and data["version"] == 1)
+        start, end = timestamp(data["not_before"]), timestamp(data["expires_at"])
+        require(start < end <= start + timedelta(days=1))
+        values = data["approvals"]
+        require(type(values) is list and 0 < len(values) <= MAX_ITEMS)
+        approvals = {}
+        for value in values:
+            require(type(value) is dict and set(value) == {"request_id", "digest", "decision"})
+            ident, digest, decision = (value[k] for k in ("request_id", "digest", "decision"))
+            require(type(ident) is int and 0 < ident <= 2**63 - 1
+                    and type(digest) is str and re.fullmatch(r"[0-9a-f]{64}", digest)
+                    and decision in ("approve", "abandon"))
+            require(ident not in approvals)
+            approvals[ident] = (digest, decision)
+        return cls(start, end, tuple(approvals.items()))
+
+    def allows(self, approval, decision, now):
+        return (self.not_before <= approval.created_at <= now < self.expires_at
+                and dict(self.approvals).get(approval.request_id) == (approval.digest, decision))
+
+
+@dataclass(frozen=True)
 class Settings:
     run_id: int
     issue_number: int
@@ -128,6 +161,7 @@ class Settings:
     not_before: datetime
     apply_not_before: datetime | None
     standing: StandingPolicy | None
+    individual: IndividualPolicy | None = None
 
 
 def settings(env, event):
@@ -137,20 +171,24 @@ def settings(env, event):
     require(env.get("GITHUB_ACTOR") == OWNER and env.get("GITHUB_ACTOR_ID") == str(OWNER_ID))
     require(env.get("GITHUB_TRIGGERING_ACTOR") == OWNER and env.get("GITHUB_RUN_ATTEMPT") == "1")
     require(env.get("PROJECT_AUTOMATION_ENABLED") == "true" and env.get("PROJECT_REQUESTS_ENABLED") == "true")
-    require(env.get("PROJECT_REQUESTS_ENV_READY") == "true")
+    require(env.get("PROJECT_REQUESTS_ENV_READY") == "true"
+            and env.get("PROJECT_REQUESTS_APPROVAL_READY") == "true")
     slug = env.get("GITHUB_WORKFLOW_REF", "")
     require(slug == f"{REPO}/.github/workflows/project-requests.yml@refs/heads/main")
     sha = env.get("GITHUB_SHA", "")
     require(re.fullmatch(r"[0-9a-f]{40}", sha))
     require(type(event) is dict)
     repo = event.get("repository")
-    require(type(repo) is dict and repo.get("id") == REPO_ID
-            and repo.get("full_name") == REPO and repo.get("private") is False)
+    event_name = env.get("GITHUB_EVENT_NAME")
+    require(event_name in {"issue_comment", "schedule", "workflow_dispatch"})
+    # Schedule has only a documented cron value, not a repository webhook.
+    # The pinned runner identity and ingress REST read remain mandatory.
+    if event_name != "schedule" or "repository" in event:
+        require(type(repo) is dict and repo.get("id") == REPO_ID
+                and repo.get("full_name") == REPO and repo.get("private") is False)
     run_id = integer(env.get("GITHUB_RUN_ID"))
     issue_number = integer(env.get("PROJECT_REQUEST_ISSUE_NUMBER"))
     issue_id = integer(env.get("PROJECT_REQUEST_ISSUE_ID"))
-    event_name = env.get("GITHUB_EVENT_NAME")
-    require(event_name in {"issue_comment", "schedule", "workflow_dispatch"})
     if event_name != "schedule":
         sender = event.get("sender")
         require(type(sender) is dict and sender.get("login") == OWNER
@@ -166,7 +204,8 @@ def settings(env, event):
                 and author.get("login") == OWNER and comment.get("author_association") == "OWNER")
         # Wake authorization only. Do not inspect or execute event text.
     elif event_name == "schedule":
-        require(env.get("PROJECT_REQUESTS_SCHEDULE_ENABLED") == "true")
+        require(env.get("PROJECT_REQUESTS_SCHEDULE_ENABLED") == "true"
+                and event.get("schedule") == "7,22,37,52 * * * *")
     else:
         require(event.get("inputs") in (None, {}))
     start = timestamp(env.get("PROJECT_REQUESTS_NOT_BEFORE"))
@@ -179,7 +218,11 @@ def settings(env, event):
     if env.get("PROJECT_REQUESTS_STANDING_ENABLED") == "true":
         standing = StandingPolicy.parse(env.get("PROJECT_REQUEST_STANDING_POLICY"))
         require(standing.not_before >= start)
-    return Settings(run_id, issue_number, issue_id, sha, start, apply_start, standing)
+    individual = None
+    if env.get("PROJECT_REQUEST_INDIVIDUAL_APPROVALS"):
+        individual = IndividualPolicy.parse(env["PROJECT_REQUEST_INDIVIDUAL_APPROVALS"])
+        require(individual.not_before >= start)
+    return Settings(run_id, issue_number, issue_id, sha, start, apply_start, standing, individual)
 
 
 def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(timezone.utc),
@@ -192,10 +235,13 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
         recovery = {item.request_id: item for item in ingress.recovery_requests()}
         for ident, digest, claim_run in orphans:
             approval = recovery.get(ident)
-            if approval is None or approval.digest != digest or approval.created_at < config.not_before:
+            if (approval is None or approval.digest != digest or approval.created_at < config.not_before
+                    or config.individual is None
+                    or not config.individual.allows(approval, "abandon", clock())):
                 continue
             ingress.revalidate_recovery(approval)
             require(ingress.completed_run_before(claim_run, approval.created_at))
+            require(config.individual.allows(approval, "abandon", clock()))
             ingress.check_main_head(config.main_sha)
             require(ledger.abandon(ident, digest, recovery_run_id=config.run_id) in
                     {"FINISHED", "REPLAY_TERMINAL"})
@@ -206,8 +252,10 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
         # Recovery is a distinct run; do not mix abandonment and new
         # mutations. Next wake will scan fresh state.
         return True
-    approved = {envelope.comment_id: (envelope, owner) for envelope, owner in ingress.approved_requests()}
-    candidates = {envelope.comment_id: (envelope, owner) for envelope, owner in approved.values()}
+    candidates = {envelope.comment_id: (envelope, owner)
+                  for envelope, owner in ingress.approved_requests()
+                  if envelope.authorization == "individual" and config.individual is not None
+                  and config.individual.allows(owner, "approve", clock())}
     if config.standing is not None:
         for envelope in ingress.valid_requests():
             if envelope.comment_id not in candidates and config.standing.allows(envelope, clock()):
@@ -227,6 +275,8 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
             if approval is None:
                 require(config.standing is not None and config.standing.allows(envelope, clock()))
                 return ingress.revalidate_request(envelope)
+            require(envelope.authorization == "individual" and config.individual is not None
+                    and config.individual.allows(approval, "approve", clock()))
             return ingress.revalidate(envelope, approval)
 
         try:

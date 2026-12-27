@@ -118,7 +118,7 @@ gh workflow run project-update.yml \
 ### 整合性検査の起動・詳細確認
 
 - 手動の `project-reconcile.yml` は `apply=false` が既定。管理元main・本人・環境制限・有効化が必須で、P4と同一のconcurrency group / queue:maxを使う。
-- 定期実行は `PROJECT_RECONCILE_SCHEDULE_ENABLED=true` を本人が設定した場合のみ（毎時17分の予定。実行時刻は保証されない）。自動修復にはさらに `PROJECT_RECONCILE_AUTO_APPLY=true` と共通の `PROJECT_AUTOMATION_APPLY_ENABLED=true` が必要。初期はいずれも未設定とする。
+- 定期実行イベントは公式のcron値を検証し、固定runnerのrepo数値IDとRESTで管理repoの実identity/mainを再照合する（repository webhook本文が無いscheduleにも対応）。定期実行は `PROJECT_RECONCILE_SCHEDULE_ENABLED=true` を本人が設定した場合のみ（毎時17分の予定。実行時刻は保証されない）。自動修復にはさらに `PROJECT_RECONCILE_AUTO_APPLY=true` と共通の `PROJECT_AUTOMATION_APPLY_ENABLED=true` が必要。初期はいずれも未設定とする。
 - 公開Actionsは実Projectの検出件数や項目単位の詳細を公開しない。そのため定期実行の成功表示だけから、差分なし・修復済み・検出のみを区別しない。詳細は本人の信頼済み非公開端末から、環境変数 `PROJECT_TOKEN` を安全に用意した上で `python tools/project_reconcile.py --private-report` を実行する。これはlocal-onlyの読取dry-runであり、CI環境・applyとの併用は禁止。許可公開Issue/PR参照、定型検出コード、修正候補だけを表示し、生のProjectフィールド・内部IDを表示しない。別途非公開ランナーの導入も選択肢。
 - 全件読取完了前の修復は禁止。未解決の本人対応・未知の手動文言は検出のみ。登録漏れ候補は登録済み子Issueからたどれる未登録親に限定し、全リポジトリの網羅的な候補探索は行わない。自動登録、親IssueのClose、アーカイブ/削除は実行しない。
 - 修復候補は適用直前のProject item revision、公開Issue/PR revision、期待値と照合。途中不明・競合・失敗で停止し、本人が再読取して判断する。完了・再開を裏付けるリモート状態が検証できない場合は書き込まない。

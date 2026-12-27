@@ -7,9 +7,9 @@
 ## 経路と安全境界
 
 - 固定の公開管理repo・専用公開Issueにだけ、厳密なJSONの定義済みコードをコメントとして申請する。受付Issueの実番号/REST数値IDは本人設定まで未定。
-- `issue_comment: created` は通知のwakeに過ぎない。イベント本文を信用/シェル展開せず、許可されたowner/固定Issueのwakeを先に確認。PR・他Issue・外部Actor・非main・rerunは秘密なしで拒否またはskip。定期catch-upと本人の手動wakeも同じconsumerで処理し、イベント欠落に依存しない。定期実行は15分ごとの予定（7/22/37/52分、GitHubの遅延・欠落あり）。
+- `issue_comment: created` は通知のwakeに過ぎない。イベント本文を信用/シェル展開せず、許可されたowner/固定Issueのwakeを先に確認。PR・他Issue・外部Actor・非main・rerunは秘密なしで拒否またはskip。定期catch-upと本人の手動wakeも同じconsumerで処理し、イベント欠落に依存しない。scheduleはdocumented cron値を検証し、repository webhook本文がない場合も固定runner identityとREST照合を維持する。定期実行は15分ごとの予定（7/22/37/52分、GitHubの遅延・欠落あり）。
 - consumerはREST GETで管理repo数値ID・owner・公開状態、専用Issueの番号と数値ID/Open/非PRを再照合。全ページの重複・公式コメント件数の前後一致を確認し、対象コメントを直接GETして再確認する。許可されたApp経由ownerコメントの数値ID、App ID、名前、OWNER、作成/更新時刻、本文SHA-256を検証。データはshellではなくP3型付きRequestへ変換。実際のAppのイベント/REST配信、権限はpilotで確認が必要。
-- 本人申請/承認とApp名義が同じownerでも、別物。AppのID/slugは認可を受けた申請経路の証拠であり、自由入力された `reported_agent` は自己申告で認証には使わない。本人の個別承認は別の保護されたowner認証経路から、要求IDとdigestを明示したコメントのみ（RESTに明示された `performed_via_github_app: null` が必須）。これは**人間であることの完全な証明ではない**。本人の直接認証情報をAgentに渡さない。Appの自己承認は不可。metadata欠落・不一致はfail closed。
+- 本人申請/承認とApp名義が同じownerでも、別物。AppのID/slugは認可を受けた申請経路の証拠であり、自由入力された `reported_agent` は自己申告で認証には使わない。本人の個別承認は別の保護されたowner認証経路から、要求IDとdigestを明示したコメントのみ（RESTに明示された `performed_via_github_app: null` が必須）。これは**人間であることの完全な証明ではない**。本人の直接認証情報をAgentに渡さない。Appの自己承認は不可。metadata欠落・不一致はfail closed。さらに直接owner承認コメントだけでは実行権限にならない。ownerの管理者用認証で保護Environmentに設定した独立のID+digest+decision短期許可を必ず照合する。Appが同一ownerの直接コメントを編集し、REST App metadataや秒精度時刻に変更が表れない可能性も考慮し、コメントを独立認可の唯一の証拠にしない。
 - P3の実Project操作は既存登録済み項目だけ。許可イベント working/review/verification/decision/resume/complete、公開revisionと期待状態を必須とし、登録・category変更・対象/優先順位変更・削除・blind partial retry・任意文言なし。Completed/Mergedの実状態、保護された本人対応、実フィールド、読み戻しの厳密検証はP3を再利用。
 - P4/P6と同一の `project-automation` group / `queue:max`（最大100 pending）で秘密付きjobを直列化。無関係な公開コメントはキューに入れない。待機開始順でdispatch順を保証しない。定期catch-upが未処理の有効期限内要求を再発見するが、全件配信・永久キューではない。
 - ワークフローは `project-requests` Environment、main限定。管理repo側 `GITHUB_TOKEN` は contents/issues/actions readのみ、書込禁止。受付・結果確認、Project PAT、private ledger tokenは別々。ログ/summary/artifactにProject値、実項目、ID、件数、入力・API例外・秘密は出さない。
@@ -54,14 +54,16 @@ claimのcommitをvalidな親に対してnon-force ref updateし、読み戻し�
    | `PROJECT_REQUEST_LEDGER_REPOSITORY_ID` | private repo数値ID（公開ログへ出さない） |
    | `PROJECT_REQUEST_LEDGER_ANCHOR` | 空root commitの40桁SHA |
    | `PROJECT_REQUEST_LEDGER_CHECKPOINT` | 任意、独立保管した検証済み先端SHA |
+   | `PROJECT_REQUEST_INDIVIDUAL_APPROVALS` | 本人の独立した短期の要求ID/digest/decision許可。初期は未設定 |
    | `PROJECT_REQUEST_STANDING_POLICY` | 承認済みの狭いstanding policy。初期は未設定 |
 
-   [Environment公式仕様](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)では公開repoのRequired reviewersを利用できる。Prevent self-reviewを有効にするとworkflowを起動したユーザーが自分のdeploymentを承認できない。実際のApp経由イベントはowner名義になる可能性があり、同一ownerだけをreviewerにした構成では起動/承認が詰まる可能性がある（実actor未検証）。これを人間確認の証明に使わない。別の信頼済みreviewerが参加できるなら追加の防御として利用する。同一ownerのみの場合は別途保護した本人認証経路からのID+digest承認を必須にし、Environmentのbranch制限を維持する。自身のtriggerを承認できない設定を迂回しない。実際の必要reviewer/自分の起動権限/保護の兼ね合いをpilotで確認し、この方式の独立認可が実証できなければapplyしない。standing運用では同じ限定Environmentを維持し、1要求ごとのreviewerを必須にするかは別途本人判断、他workflowの保護を弱めない。
+   [Environment公式仕様](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments)では公開repoのRequired reviewersを利用できる。Prevent self-reviewを有効にするとworkflowを起動したユーザーが自分のdeploymentを承認できない。実際のApp経由イベントはowner名義になる可能性があり、同一ownerだけをreviewerにした構成では起動/承認が詰まる可能性がある（実actor未検証）。これを人間確認の証明に使わない。別の信頼済みreviewerが参加できるなら追加の防御として利用する。同一ownerのみの場合は別途保護した本人認証経路からのID+digest承認コメントに加え、Environment secretへの同一ID+digest+decision短期許可を必須にし、Environmentのbranch制限を維持する。ownerが独立した管理者認証でsecretを変更できること、App/Agentにsecret変更権限がないことをpilotで確認する。自身のtriggerを承認できない設定を迂回しない。実際の必要reviewer/自分の起動権限/保護の兼ね合いをpilotで確認し、この方式の独立認可が実証できなければapplyしない。standing運用では同じ限定Environmentを維持し、1要求ごとのreviewerを必須にするかは別途本人判断、他workflowの保護を弱めない。
 5. **Settings → Secrets and variables → Actions → Variables** に公開安全な設定を登録。初期状態はすべて無効とし、次の順序を踏む。
 
    - `PROJECT_REQUEST_ISSUE_NUMBER` / `PROJECT_REQUEST_ISSUE_ID`：固定公開受付Issueの数値。
    - `PROJECT_REQUEST_LEDGER_ISOLATED=true` / `PROJECT_REQUEST_LEDGER_PROTECTED=true`：private repo・writer分離と保護を本人が検証した後の承認。値だけで実設定が証明されたとはみなさない。
    - `PROJECT_REQUESTS_ENV_READY=true`：main限定の環境、認証、Event/actor、台帳の条件を確認後のみ。
+   - `PROJECT_REQUESTS_APPROVAL_READY=true`：ownerの管理者認証とApp/Agentの権限分離、保護Environment secretの独立承認経路を本人が検証した後のみ。これらの変数はowner attestationであり実権限を証明するものではない。
    - `PROJECT_AUTOMATION_ENABLED=true` と `PROJECT_REQUESTS_ENABLED=true`：独立レビュー後の承認済み試験でのみ。UTCの `PROJECT_REQUESTS_NOT_BEFORE` を有効化境界として設定し、それ以前のコメントは対象外。
    - 書込試験を本人が許可した場合のみ `PROJECT_AUTOMATION_APPLY_ENABLED=true` **かつ** `PROJECT_REQUESTS_APPLY_ENABLED=true`、別のUTC `PROJECT_REQUESTS_APPLY_NOT_BEFORE` を設定。初期のdry-run要求を暗黙にapplyに変換しない。境界より古いapply要求は無効。新規の正しい要求を作る。
    - `PROJECT_REQUESTS_SCHEDULE_ENABLED=true` は定期補完を別途許可後。未有効でも承認済みwake/手動起動を設計上利用可。
@@ -87,7 +89,13 @@ project-approve/v1
 {"request_id":123,"digest":"<要求コメント本文の64桁小文字SHA-256>"}
 ```
 
-同じApp経由、metadata欠落、digest違い、複数の矛盾する承認、編集、期限切れは拒否。明示 `authorization=individual`（省略時もindividual）の要求をstanding policyで代替承認しない。applyを試すときは別の新規要求に `apply:true` を指定し個別承認する。
+併せて本人だけが設定できる保護Environment secret `PROJECT_REQUEST_INDIVIDUAL_APPROVALS` に次のschemaで同じID/digest/decisionを短期間だけ許可する（期間は最大24h、最大100件）。自然文やProject値を含めず、承認コメントの時刻が許可期間内であることを確認する。これはP7の個別pilotおよび例外操作の独立認可であり、Appがコメントを編集できたとしてもsecretとの一致なしで実行できない。
+
+```json
+{"version":1,"not_before":"2026-01-01T00:00:00Z","expires_at":"2026-01-01T06:00:00Z","approvals":[{"request_id":123,"digest":"<元の64桁SHA-256>","decision":"approve"}]}
+```
+
+同じApp経由、metadata欠落、digest違い、複数の矛盾する承認、編集、期限切れ、独立許可不一致は拒否。明示 `authorization=individual`（省略時もindividual）の要求をstanding policyで代替承認しない。applyを試すときは別の新規要求に `apply:true` を指定し個別承認する。
 
 受信側はwake成功、job終了、Projectの反映を別々に扱う。公開Actionsの成功メッセージはスキャン完了だけで、申請成功ではない。本人はprivate ledger branchのstarted/terminalを確認し、`previewed` はProject未変更、`succeeded` は実applyの読み戻し済み、`failed` は拒否、terminalなしは未確定、記録なしは未処理/無効/未承認のいずれかとして扱う。必要なら本人のPrivate環境で実状態を再読込する。機密値やprivate receiptを公開連携や公開コメントへ貼らない。
 
@@ -99,6 +107,7 @@ project-approve/v1
   project-recover/v1
   {"request_id":123,"digest":"<元の要求digest>","decision":"abandon"}
   ```
+  独立した `PROJECT_REQUEST_INDIVIDUAL_APPROVALS` の同じrequest_id/digestで `decision:"abandon"` を設定する（approveとは別。元run完了後の本人再確認が必須）。直接コメントだけでは放棄できない。
   これは未確定な旧要求をabandonedと追記するだけ。成功扱いせず、Projectに再適用しない。回復runは新しいProject操作を行わず終了する。次のwakeで独立した現在条件の必要な新規要求を処理する。元要求の再送・履歴書換え・terminalの手動追記は禁止。
 - 既存台帳の削除・改変・force reset疑い、private repo認証異常は停止。最新の独立checkpoint、branch保護、実Project状態と元runをownerが照合し、認可を復旧してから再開する。履歴を新しいbranchに置換して失敗を隠さない。
 
@@ -112,4 +121,4 @@ project-approve/v1
 
 明示 `authorization:"standing"` の要求だけが候補。本人の優先対象変更、新規登録、削除、未解決対応の解除/置換、resolved_actionの自己申告、自由文、その他の包括許可なし。完了時の既存のowner向け案内も曖昧なら個別承認が必要。既存の別の本人対応が残っている場合は新しい要求だけで解消しない。P3の期待値と実状態検証を維持し、未知の状態なら停止。期限経過・範囲外を拒否。実行中の分散的取消を完全保証できないため停止時はstanding/共通/個別apply変数をfalseにし、workflow無効化・実行中/待機job取消、必要に応じtoken失効、private ledgerと実Projectをownerが再確認する。既存個別承認と違う許可モードへ自動fallbackしない。
 
-P7/P9の実試験では本人が承認したテスト用項目/台帳だけを使用し、実App・直接owner metadata、event/actor、Environment保護、repoのscope/isolation、private ledger実non-force CAS、run取消・API部分失敗・復旧と公開ログ非漏洩を確認する。現段階のモック試験は実Project操作成功ではない。
+P7/P9の実試験では本人が承認したテスト用項目/台帳だけを使用し、実App・直接owner metadata、同一ownerのAppが承認コメントを編集した場合のmetadata/時刻、独立Environment secretの権限分離、event/actor、Environment保護、repoのscope/isolation、private ledger実non-force CAS、run取消・API部分失敗・復旧と公開ログ非漏洩を確認する。現段階のモック試験は実Project操作成功ではない。

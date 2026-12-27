@@ -35,8 +35,10 @@ def approval(env):
     return Approval(900 + env.comment_id, env.comment_id, env.digest, NOW - timedelta(minutes=2))
 
 
-def cfg(*, apply=True, policy=None):
-    return w.Settings(777, 100, 200, SHA, START, START if apply else None, policy)
+def cfg(*, apply=True, policy=None, decision="approve"):
+    individual = w.IndividualPolicy(START, NOW + timedelta(minutes=5),
+                                    tuple((n, (D, decision)) for n in range(100, 106)))
+    return w.Settings(777, 100, 200, SHA, START, START if apply else None, policy, individual)
 
 
 class FakeIngress:
@@ -211,11 +213,14 @@ class WorkerTests(unittest.TestCase):
         ingress = FakeIngress([envelope(102)])
         ingress.recovery = (Recovery(999, 101, D, NOW - timedelta(minutes=1)),)
         ingress.completed = False
+        recovery_cfg = cfg(decision="abandon")
         with self.assertRaises(w.Rejected):
-            self.run_scan(ingress)
+            self.run_scan(ingress, recovery_cfg)
         self.assertTrue(self.book.unresolved())
         ingress.completed = True
-        self.assertTrue(self.run_scan(ingress))
+        with self.assertRaises(w.Rejected):
+            self.run_scan(ingress, cfg())  # approval alone cannot authorize abandonment
+        self.assertTrue(self.run_scan(ingress, recovery_cfg))
         self.assertEqual(self.book.terminal, {101: "abandoned"})
         self.assertEqual(self.writes, [])
         self.assertTrue(self.run_scan(ingress))
@@ -228,6 +233,25 @@ class WorkerTests(unittest.TestCase):
         with self.assertRaises(w.Rejected):
             self.run_scan(ingress)
         self.assertTrue(self.book.unresolved())
+
+    def test_individual_comment_is_not_authority_without_private_digest_grant(self):
+        ingress = FakeIngress([envelope()])
+        self.assertTrue(self.run_scan(ingress, replace(cfg(), individual=None)))
+        self.assertFalse(self.book.records)
+        base = {"version": 1, "not_before": ts(START),
+                "expires_at": ts(NOW + timedelta(minutes=1)),
+                "approvals": [{"request_id": 101, "digest": "c"*64, "decision": "approve"}]}
+        wrong = w.IndividualPolicy.parse(json.dumps(base))
+        self.assertTrue(self.run_scan(ingress, replace(cfg(), individual=wrong)))
+        self.assertFalse(self.book.records)
+        good = w.IndividualPolicy.parse(json.dumps(base | {"approvals": [
+            {"request_id": 101, "digest": D, "decision": "approve"}]}))
+        self.assertTrue(self.run_scan(ingress, replace(cfg(), individual=good)))
+        self.assertEqual(self.book.terminal[101], "succeeded")
+        self.assertFalse(good.allows(approval(envelope()), "abandon", NOW))
+        self.assertFalse(good.allows(approval(envelope()), "approve", NOW + timedelta(hours=1)))
+        with self.assertRaises(w.Rejected):
+            w.IndividualPolicy.parse(json.dumps(base | {"approvals": base["approvals"] * 2}))
 
     def test_policy_exact_scope_and_expiry_no_fallback_for_individual(self):
         data = {"version": 1, "not_before": ts(START), "expires_at": ts(NOW + timedelta(days=1)),
@@ -281,6 +305,7 @@ class ContextTests(unittest.TestCase):
             "GITHUB_WORKFLOW_REF": w.REPO + "/.github/workflows/project-requests.yml@refs/heads/main",
             "GITHUB_EVENT_NAME": "issue_comment", "PROJECT_AUTOMATION_ENABLED": "true",
             "PROJECT_REQUESTS_ENABLED": "true", "PROJECT_REQUESTS_ENV_READY": "true",
+            "PROJECT_REQUESTS_APPROVAL_READY": "true",
             "PROJECT_REQUEST_ISSUE_NUMBER": "100", "PROJECT_REQUEST_ISSUE_ID": "200",
             "PROJECT_REQUESTS_NOT_BEFORE": ts(START),
         }
@@ -307,9 +332,16 @@ class ContextTests(unittest.TestCase):
 
     def test_schedule_optin_and_manual_no_input(self):
         schedule = self.env | {"GITHUB_EVENT_NAME": "schedule"}
+        scheduled = {"schedule": "7,22,37,52 * * * *"}
         with self.assertRaises(w.Rejected):
-            w.settings(schedule, self.event)
-        self.assertIsNone(w.settings(schedule | {"PROJECT_REQUESTS_SCHEDULE_ENABLED": "true"}, self.event).apply_not_before)
+            w.settings(schedule, scheduled)
+        self.assertIsNone(w.settings(schedule | {"PROJECT_REQUESTS_SCHEDULE_ENABLED": "true"}, scheduled).apply_not_before)
+        enabled_schedule = schedule | {"PROJECT_REQUESTS_SCHEDULE_ENABLED": "true"}
+        self.assertEqual(w.settings(enabled_schedule, scheduled | {
+            "repository": self.event["repository"]}).run_id, 777)
+        for event in ({"schedule": "invalid"}, scheduled | {"repository": {"id": 1}}):
+            with self.assertRaises(w.Rejected):
+                w.settings(enabled_schedule, event)
         manual = self.env | {"GITHUB_EVENT_NAME": "workflow_dispatch"}
         self.assertEqual(w.settings(manual, self.event).run_id, 777)
         with self.assertRaises(w.Rejected):

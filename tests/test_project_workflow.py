@@ -110,11 +110,15 @@ class ProjectWorkflowTests(unittest.TestCase):
         self.assertIn("--clear-next-step", args)
         self.assertNotIn("--next-step-code", args)
         self.assertNotIn("--expected-action", args)
+        retry_data = self.inputs | {"retry_partial": True}
+        dryrun = w.build_command("update", self.env, self.event(retry_data))
+        self.assertIn("--retry-partial", dryrun)
+        self.assertNotIn("--apply", dryrun)
         with self.assertRaises(w.Rejected):
-            w.build_command("update", self.env, self.event(data | {"retry_partial": True}))
+            w.build_command("update", self.env, self.event(retry_data | {"apply": True}))
         self.env["PROJECT_AUTOMATION_APPLY_ENABLED"] = "true"
-        args = w.build_command("update", self.env, self.event(data | {"retry_partial": True, "apply": True}))
-        self.assertIn("--retry-partial", args)
+        args = w.build_command("update", self.env, self.event(retry_data | {"apply": True}))
+        self.assertEqual(args, dryrun + ["--apply"])
 
     def test_reconcile_manual_and_schedule(self):
         args = w.build_command("reconcile", self.env, self.event({}))

@@ -207,11 +207,12 @@ class Snapshot:
     # Candidate IDs describe public evidence, never actual processing state.
 
 
-def exact_object_pages(gh, endpoint, key):
+def exact_object_pages(gh, endpoint, key, *, read=None):
+    read = gh.get if read is None else read
     result = []
     expected = None
     for page in range(1, MAX_PAGES + 1):
-        value = gh.get(f"{endpoint}?per_page=100&page={page}")
+        value = read(f"{endpoint}?per_page=100&page={page}")
         require(type(value) is dict and type(value.get("total_count")) is int
                 and 0 <= value["total_count"] < MAX_PAGES * 100
                 and type(value.get(key)) is list and len(value[key]) <= 100,
@@ -226,9 +227,9 @@ def exact_object_pages(gh, endpoint, key):
     raise Stop("PAGINATION_LIMIT")
 
 
-def named_pages(gh, endpoint, key):
+def named_pages(gh, endpoint, key, *, read=None):
     result = {}
-    for v in exact_object_pages(gh, endpoint, key):
+    for v in exact_object_pages(gh, endpoint, key, read=read):
         require(type(v) is dict and type(v.get("name")) is str
                 and v["name"] not in result, "PAGINATION_CHANGED")
         result[v["name"]] = v
@@ -283,9 +284,10 @@ class Gateway:
                 and type(data["id"]) is int and data.get("login") == OWNER_LOGIN
                 and data.get("type") == "User", "OWNER_AUTH_REQUIRED")
 
-    def repo(self, repo):
+    def repo(self, repo, *, read=None):
         require(repo in TARGETS)
-        data = self.gh.get("repos/" + repo)
+        read=self.gh.get if read is None else read
+        data = read("repos/" + repo)
         require(type(data) is dict and data.get("full_name") == repo
                 and data.get("private") is False and data.get("visibility") == "public"
                 and type(data.get("owner")) is dict
@@ -422,9 +424,9 @@ class Gateway:
         conflicts = tuple(sorted(e.comment_id for v in grouped.values() if len(v) > 1 for e in v))
         return Snapshot(context, comments, tuple(sorted(unique, key=lambda e: e.comment_id)), conflicts)
 
-    def secret_metadata(self):
+    def secret_metadata(self, *, read=None):
         # List returns metadata only. A 404/auth error is NOT proof of absence.
-        data = named_pages(self.gh, ENV_ROOT + "/secrets", "secrets")
+        data = named_pages(self.gh, ENV_ROOT + "/secrets", "secrets",read=read)
         # Never start a new individual grant while a separately authorized
         # recovery setting is present. Its value cannot be read; owner must
         # finish/clear the recovery path via the existing procedure.
@@ -937,7 +939,8 @@ class Controller:
         state = self.get_state()
         p = state["pending"]
         require(p is not None, "NO_PENDING_GRANT")
-        self.show_pending(state)
+        if expected_evidence is None:
+            self.show_pending(state)
         ctx = self.g.context(require_enabled=False)
         require(configuration_identity(ctx) == state["intake"], "INTAKE_CHANGED")
         self.g.intake(ctx.config)
@@ -978,7 +981,8 @@ class Controller:
                 from .project_result_client import print_result, terminal_evidence_key
             except ImportError:
                 from project_result_client import print_result, terminal_evidence_key
-            evidence=self.result_client.inquire(self.g,state,wait=False,clock=self.clock)
+            self.out("TERMINAL入力後の証拠を再照合中。")
+            evidence=self.result_client.inquire(self.g,state,wait=False,clock=self.clock,progress=self.out)
             # Reject malformed/changed evidence before rendering it as an
             # eligible terminal. The fixed stop cannot leak arbitrary fields.
             require(expected_evidence is not None
@@ -1035,7 +1039,8 @@ class Controller:
                 return "CANCELLED"
             chosen = first.candidates[index]
             self.out("選択した候補:\n" + display_candidate(chosen, first.context.config.ttl_seconds))
-        self.out("レビュー指摘による作業再開は、レビュー合格・マージ承認を意味しません。")
+        if chosen.request.event=="resume":
+            self.out("レビュー指摘による作業再開は、レビュー合格・マージ承認を意味しません。")
         self.out("旧要求の状態・本人対応の解消を本人が確認し、期待条件が妥当と判断した場合のみ承認してください。")
         if not self.confirm(f"表示した request={chosen.comment_id} に個別grantを設定し、直接承認を1件投稿しますか？",
                             "APPROVE"):
@@ -1097,7 +1102,8 @@ class Controller:
         self.store.save(state)
         self.out(f"承認コメントを確認: {API.replace('api.github.com', 'github.com')}/{REPOSITORY}/issues/{first.context.config.issue_number}#issuecomment-{ident}")
         self.out("投稿成功は個別処理成功ではありません。本人確認または明示処置まで次のgrantは保留します。")
-        self.show_pending(state)
+        if self.result_client is None:
+            self.show_pending(state)
         return "POSTED_PENDING"
 
     def result(self, *, wait=False, menu=False):
@@ -1113,7 +1119,7 @@ class Controller:
         except ImportError:
             from project_result_client import print_result, terminal_evidence_key
         self.out("個別結果を読取専用で照会中。中断しても保留は残ります。")
-        evidence=self.result_client.inquire(self.g,state,wait=wait,clock=self.clock)
+        evidence=self.result_client.inquire(self.g,state,wait=wait,clock=self.clock,progress=self.out)
         eligible=print_result(self.out,state,evidence,self.clock)
         expected_evidence=terminal_evidence_key(state,evidence)
         if menu and eligible and expected_evidence is not None:

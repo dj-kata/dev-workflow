@@ -389,7 +389,7 @@ class ContextTests(unittest.TestCase):
                               "PROJECT_TOKEN": "SECRET", "PROJECT_REQUEST_LEDGER_TOKEN": "other"}
             self.assertEqual(w.main(env=env, output=out.append,
                                    ledger_factory=lambda *_: called.append(True)), 1)
-            self.assertEqual(out, ["Project request scan failed or requires review."])
+            self.assertEqual(out, ["Project request scan failed or requires review. [CONFIGURATION_INVALID]"])
             self.assertFalse(called)
 
     def test_main_closes_ledger_workspace_on_success_and_failure(self):

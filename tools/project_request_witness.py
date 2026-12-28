@@ -11,6 +11,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 import hashlib
+from enum import Enum
 import json
 import re
 from types import MappingProxyType
@@ -104,6 +105,23 @@ def request_key(request_id):
                           str(_id(request_id)).encode("ascii")).hexdigest()
 
 
+class ProbeFailure(Enum):
+    SCOPE = "scope"
+    AUTHENTICATION = "authentication"
+    FORBIDDEN = "forbidden"
+    TRANSPORT = "transport"
+
+
+class WriterSeparationError(LedgerError):
+    """Fixed classification; no token, target, response or exception text."""
+
+    def __init__(self, *, automatic, reason, cross_access=False):
+        super().__init__("WITNESS_TOKEN_CROSS_ACCESS" if cross_access
+                         else "WITNESS_TOKEN_SCOPE_UNVERIFIED")
+        self.automatic = automatic
+        self.reason = reason
+
+
 def verify_writer_separation(env, *, opener=None):
     """Negative cross-access probe. Owner still verifies scopes/settings.
 
@@ -113,23 +131,30 @@ def verify_writer_separation(env, *, opener=None):
     access through each ledger's own client.
     """
     opener = opener or urllib.request.build_opener(_NoRedirect())
-    pairs = [(env["PROJECT_REQUEST_LEDGER_TOKEN"], WITNESS_REPOSITORY),
-             (env["PROJECT_REQUEST_WITNESS_TOKEN"], REPOSITORY)]
+    pairs = [("PROJECT_REQUEST_LEDGER_TOKEN", WITNESS_REPOSITORY),
+             ("PROJECT_REQUEST_WITNESS_TOKEN", REPOSITORY)]
     for token_name in ("GITHUB_TOKEN", "PROJECT_TOKEN"):
-        pairs += [(env[token_name], repo) for repo in (REPOSITORY, WITNESS_REPOSITORY)]
-    for token, repo in pairs:
-        request = urllib.request.Request("https://api.github.com/repos/" + repo,
-            headers={"Authorization": "Bearer " + token, "Accept": "application/vnd.github+json",
-                     "X-GitHub-Api-Version": "2022-11-28"}, method="GET")
+        pairs += [(token_name, repo) for repo in (REPOSITORY, WITNESS_REPOSITORY)]
+    for token_name, repo in pairs:
+        automatic = token_name == "GITHUB_TOKEN"
         try:
+            request = urllib.request.Request("https://api.github.com/repos/" + repo,
+                headers={"Authorization": "Bearer " + env[token_name],
+                         "Accept": "application/vnd.github+json",
+                         "X-GitHub-Api-Version": "2022-11-28"}, method="GET")
             with opener.open(request, timeout=20):
-                raise LedgerError("WITNESS_TOKEN_CROSS_ACCESS")
+                raise WriterSeparationError(automatic=automatic, reason=ProbeFailure.SCOPE,
+                                            cross_access=True)
         except urllib.error.HTTPError as exc:
             code = exc.code
             exc.close()
-            require(code == 404, "WITNESS_TOKEN_SCOPE_UNVERIFIED")
+            if code != 404:
+                reason = {401: ProbeFailure.AUTHENTICATION,
+                          403: ProbeFailure.FORBIDDEN}.get(code, ProbeFailure.SCOPE)
+                raise WriterSeparationError(automatic=automatic, reason=reason) from None
         except (OSError, ValueError, urllib.error.URLError):
-            raise LedgerError("WITNESS_TOKEN_SCOPE_UNVERIFIED") from None
+            raise WriterSeparationError(automatic=automatic,
+                                        reason=ProbeFailure.TRANSPORT) from None
 
 
 class GitHubWitnessAPI(GitHubLedgerAPI):

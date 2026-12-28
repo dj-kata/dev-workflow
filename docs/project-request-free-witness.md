@@ -104,7 +104,7 @@ Lの上限は既存通り空anchorを除く10,000 commit。Wも独立の有限�
 
 ### 実装の権限分離チェック
 
-Free modeのworkerは平常処理・復旧の前に、L writer→W、W writer→L、PublicのActions token→L/W、Project token→L/Wの固定GitHub REST GET（計6回）を行い、非公開repoのアクセス不能を示す404以外では停止する。403やAPI通信エラーも合格扱いしない。各自のrepoについては固定ID・名前・Private visibilityを肯定検証する。ただしGET試験だけでfine-grained PATの管理権限や「Public repoへの書込権限がない」ことまでは証明できないので、前記本人設定によるscope・App・workflow・Rulesets確認を必須とする。独立PATを同じ個人ownerに発行した場合でもAPI rate budgetが独立するとは仮定しない。
+Free modeのworkerは平常処理・復旧の前に、L writer→W、W writer→L、PublicのActions token→L/W、Project token→L/Wの固定GitHub REST GET（計6回）を行い、非公開repoのアクセス不能を示す404以外では停止する。403やAPI通信エラーも合格扱いしない。起動段階の公開安全な診断と本人用の確認手順は[P9起動診断](project-request-ingress.md#公開安全な起動診断と再確認)を参照する。各自のrepoについては固定ID・名前・Private visibilityを肯定検証する。ただしGET試験だけでfine-grained PATの管理権限や「Public repoへの書込権限がない」ことまでは証明できないので、前記本人設定によるscope・App・workflow・Rulesets確認を必須とする。独立PATを同じ個人ownerに発行した場合でもAPI rate budgetが独立するとは仮定しない。
 
 復旧時、本人はPrivate Wの固定branchにある最後のprepareレコードからepoch、予定commit・操作・元runを読み、L/W双方の現在headと独立保管checkpointを照合する。Publicの元Actions runを別に確認し、承認のnot_beforeより前に終了済みであることを確認してから短期復旧Secretを作成する。Lが旧headならabort、予定headならfinalizeのみ。head/epoch/operationが不明なら何も進めず保留する。Public logやAIチャットへ値を転記しない。
 

@@ -1,0 +1,501 @@
+"""Owner-only P10 read helper. No authorization, Project mutation or journal writes.
+
+Only a bounded, typed result crosses the local pipe; tokens and Git content
+stay in this process. The existing P11 validators remain authoritative.
+"""
+from __future__ import annotations
+
+import getpass
+import hashlib
+import json
+import os
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import warnings
+
+try:
+    from . import project_api as pa
+    from . import project_request_ledger as l
+    from . import project_request_witness as w
+    from . import project_request_git as git
+    from .project_request_ingress import IngressConfig, parse_request, _load_json, _time, _positive_id, OWNER_ID, OWNER_LOGIN
+    from .project_update import _expected, _desired, _check_content
+except ImportError:
+    import project_api as pa
+    import project_request_ledger as l
+    import project_request_witness as w
+    import project_request_git as git
+    from project_request_ingress import IngressConfig, parse_request, _load_json, _time, _positive_id, OWNER_ID, OWNER_LOGIN
+    from project_update import _expected, _desired, _check_content
+
+REPO_ID = 1513457188
+LIMIT = 32768
+WAIT_SECONDS = 120
+WAIT_DELAYS = (0, 5, 10, 20, 30, 30, 30, 30)
+CODES = frozenset(("unverified","absent","started","previewed","succeeded","failed","stale","abandoned","aborted"))
+IDENTITIES = frozenset(("exact","digest_only","negative_only","none","mismatch"))
+HOLDS = frozenset(("none","orphan","witness_pending","inconsistent","unavailable"))
+PROJECT_STATES = frozenset(("not_configured","not_evaluated","match","mismatch","unavailable"))
+COMMENT_KEYS = ("id","issue_url","url","user","author_association","performed_via_github_app",
+                "created_at","updated_at","body")
+
+
+class ReaderError(Exception):
+    """Fixed codes only."""
+
+
+def require(ok, code="P10_INPUT_INVALID"):
+    if not ok:
+        raise ReaderError(code)
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def timestamp(t):
+    return l.canonical_created_at(t)
+
+
+def historic_request(comment, config, request_id, digest):
+    """Parse at its historical creation time for inquiry ONLY, never execution."""
+    try:
+        created = _time(comment["created_at"])
+        env = parse_request(comment, config, created)
+        require(created <= now() and env.comment_id == request_id
+                and env.digest == digest and env.authorization == "individual",
+                "P10_HISTORY_MISMATCH")
+        return env
+    except Exception:
+        raise ReaderError("P10_HISTORY_UNVERIFIED") from None
+
+
+def minimal_comment(comment):
+    require(type(comment) is dict and all(k in comment for k in COMMENT_KEYS))
+    c = {k: comment[k] for k in COMMENT_KEYS}
+    if isinstance(c["user"], dict):
+        c["user"] = {k:c["user"].get(k) for k in ("id","login","type")}
+    if isinstance(c["performed_via_github_app"], dict):
+        app = c["performed_via_github_app"]
+        c["performed_via_github_app"] = {k:app.get(k) for k in ("id","slug")}
+    require(len(json.dumps(c, ensure_ascii=False).encode("utf-8")) <= LIMIT)
+    return c
+
+
+def private_bytes(path):
+    s = path.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_uid == os.getuid()
+            and s.st_mode & 0o077 == 0 and s.st_nlink == 1 and s.st_size <= LIMIT,
+            "P10_PRIVATE_FILE_INVALID")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as stream:
+        actual = os.fstat(stream.fileno())
+        require((actual.st_dev,actual.st_ino)==(s.st_dev,s.st_ino), "P10_PRIVATE_FILE_INVALID")
+        raw = stream.read(LIMIT + 1)
+    require(len(raw)<=LIMIT, "P10_PRIVATE_FILE_INVALID")
+    return raw
+
+
+def private_file(path):
+    return _load_json(private_bytes(path).decode("utf-8",errors="strict"))
+
+
+def private_dir(path):
+    s = path.lstat()
+    require(stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid() and s.st_mode & 0o077 == 0
+            and not path.is_symlink(), "P10_PRIVATE_DIRECTORY_REQUIRED")
+
+
+def save_private(path, data):
+    private_file(path)  # never silently recreate a lost observation floor
+    fd, temp = tempfile.mkstemp(prefix=".floor-",dir=path.parent)
+    try:
+        with os.fdopen(fd,"w",encoding="utf-8") as stream:
+            json.dump(data,stream,sort_keys=True,separators=(",",":"))
+            stream.flush(); os.fsync(stream.fileno())
+        os.replace(temp,path)
+        dfd=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
+        try: os.fsync(dfd)
+        finally: os.close(dfd)
+    finally:
+        if os.path.exists(temp): os.unlink(temp)
+
+
+@dataclass(frozen=True,repr=False)
+class ReaderConfig:
+    ledger_id: int
+    ledger_anchor: str
+    ledger_checkpoint: str
+    witness_id: int
+    witness_anchor: str
+    witness_checkpoint: str
+    generation: str
+    provider: str
+    project_id: str | None
+
+    @classmethod
+    def parse(cls, raw):
+        require(type(raw) is dict and set(raw)=={"version","mode","ledger_id","ledger_anchor",
+                "ledger_checkpoint","witness_id","witness_anchor","witness_checkpoint",
+                "epoch","credential_provider","project_id"}
+                and type(raw["version"]) is int and raw["version"]==1
+                and raw["mode"]=="free-private-witness", "P10_CONFIG_INVALID")
+        require(_positive_id(raw["ledger_id"]) and _positive_id(raw["witness_id"])
+                and raw["ledger_id"]!=raw["witness_id"], "P10_CONFIG_INVALID")
+        for k in ("ledger_anchor","ledger_checkpoint","witness_anchor","witness_checkpoint"):
+            l._sha(raw[k])
+        w.epoch(raw["epoch"])
+        require(raw["credential_provider"] in ("secret-service","windows-dpapi","prompt"),"P10_CONFIG_INVALID")
+        pid=raw["project_id"]
+        require(pid is None or type(pid) is str and re.fullmatch(r"[A-Za-z0-9_+=/-]{1,256}",pid),
+                "P10_CONFIG_INVALID")
+        return cls(raw["ledger_id"],raw["ledger_anchor"],raw["ledger_checkpoint"],
+                   raw["witness_id"],raw["witness_anchor"],raw["witness_checkpoint"],
+                   raw["epoch"],raw["credential_provider"],pid)
+
+    def identity(self):
+        body=json.dumps([self.ledger_id,self.ledger_anchor,self.ledger_checkpoint,
+            self.witness_id,self.witness_anchor,self.witness_checkpoint,self.generation],
+            separators=(",",":")).encode("ascii")
+        return hashlib.sha256(body).hexdigest()
+
+
+class Floor:
+    """Independent owner-pinned base; only verified forward observations replace it."""
+    def __init__(self,path,config):
+        self.path=path
+        self.config=config
+        value=private_file(path)
+        require(type(value) is dict and set(value)=={"version","identity","ledger","witness"}
+                and type(value["version"]) is int and value["version"]==1
+                and value["identity"]==config.identity(),"P10_FLOOR_INVALID")
+        self.value=value
+        l._sha(value["ledger"]);l._sha(value["witness"])
+
+    def advance(self, ls, ws):
+        require(self.value["ledger"] in ls.ancestry and self.value["witness"] in ws.ancestry
+                and self.config.ledger_checkpoint in ls.ancestry
+                and self.config.witness_checkpoint in ws.ancestry,"P10_FLOOR_ROLLBACK")
+        require(private_file(self.path)==self.value,"P10_FLOOR_CHANGED")
+        new={**self.value,"ledger":ls.head,"witness":ws.head}
+        if new != self.value:
+            save_private(self.path,new)
+            self.value=new
+
+
+def read_credential(config, slot, *, home):
+    require(slot in ("ledger","witness","project"))
+    if config.provider=="secret-service":
+        program=Path("/usr/bin/secret-tool")
+        require(program.is_file(),"P10_CREDENTIAL_STORE_UNAVAILABLE")
+        env={"PATH":"/usr/bin:/bin","HOME":str(home),"LC_ALL":"C.UTF-8"}
+        for name in ("DBUS_SESSION_BUS_ADDRESS","XDG_RUNTIME_DIR","DISPLAY","WAYLAND_DISPLAY"):
+            if name in os.environ:
+                env[name]=os.environ[name]
+        result=subprocess.run([str(program),"lookup","service","dev-workflow-p10","slot",slot],
+             stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+             timeout=20,check=False,env=env)
+        require(result.returncode==0 and len(result.stdout)<=4096,"P10_CREDENTIAL_UNAVAILABLE")
+        value=result.stdout.decode("utf-8",errors="strict").rstrip("\r\n")
+    elif config.provider=="windows-dpapi":
+        # Optional owner-Windows account vault. Encrypted ciphertext is
+        # stored in owner WSL permissions; only that Windows user can decrypt.
+        # Never use when AI shares that Windows account. Token output is a
+        # private subprocess pipe to this reader, not the terminal or P12.
+        program=Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+        require(program.is_file(),"P10_DPAPI_UNAVAILABLE")
+        blob=private_bytes(home/".config/dev-workflow-p10"/(slot+".dpapi")).strip()
+        require(re.fullmatch(rb"[0-9a-fA-F]{32,32768}",blob),"P10_DPAPI_INVALID")
+        fixed=("$ErrorActionPreference='Stop';"
+               "$s=ConvertTo-SecureString ([Console]::In.ReadToEnd());"
+               "$b=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s);"
+               "try{[Console]::Out.Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($b))}"
+               "finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b)}")
+        env={"PATH":"/usr/bin:/bin","HOME":str(home)}
+        for name in ("WSL_INTEROP","WSL_DISTRO_NAME"):
+            if name in os.environ:
+                env[name]=os.environ[name]
+        reply=subprocess.run([str(program),"-NoLogo","-NoProfile","-NonInteractive","-Command",fixed],
+              input=blob,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+              timeout=20,check=False,env=env)
+        require(reply.returncode==0 and len(reply.stdout)<=4096,"P10_DPAPI_UNAVAILABLE")
+        value=reply.stdout.decode("ascii",errors="strict").rstrip("\r\n")
+    else:
+        # Only the child owner helper can access its controlling TTY.
+        # Never put the credential in the request or response pipe.
+        with open("/dev/tty","r+",encoding="utf-8") as tty:
+            require(tty.isatty(),"P10_OWNER_TTY_REQUIRED")
+            with warnings.catch_warnings():
+                warnings.simplefilter("error",getpass.GetPassWarning)
+                value=getpass.getpass(f"P10 {slot} 読取専用PAT（保存しません）: ",stream=tty)
+    require(type(value) is str and 0<len(value)<=4096 and not any(c.isspace() for c in value),
+            "P10_CREDENTIAL_INVALID")
+    if slot in ("ledger","witness"):
+        require(value.startswith("github_pat_"),"P10_FINE_GRAINED_REQUIRED")
+    return value
+
+
+class ReadAPI:
+    """Fixed private object reader. No writer API, HTTP methods are hardcoded."""
+    def __init__(self, repository, branch, ident, token, *, opener=None):
+        require((repository,branch) in ((l.REPOSITORY,l.BRANCH),(git.WITNESS_REPOSITORY,git.WITNESS_BRANCH)))
+        self.repository,self.branch,self.ident=repository,branch,ident
+        self._token=token
+        self.opener=opener or urllib.request.build_opener(l._NoRedirect())
+        self.workspace=None
+
+    def _get(self, path):
+        require(path in ("","/git/ref/heads/"+self.branch))
+        req=urllib.request.Request("https://api.github.com/repos/"+self.repository+path,
+            headers={"Authorization":"Bearer "+self._token,"Accept":"application/vnd.github+json",
+                     "X-GitHub-Api-Version":"2022-11-28","User-Agent":"dev-workflow-p10-reader"},
+            method="GET")
+        try:
+            with self.opener.open(req,timeout=12) as response:
+                raw=response.read(l.MAX_RESPONSE+1)
+            require(len(raw)<=l.MAX_RESPONSE,"P10_RESPONSE_LIMIT")
+            data=_load_json(raw.decode("utf-8",errors="strict"))
+            require(type(data) is dict,"P10_RESPONSE_INVALID")
+            return data
+        except urllib.error.HTTPError as exc:
+            if exc.code==429 or (exc.code==403 and (exc.headers.get("Retry-After") or
+                                                  exc.headers.get("X-RateLimit-Remaining")=="0")):
+                raise ReaderError("P10_RATE_LIMIT") from None
+            raise ReaderError("P10_PRIVATE_ACCESS_UNAVAILABLE") from None
+        except ReaderError:
+            raise
+        except Exception:
+            raise ReaderError("P10_PRIVATE_ACCESS_UNAVAILABLE") from None
+
+    def _verify_repository(self):
+        data=self._get("")
+        require(type(data.get("id")) is int and data["id"]==self.ident
+                and data.get("full_name")==self.repository
+                and data.get("private") is True and data.get("visibility")=="private"
+                and type(data.get("owner")) is dict and data["owner"].get("id")==OWNER_ID
+                and data["owner"].get("login")==OWNER_LOGIN,
+                "P10_REPOSITORY_MISMATCH")
+
+    def head(self):
+        self._verify_repository()
+        data=self._get("/git/ref/heads/"+self.branch)
+        require(data.get("ref")=="refs/heads/"+self.branch and isinstance(data.get("object"),dict)
+                and data["object"].get("type")=="commit","P10_REF_INVALID")
+        return l._sha(data["object"].get("sha"))
+
+    @contextmanager
+    def reader(self,head):
+        if self.workspace is None:
+            self.workspace=git.GitHistoryWorkspace(repository=self.repository,branch=self.branch)
+        with self.workspace.reader(self,head) as reader:
+            yield reader
+
+    def close(self):
+        if self.workspace:
+            self.workspace.close()
+            self.workspace=None
+
+
+class ReadProjectClient(pa.GraphQLClient):
+    """Only the fixed lookup documents, never arbitrary or mutation query."""
+    def call(self,query,variables,*,mutation=False):
+        require(not mutation and query in (pa.PROJECT_QUERY,pa.FIELDS_QUERY,pa.CONTENT_QUERY,
+                 pa.CONTENT_ITEMS_QUERY,pa.ITEM_QUERY),"P10_PROJECT_MUTATION_FORBIDDEN")
+        return super().call(query,variables,mutation=False)
+
+
+def project_current(api, pinned_id, env, record):
+    if api is None:
+        return "not_configured" if pinned_id is None else "unavailable"
+    if env is None or record is None or record.state not in ("previewed","succeeded"):
+        return "not_evaluated"
+    try:
+        q=env.request
+        schema=api.resolve()
+        require(schema.id==pinned_id,"P10_PROJECT_ID_MISMATCH")
+        content=api.content(q.repository,q.number,q.kind)
+        _check_content(content,q)
+        registered=api.find(schema,content)
+        require(registered is not None,"P10_PROJECT_ITEM_MISSING")
+        item=api.read_item(schema,registered)
+        expected=_expected(api.config,schema,q)
+        require(set(expected)=={"status","category","action","next_step"},"P10_EXPECTATION_INVALID")
+        desired={**expected,**(_desired(api.config,schema,q,None) if q.apply else {})}
+        same=all(item.values[k]==v for k,v in desired.items())
+        # Re-read schema/content/item and ensure the observation has not
+        # changed during its separate query sequence.
+        if (api.resolve()!=schema or api.content(q.repository,q.number,q.kind)!=content
+                or api.find(schema,content)!=registered or api.read_item(schema,registered)!=item):
+            return "mismatch"
+        return "match" if same else "mismatch"
+    except (pa.ProjectError, ReaderError) as exc:
+        if isinstance(exc,pa.ProjectError) and exc.exit_code==4:
+            return "mismatch"
+        return "unavailable"
+
+
+def result(*,receipt="unverified",identity="none",hold="unavailable",project="not_evaluated",
+           run_id=None,recovery_run_id=None,apply=None,diagnostic="P10_LOOKUP_UNAVAILABLE"):
+    return dict(receipt=receipt,identity=identity,hold=hold,project=project,run_id=run_id,
+                recovery_run_id=recovery_run_id,apply=apply,diagnostic=diagnostic,
+                observed_at=timestamp(now()))
+
+
+def observe(book, floor, ident, digest, env, *, project=None,pinned_project=None):
+    try:
+        ls,ws=book.pair(allow_pending=True)
+        # Even the diagnostic pending pair must descend from independent
+        # pinned checkpoints; do not trust a new history as original.
+        require(floor.config.ledger_checkpoint in ls.ancestry
+                and floor.config.witness_checkpoint in ws.ancestry
+                and floor.value["ledger"] in ls.ancestry and floor.value["witness"] in ws.ancestry,
+                "P10_FLOOR_ROLLBACK")
+        if ws.pending is not None:
+            return result(hold="witness_pending",diagnostic="P10_WITNESS_PREPARE")
+        floor.advance(ls,ws)
+        hold="orphan" if set(ls.started)-set(ls.terminal) else "none"
+        record=ls.terminal.get(ident) or ls.started.get(ident)
+        if record is None:
+            if w.request_key(ident) in ws.aborted:
+                return result(receipt="aborted",identity="negative_only",hold=hold,
+                              diagnostic="P10_ABORT_NEGATIVE_ONLY")
+            return result(receipt="absent",identity="none",hold=hold,
+                          diagnostic="P10_NO_RECORD_OBSERVED")
+        if record.digest != digest:
+            return result(identity="mismatch",hold=hold,diagnostic="P10_DIGEST_MISMATCH")
+        identity="digest_only"
+        if env is not None:
+            q=env.request
+            if (record.target_key!=l.target_key(q.repository,q.kind,q.number)
+                    or record.request_created_at!=timestamp(env.created_at) or record.apply is not q.apply):
+                return result(identity="mismatch",hold=hold,diagnostic="P10_RECORD_MISMATCH")
+            identity="exact"
+        project_state=project_current(project,pinned_project,env,record)
+        if project_state in ("match","mismatch"):
+            final_l, final_w=book.pair(allow_pending=True)
+            if (final_l.head!=ls.head or final_w.head!=ws.head or final_w.pending is not None):
+                return result(hold="inconsistent",diagnostic="P10_LEDGER_INCONSISTENT")
+        return result(receipt=record.state,identity=identity,hold=hold,project=project_state,
+                      run_id=record.run_id,recovery_run_id=record.recovery_run_id,apply=record.apply,
+                      diagnostic="P10_RECEIPT_OBSERVED")
+    except ReaderError as exc:
+        code=str(exc)
+        return result(hold=("inconsistent" if code in ("P10_FLOOR_ROLLBACK","P10_FLOOR_CHANGED",
+                     "P10_REPOSITORY_MISMATCH","P10_REF_INVALID") else "unavailable"),
+                     diagnostic=code if code in ("P10_RATE_LIMIT","P10_FLOOR_ROLLBACK",
+                        "P10_FLOOR_CHANGED","P10_REPOSITORY_MISMATCH","P10_REF_INVALID")
+                     else "P10_LOOKUP_UNAVAILABLE")
+    except l.LedgerError as exc:
+        unavailable=str(exc) in ("LEDGER_API_FAILED","LEDGER_FETCH_TIMEOUT","LEDGER_FETCH_FAILED",
+                                  "LEDGER_LOCAL_GIT_FAILED")
+        return result(hold="unavailable" if unavailable else "inconsistent",
+                      diagnostic="P10_LOOKUP_UNAVAILABLE" if unavailable else "P10_LEDGER_INCONSISTENT")
+    except Exception:
+        return result()
+
+
+def validate_input(value):
+    require(type(value) is dict and set(value)=={"request_id","digest","intake","comment","wait"}
+            and _positive_id(value["request_id"]) and type(value["wait"]) is bool
+            and type(value["intake"]) is list and len(value["intake"])==2
+            and all(_positive_id(x) for x in value["intake"]))
+    l._digest(value["digest"])
+    config=IngressConfig(REPO_ID,*value["intake"])
+    env=None
+    if value["comment"] is not None:
+        c=minimal_comment(value["comment"])
+        env=historic_request(c,config,value["request_id"],value["digest"])
+    return env
+
+
+def poll(book,floor,request,env,*,project=None,pinned_project=None,clock=time.monotonic,sleep=time.sleep):
+    deadline=clock()+WAIT_SECONDS
+    last=result()
+    for delay in WAIT_DELAYS if request["wait"] else (0,):
+        if delay:
+            if clock()+delay>=deadline: break
+            sleep(delay)
+        last=observe(book,floor,request["request_id"],request["digest"],env,
+                     project=project,pinned_project=pinned_project)
+        if (last["hold"] in ("inconsistent","unavailable") or last["identity"]=="mismatch"
+                or (last["hold"]!="witness_pending" and last["receipt"] not in ("absent","started"))):
+            break
+        if clock()>=deadline: break
+    return last
+
+
+@contextmanager
+def floor_lock(directory):
+    import fcntl
+    path=directory/"reader.lock"
+    fd=os.open(path,os.O_CREAT|os.O_RDWR|getattr(os,"O_NOFOLLOW",0),0o600)
+    try:
+        st=os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_uid==os.getuid()
+                and st.st_mode&0o077==0 and st.st_nlink==1,"P10_FLOOR_LOCK_INVALID")
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def main():
+    book=None
+    try:
+        require(os.name=="posix" and sys.platform.startswith("linux"))
+        require(not any(os.environ.get(k) for k in ("GH_TOKEN","GITHUB_TOKEN","GITHUB_ACTIONS","CI",
+                "GH_ENTERPRISE_TOKEN","GITHUB_ENTERPRISE_TOKEN","PROJECT_TOKEN")))
+        home=Path.home().resolve()
+        install=home/".local/lib/dev-workflow-p12"
+        require(Path(__file__).resolve()==install/"tools/project_result_reader.py")
+        private_dir(install)
+        directory=home/".config/dev-workflow-p10"
+        private_dir(directory)
+        raw=sys.stdin.buffer.read(LIMIT+1)
+        require(len(raw)<=LIMIT)
+        request=_load_json(raw.decode("utf-8",errors="strict"))
+        env=validate_input(request)
+        with floor_lock(directory):
+            config=ReaderConfig.parse(private_file(directory/"reader.json"))
+            floor=Floor(directory/"floor.json",config)
+            lt=read_credential(config,"ledger",home=home);wt=read_credential(config,"witness",home=home)
+            require(lt!=wt,"P10_TOKEN_SEPARATION_REQUIRED")
+            la=ReadAPI(l.REPOSITORY,l.BRANCH,config.ledger_id,lt)
+            wa=ReadAPI(git.WITNESS_REPOSITORY,git.WITNESS_BRANCH,config.witness_id,wt)
+            book=w.WitnessLedger(la,config.ledger_anchor,
+                w.Witness(wa,config.witness_anchor,ledger_id=config.ledger_id,
+                    ledger_anchor=config.ledger_anchor,generation=config.generation,checkpoint=floor.value["witness"]),
+                checkpoint=floor.value["ledger"])
+            project=None
+            if config.project_id:
+                try:
+                    pt=read_credential(config,"project",home=home)
+                    require(pt!=lt and pt!=wt,"P10_TOKEN_SEPARATION_REQUIRED")
+                    project=pa.ProjectAPI(ReadProjectClient(pt))
+                except Exception:
+                    # Optional read scope cannot obscure a verified Ledger
+                    # observation. A missing/invalid token is not read auth.
+                    project=None
+            answer=poll(book,floor,request,env,project=project,pinned_project=config.project_id)
+    except (Exception,KeyboardInterrupt):
+        answer=result()
+    finally:
+        if book:
+            try: book.close()
+            except Exception: answer=result()
+    print(json.dumps(answer,ensure_ascii=True,separators=(",",":")))
+    return 0
+
+
+if __name__=="__main__":
+    raise SystemExit(main())

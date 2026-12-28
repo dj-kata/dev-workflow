@@ -2,14 +2,17 @@
 
 import argparse
 import re
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 
 try:
     from .project_api import GraphQLClient, ProjectAPI, ProjectError, load_config
+    from .project_diagnostics import UpdateDiagnostic
 except ImportError:  # Direct script entrypoint
     from project_api import GraphQLClient, ProjectAPI, ProjectError, load_config
+    from project_diagnostics import UpdateDiagnostic
 
 EVENTS = ("candidate", "working", "review", "verification", "decision", "setup",
           "resume", "handoff", "complete", "reopen")
@@ -254,6 +257,29 @@ def _check_expected(config, schema, request, content, item, desired, expected,
     return changed
 
 
+def _public_update_diagnostic(exc):
+    """Return only a coarse fixed category (never a private code or detail)."""
+    # The normal execute() contract deliberately collapses every failure
+    # after an attempted mutation to exit 5. Do not recover or publish the
+    # underlying reason, even if it resembles a public revision mismatch.
+    if isinstance(exc, ProjectError) and exc.exit_code == 5:
+        return UpdateDiagnostic.STATE_OR_UNCERTAIN_RECHECK
+    if not isinstance(exc, ProjectError):
+        return UpdateDiagnostic.UNKNOWN_RECHECK
+    if exc.code == "STALE_CONTENT_REVISION":
+        # The requested reference and its revision are public inputs.
+        return UpdateDiagnostic.PUBLIC_REVISION_RECHECK
+    if exc.exit_code == 2:
+        return UpdateDiagnostic.INPUT_OR_CONFIGURATION_INVALID
+    if exc.exit_code == 3 or exc.code in (
+            "API_RATE_LIMIT", "API_TEMPORARY_FAILURE", "API_GRAPHQL_ERROR",
+            "API_HTTP_ERROR", "API_RESPONSE_INVALID"):
+        return UpdateDiagnostic.API_OR_ACCESS_RECHECK
+    if exc.exit_code in (4, 5):
+        return UpdateDiagnostic.STATE_OR_UNCERTAIN_RECHECK
+    return UpdateDiagnostic.UNKNOWN_RECHECK
+
+
 def execute(api, request):
     """Plan and optionally execute with optimistic read checks, not a CAS.
 
@@ -383,7 +409,8 @@ def _parse(config, argv):
     return Request(**vars(parser.parse_args(argv)))
 
 
-def main(argv=None, client_factory=GraphQLClient.from_env, output=print):
+def main(argv=None, client_factory=GraphQLClient.from_env, output=print, *,
+         workflow_diagnostics=False):
     try:
         config = load_config()
         request = _parse(config, argv)
@@ -398,12 +425,17 @@ def main(argv=None, client_factory=GraphQLClient.from_env, output=print):
         output({2: "INPUT_OR_CONFIGURATION_INVALID", 3: "API_PERMISSION_OR_TOKEN",
                 4: "UPDATE_BLOCKED", 5: "PARTIAL_OR_UNCERTAIN_UPDATE_RECHECK"}
                .get(exc.exit_code, "API_FAILURE"))
-        return exc.exit_code
+        return int(_public_update_diagnostic(exc)) if workflow_diagnostics else exc.exit_code
     except Exception:
         # Never include exception repr, server messages, tracebacks or inputs.
         output("UNEXPECTED_FAILURE")
-        return 1
+        return int(UpdateDiagnostic.UNKNOWN_RECHECK) if workflow_diagnostics else 1
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    args = sys.argv[1:]
+    # Fixed protocol flag inserted by the trusted wrapper, not exposed as a
+    # dispatch input. The ordinary local CLI keeps its historic exit codes.
+    workflow_diagnostics = args[:1] == ["--workflow-diagnostic-exit"]
+    raise SystemExit(main(args[1:] if workflow_diagnostics else args,
+                          workflow_diagnostics=workflow_diagnostics))

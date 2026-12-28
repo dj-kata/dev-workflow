@@ -57,6 +57,8 @@ DESCRIPTIONS = {
     "REQUEST_CHANGED_OR_CONFLICT": "候補が変化または競合しました。",
     "REQUEST_CONTEXT_CHANGED": "受付設定・main等の条件が変化しました。",
     "DISPOSITION_STATE_CHANGED": "本人処置の確認途中に状態が変化しました。",
+    "P10_RESOLUTION_RECHECK": "個別結果の再確認が一致しません。保留を維持します。",
+    "P10_RESULT_READER_NOT_CONFIGURED": "本人専用結果確認の設定がありません。",
     "UNKNOWN_RECHECK": "原因を確定できません。ローカル保留と本人の実状態を確認してください。",
 }
 # Still fixed, but a more specific safe explanation is not available.

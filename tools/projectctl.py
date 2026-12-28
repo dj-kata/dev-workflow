@@ -795,7 +795,9 @@ def display_candidate(e, ttl_seconds):
 class Controller:
     """Holds the journal lock throughout owner interaction and any writes."""
 
-    def __init__(self, gateway, store, *, clock=utc_now, ask=input, output=print):
+    def __init__(self, gateway, store, *, clock=utc_now, ask=input, output=print,
+                 result_client=None):
+        self.result_client = result_client
         self.g = gateway
         self.store = store
         self.clock = clock
@@ -931,7 +933,7 @@ class Controller:
         # status is local only: no secret fetch, no actual receipt inference.
         return "PENDING" if state["pending"] else "READY"
 
-    def resolve(self):
+    def resolve(self, *, selected=None, expected_evidence=None):
         state = self.get_state()
         p = state["pending"]
         require(p is not None, "NO_PENDING_GRANT")
@@ -943,7 +945,7 @@ class Controller:
         self.g.idle()
         # The local client has no P10 evidence. Owner attestation is explicit,
         # not a button to consider any public Workflow success terminal.
-        choice = self.ask("本人が非公開で確認した結果: "
+        choice = selected if selected is not None else self.ask("本人が非公開で確認した結果: "
                           "1=終端記録・実状態を確認済み、"
                           "2=本人による正規処置済み（不明を成功扱いしない）、その他=取消 : ")
         if choice == "1":
@@ -968,6 +970,25 @@ class Controller:
         require(self.g.context(require_enabled=False) == ctx and self.g.secret_metadata() == current,
                 "DISPOSITION_STATE_CHANGED")
         self.g.idle()
+        if selected == "1":
+            # The integrated suggestion is not the final evidence. Repeat
+            # the read-only lookup after the owner entered TERMINAL, before
+            # the existing durable resolution. No auto-resolution.
+            try:
+                from .project_result_client import print_result, terminal_evidence_key
+            except ImportError:
+                from project_result_client import print_result, terminal_evidence_key
+            evidence=self.result_client.inquire(self.g,state,wait=False,clock=self.clock)
+            # Reject malformed/changed evidence before rendering it as an
+            # eligible terminal. The fixed stop cannot leak arbitrary fields.
+            require(expected_evidence is not None
+                    and terminal_evidence_key(state,evidence)==expected_evidence,
+                    "P10_RESOLUTION_RECHECK")
+            require(print_result(self.out,state,evidence,self.clock),"P10_RESOLUTION_RECHECK")
+            require(self.g.context(require_enabled=False) == ctx and self.g.secret_metadata() == current,
+                    "DISPOSITION_STATE_CHANGED")
+            self.g.idle()
+            require(self.store.load()==state,"P10_RESOLUTION_RECHECK")
         state["baseline"] = current
         state["attempted"].append({"id": p["request_id"], "digest": p["digest"],
                                    "disposition": disposition,
@@ -1079,6 +1100,50 @@ class Controller:
         self.show_pending(state)
         return "POSTED_PENDING"
 
+    def result(self, *, wait=False, menu=False):
+        # Read-only lookups may be repeated for *any* pending stage. Never
+        # move the stage to posted or change the grant or journal here.
+        state = self.get_state()
+        if state["pending"] is None:
+            self.out("ローカル保留なし。個別結果の照会対象はありません。")
+            return "NO_PENDING_RESULT"
+        require(self.result_client is not None, "P10_RESULT_READER_NOT_CONFIGURED")
+        try:
+            from .project_result_client import print_result, terminal_evidence_key
+        except ImportError:
+            from project_result_client import print_result, terminal_evidence_key
+        self.out("個別結果を読取専用で照会中。中断しても保留は残ります。")
+        evidence=self.result_client.inquire(self.g,state,wait=wait,clock=self.clock)
+        eligible=print_result(self.out,state,evidence,self.clock)
+        expected_evidence=terminal_evidence_key(state,evidence)
+        if menu and eligible and expected_evidence is not None:
+            # Reuse the original owner-attested TERMINAL checks. Even
+            # complete evidence is only a suggestion, never an auto-clear.
+            return self.resolve(selected="1",expected_evidence=expected_evidence)
+        if menu:
+            self.out("保留は維持しました。正規処置が必要な場合は本人が確認し resolve を実行してください。")
+            # Never lead the owner from a failed/unknown observation to
+            # HANDLED as ordinary success. Keep the explicitly chosen
+            # existing manual disposition available from a shortcut.
+            try:
+                if state["pending"]["stage"]=="posted":
+                    choice=self.ask("別経路で終端・実状態を独立確認した場合のみ R で手動確認へ（その他は保留のまま終了）: ")
+                    if choice=="R":
+                        return self.resolve()
+                else:
+                    choice=self.ask("旧grant失効/撤回と正規処置を本人が確認済みの場合のみ H で手動確認へ（その他は保留のまま終了）: ")
+                    if choice=="H":
+                        return self.resolve(selected="2")
+            except (EOFError,KeyboardInterrupt):
+                pass
+        return "PENDING"
+
+    def _approve_and_result(self, *, menu=False):
+        result=self.approve()
+        if result=="POSTED_PENDING" and self.result_client is not None:
+            return self.result(wait=True,menu=menu)
+        return result
+
     def run(self, action):
         with self.store.lock():
             self.failure_phase = "local"
@@ -1107,10 +1172,11 @@ class Controller:
                 self.out("初回移行にはinitializeが必要です。")
                 return self.initialize()
             if state["pending"] is not None:
-                return self.resolve()
-            return self.approve()
+                return self.result(wait=True,menu=True) if self.result_client is not None else self.resolve()
+            return self._approve_and_result(menu=True)
         return {"initialize": self.initialize, "status": self.status,
-                "resolve": self.resolve, "approve": self.approve}[action]()
+                "resolve": self.resolve, "approve": self._approve_and_result,
+                "result": self.result, "wait": lambda: self.result(wait=True)}[action]()
 
 
 def private_home_directory(directory):
@@ -1151,7 +1217,12 @@ def run_entrypoint(args):
             executable = next((p for p in (Path("/usr/bin/gh"), Path("/usr/local/bin/gh"))
                                if p.is_file() and os.access(p, os.X_OK)), None)
             require(executable is not None, "GH_REQUIRED")
-            controller = Controller(Gateway(Gh(executable, directory, config_dir, home=home)), store)
+            try:
+                from .project_result_client import ResultClient
+            except ImportError:
+                from project_result_client import ResultClient
+            controller = Controller(Gateway(Gh(executable, directory, config_dir, home=home)), store,
+                                    result_client=ResultClient.configured(install,home))
             result = controller.run(args.action)
         print(result)
         if result == "CANCELLED":
@@ -1176,7 +1247,7 @@ def main(argv=None, *, entrypoint=run_entrypoint, ask_close=input):
     parser.add_argument("--hold-on-exit", action="store_true",
                         help="本人ショートカット用：終了結果をEnterまで表示")
     parser.add_argument("action", nargs="?", default="menu",
-                        choices=("menu", "initialize", "status", "approve", "resolve"))
+                        choices=("menu", "initialize", "status", "approve", "resolve", "result", "wait"))
     args = parser.parse_args(argv)
     result = entrypoint(args)
     # Only the reviewed shortcut passes this flag. No waiting in the direct

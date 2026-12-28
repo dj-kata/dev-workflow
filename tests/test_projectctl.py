@@ -92,7 +92,7 @@ class FakeGh:
         data.update(overrides)
         return data
 
-    def get(self, endpoint):
+    def get(self, endpoint, *, timeout=45):
         self.calls.append(endpoint)
         split = urlsplit(endpoint)
         path = split.path
@@ -121,6 +121,11 @@ class FakeGh:
             result = self.issue(INTAKE, id=IID, comments=len(self.comments))
         elif path == f"{ROOT}/issues/{INTAKE}/comments":
             result = self.comments[(page-1)*100:page*100]
+        elif path.startswith(f"{ROOT}/issues/comments/"):
+            ident = int(path.rsplit("/", 1)[-1])
+            result = next((comment for comment in self.comments if comment["id"] == ident), None)
+            if result is None:
+                raise ctl.Stop("API_NOT_FOUND")
         elif path == f"{ROOT}/actions/workflows/{ctl.WORKFLOW}/runs":
             status = query["status"][0]
             result = dict(total_count=int(status in self.active),
@@ -428,7 +433,7 @@ class OwnerControllerTests(unittest.TestCase):
     def test_set_response_unknown_blocks_fresh_runner_and_disposition(self):
         self.init()
         self.gh.set_hook = Mock(side_effect=ctl.Stop("FAKE_LOST_RESPONSE"))
-        with self.assertRaisesRegex(ctl.Stop,"FAKE_LOST_RESPONSE"):
+        with self.assertRaisesRegex(ctl.Stop,"^SECRET_SET_UNCERTAIN$"):
             self.approve()
         self.assertEqual(self.state()["pending"]["stage"],"reserved")
         self.assertEqual(len(self.gh.write_log),1)
@@ -444,7 +449,7 @@ class OwnerControllerTests(unittest.TestCase):
     def test_post_response_loss_never_posts_again(self):
         self.init()
         self.gh.post_hook = Mock(side_effect=ctl.Stop("FAKE_POST_RESPONSE_LOST"))
-        with self.assertRaisesRegex(ctl.Stop,"FAKE_POST_RESPONSE_LOST"):
+        with self.assertRaisesRegex(ctl.Stop,"^APPROVAL_POST_UNCERTAIN_RESPONSE$"):
             self.approve()
         self.assertEqual(self.state()["pending"]["stage"],"secret_written")
         self.assertEqual(len(self.gh.comments),2)
@@ -456,6 +461,487 @@ class OwnerControllerTests(unittest.TestCase):
         self.gh.vars["PROJECT_REQUESTS_ENABLED"]="false"
         self.assertEqual(self.resolve("2","HANDLED"),"RESOLVED")
         self.assertEqual(len(self.gh.write_log),2)
+
+    def readback_clock(self, *, advance_utc=True):
+        """Synthetic time only; tests never sleep, never call actual gh."""
+        self.elapsed = 0.0
+        self.sleeps = []
+
+        def sleep(delay):
+            self.sleeps.append(delay)
+            self.elapsed += delay
+            if advance_utc:
+                self.clock.now += timedelta(seconds=delay)
+
+        self.gateway = ctl.Gateway(self.gh, sleep=sleep, monotonic=lambda: self.elapsed)
+
+    def assert_post_unknown(self, code):
+        with self.assertRaisesRegex(ctl.Stop, f"^{code}$"):
+            self.approve()
+        pending = self.state()["pending"]
+        self.assertEqual(pending["stage"], "secret_written")
+        self.assertIsNone(pending["approval_id"])
+        self.assertEqual([x[0] for x in self.gh.write_log], ["grant", "post"])
+        with self.assertRaisesRegex(ctl.Stop, "PENDING_GRANT_BLOCKS_APPROVAL"):
+            self.run_cli("approve", store=ctl.StateStore(self.store.directory))
+        self.assertEqual([x[0] for x in self.gh.write_log], ["grant", "post"])
+
+    def test_post_readback_eventual_visibility_and_changing_count(self):
+        self.init()
+        self.readback_clock()
+        get = self.gh.get
+        lists = []
+        timeouts = []
+
+        def hook():
+            def lag(path, *, timeout=45):
+                timeouts.append(timeout)
+                result = get(path)
+                if path == f"{ROOT}/issues/{INTAKE}" and not lists:
+                    result["comments"] -= 1
+                if path == f"{ROOT}/issues/{INTAKE}" and len(lists) == 1:
+                    result["comments"] -= 1  # first after-count also old
+                if path.startswith(f"{ROOT}/issues/{INTAKE}/comments?"):
+                    lists.append(path)
+                    # First attempt stable old view, second inconsistent count,
+                    # third complete snapshot. Only GETs may be repeated.
+                    if len(lists) <= 2:
+                        result = result[:-1]
+                return result
+            self.gh.get = lag
+
+        self.gh.post_hook = hook
+        self.assertEqual(self.approve(), "POSTED_PENDING")
+        self.assertEqual(self.state()["pending"]["stage"], "posted")
+        self.assertEqual(self.state()["pending"]["approval_id"], self.gh.comments[-1]["id"])
+        self.assertEqual([x[0] for x in self.gh.write_log], ["grant", "post"])
+        self.assertEqual(len(lists), 3)
+        self.assertEqual(self.sleeps, [0.5, 1.0])
+        self.assertTrue(all(0 < t <= ctl.POST_CONFIRM_SECONDS for t in timeouts))
+
+    def test_post_readback_one_second_future_uses_actual_clock(self):
+        self.init()
+        self.readback_clock()
+        future = NOW + timedelta(seconds=1)
+
+        def hook():
+            self.gh.comments[-1]["created_at"] = self.gh.comments[-1]["updated_at"] = ctl.stamp(future)
+
+        self.gh.post_hook = hook
+        self.assertEqual(self.approve(), "POSTED_PENDING")
+        self.assertEqual(self.sleeps, [0.5, 1.0])
+        self.assertGreaterEqual(self.clock(), future)
+        self.assertEqual([x[0] for x in self.gh.write_log], ["grant", "post"])
+        self.assertEqual(self.state()["pending"]["stage"], "posted")
+
+    def test_post_readback_direct_get_404_transient_then_success(self):
+        for sequence in (("API_NOT_FOUND",), ("API_TRANSIENT",),
+                         ("API_NOT_FOUND", "API_TRANSIENT", "API_NOT_FOUND")):
+            with self.subTest(sequence=sequence):
+                self.clock.now = NOW
+                self.store = ctl.StateStore(self.path / "-".join(sequence))
+                self.gh = FakeGh(self.clock)
+                self.gateway = ctl.Gateway(self.gh)
+                self.init()
+                self.readback_clock()
+                get = self.gh.get
+                remaining = list(sequence)
+                paths = []
+
+                def hook():
+                    def delayed(path, *, timeout=45):
+                        paths.append(path)
+                        if path.startswith(f"{ROOT}/issues/comments/") and remaining:
+                            raise ctl.Stop(remaining.pop(0))
+                        return get(path)
+                    self.gh.get = delayed
+
+                self.gh.post_hook = hook
+                self.assertEqual(self.approve(), "POSTED_PENDING")
+                self.assertEqual(len(paths), len(sequence)+4)  # direct + one full page + two count GETs
+                self.assertEqual(self.sleeps, list(ctl.POST_CONFIRM_DELAYS[1:len(sequence)+1]))
+                self.assertEqual([x[0] for x in self.gh.write_log], ["grant", "post"])
+
+    def test_post_readback_three_seconds_ahead_not_treated_as_authorized_early(self):
+        self.init()
+        self.readback_clock()
+        future = NOW+timedelta(seconds=3)
+        def hook():
+            self.gh.comments[-1]["created_at"] = self.gh.comments[-1]["updated_at"] = ctl.stamp(future)
+        self.gh.post_hook = hook
+        self.assertEqual(self.approve(), "POSTED_PENDING")
+        self.assertEqual(self.sleeps, [0.5, 1.0, 2.0])
+        self.assertGreaterEqual(self.clock(), future)
+
+    def test_post_readback_grant_expires_during_retry_even_if_post_was_timely(self):
+        self.init()
+        self.readback_clock()
+        get = self.gh.get
+        sleep = self.gateway.sleep
+
+        def hook():
+            self.clock.now = NOW+timedelta(minutes=9, seconds=59)
+            def lag(path, *, timeout=45):
+                raise ctl.Stop("API_NOT_FOUND")
+            self.gh.get = lag
+
+        def delay(seconds):
+            sleep(seconds)
+            self.clock.now += timedelta(seconds=1)
+
+        self.gateway.sleep = delay
+        self.gh.post_hook = hook
+        self.assert_post_unknown("APPROVAL_POST_UNCERTAIN_EXPIRED")
+        self.assertEqual(self.sleeps, [0.5])
+
+    def test_post_readback_rate_limit_never_retries(self):
+        self.init()
+        self.readback_clock()
+        self.gh.post_hook = lambda: setattr(self.gh, "get", Mock(side_effect=ctl.Stop("API_RATE_LIMIT")))
+        self.assert_post_unknown("APPROVAL_POST_UNCERTAIN_RATE_LIMIT")
+        self.assertEqual(self.gh.get.call_count, 1)
+        self.assertEqual(self.sleeps, [])
+
+    def test_post_readback_future_never_catches_up_stays_unknown(self):
+        self.init()
+        self.readback_clock(advance_utc=False)
+        future = NOW + timedelta(seconds=1)
+        def hook():
+            self.gh.comments[-1]["created_at"] = self.gh.comments[-1]["updated_at"] = ctl.stamp(future)
+        self.gh.post_hook = hook
+        self.assert_post_unknown("APPROVAL_POST_UNCERTAIN_TIMESTAMP")
+        self.assertEqual(self.sleeps, [0.5, 1.0, 2.0])
+        self.assertEqual(self.clock(), NOW)
+
+    def test_post_readback_metadata_changes_during_wait_never_accepted(self):
+        self.init()
+        self.readback_clock()
+        sleep = self.gateway.sleep
+
+        def future():
+            created = ctl.stamp(NOW + timedelta(seconds=1))
+            self.gh.comments[-1]["created_at"] = self.gh.comments[-1]["updated_at"] = created
+
+        def edit_after_wait(delay):
+            sleep(delay)
+            self.gh.comments[-1]["updated_at"] = ctl.stamp(NOW + timedelta(seconds=2))
+
+        self.gateway.sleep = edit_after_wait
+        self.gh.post_hook = future
+        self.assert_post_unknown("APPROVAL_POST_UNCERTAIN_METADATA")
+        self.assertEqual(self.sleeps, [0.5])
+
+    def test_post_readback_get_cost_scales_by_pages_and_four_attempts(self):
+        # N includes the returned approval. The prior immediate list-based
+        # path was N//100 + 1 page(s) plus two intake GETs.
+        for n, immediate, delayed in ((2, 4, 16), (10, 4, 16), (100, 5, 17),
+                                      (500, 9, 33), (1000, 14, 53)):
+            for lag in (False, True):
+                with self.subTest(n=n, lag=lag):
+                    self.clock.now = NOW
+                    self.store = ctl.StateStore(self.path / f"{n}-{lag}")
+                    self.gh = FakeGh(self.clock)
+                    self.gateway = ctl.Gateway(self.gh)
+                    self.init()
+                    self.readback_clock()
+                    self.gh.comments.extend({"id": 20000+i, "body": "unrelated synthetic"}
+                                            for i in range(n-2))
+                    get = self.gh.get
+                    calls = []
+                    starts = []
+
+                    def hook():
+                        def read(path, *, timeout=45):
+                            calls.append(path)
+                            result = get(path)
+                            if path.startswith(f"{ROOT}/issues/comments/"):
+                                starts.append(path)
+                                return result
+                            if lag and len(starts) <= 3:
+                                if path == f"{ROOT}/issues/{INTAKE}":
+                                    result["comments"] -= 1
+                                elif path.startswith(f"{ROOT}/issues/{INTAKE}/comments?"):
+                                    result = [c for c in result if c["id"] != self.gh.comments[-1]["id"]]
+                            return result
+                        self.gh.get = read
+
+                    self.gh.post_hook = hook
+                    self.assertEqual(self.approve(), "POSTED_PENDING")
+                    self.assertEqual(len(calls), delayed if lag else immediate)
+                    self.assertEqual(len(starts), 4 if lag else 1)
+                    self.assertEqual(self.elapsed, 3.5 if lag else 0.0)
+                    self.assertEqual([x[0] for x in self.gh.write_log], ["grant", "post"])
+
+    def test_post_readback_missing_exhausts_budget_and_never_reposts(self):
+        self.init()
+        self.readback_clock()
+        get = self.gh.get
+        lists = []
+
+        def hook():
+            def absent(path, *, timeout=45):
+                result = get(path)
+                if path == f"{ROOT}/issues/{INTAKE}":
+                    result["comments"] -= 1
+                if path.startswith(f"{ROOT}/issues/{INTAKE}/comments?"):
+                    lists.append(path)
+                    result = result[:-1]
+                return result
+            self.gh.get = absent
+
+        self.gh.post_hook = hook
+        self.assert_post_unknown("APPROVAL_POST_UNCERTAIN_NOT_VISIBLE")
+        self.assertEqual(len(lists), len(ctl.POST_CONFIRM_DELAYS))
+        self.assertEqual(self.sleeps, [0.5, 1.0, 2.0])
+        self.assertEqual(len(self.gh.comments), 2)
+
+    def test_post_readback_contradictions_stop_before_retry(self):
+        for kind in ("duplicate", "semantic_duplicate", "different_id", "changed_body"):
+            with self.subTest(kind=kind):
+                self.store = ctl.StateStore(self.path / kind)
+                self.gh = FakeGh(self.clock)
+                self.gateway = ctl.Gateway(self.gh)
+                self.init()
+                self.readback_clock()
+                post = self.gh.post_approval
+
+                def conflict(number, body):
+                    response = post(number, body)
+                    if kind == "duplicate":
+                        self.gh.comments.append(approval(response["id"]+1, self.gh.comments[0], body))
+                    elif kind == "semantic_duplicate":
+                        self.gh.comments.append(approval(response["id"]+1, self.gh.comments[0],
+                            APPROVAL_PREFIX+json.dumps(json.loads(body[len(APPROVAL_PREFIX):]), indent=2)))
+                    elif kind == "different_id":
+                        get = self.gh.get
+                        def conflicting_list(path, *, timeout=45):
+                            result = get(path)
+                            if path.startswith(f"{ROOT}/issues/{INTAKE}/comments?"):
+                                result[-1] = approval(response["id"]+1, self.gh.comments[0], body)
+                            return result
+                        self.gh.get = conflicting_list
+                    else:
+                        self.gh.comments[-1]["body"] += " "
+                    return response
+
+                self.gh.post_approval = conflict
+                self.assert_post_unknown("APPROVAL_POST_UNCERTAIN_DUPLICATE" if kind in ("duplicate", "semantic_duplicate")
+                                         else "APPROVAL_POST_UNCERTAIN_CONFLICT")
+                self.assertEqual(self.sleeps, [])
+
+    def test_post_response_missing_id_or_body_is_not_readback_authority(self):
+        for kind in ("missing_id", "non_id", "missing_body", "wrong_body", "response_lost"):
+            with self.subTest(kind=kind):
+                self.store = ctl.StateStore(self.path / kind)
+                self.gh = FakeGh(self.clock)
+                self.gateway = ctl.Gateway(self.gh)
+                self.init()
+                self.readback_clock()
+                post = self.gh.post_approval
+                calls_at_post = []
+
+                def incomplete(number, body):
+                    response = post(number, body)
+                    calls_at_post.extend(self.gh.calls)
+                    if kind == "missing_id":
+                        response.pop("id")
+                    elif kind == "non_id":
+                        response["id"] = True
+                    elif kind == "missing_body":
+                        response.pop("body")
+                    elif kind == "wrong_body":
+                        response["body"] = "UNTRUSTED_BODY"
+                    else:
+                        raise ctl.Stop("RAW_API_ERROR_MUST_NOT_ESCAPE")
+                    return response
+
+                self.gh.post_approval = incomplete
+                self.assert_post_unknown("APPROVAL_POST_UNCERTAIN_RESPONSE")
+                self.assertEqual(self.gh.calls, calls_at_post)
+                self.assertEqual(self.sleeps, [])
+                self.assertEqual(len(self.gh.comments), 2)
+
+    def test_known_post_id_requires_durable_evidence_before_confirmation(self):
+        self.init()
+        calls_at_post = []
+        self.gh.post_hook = lambda: calls_at_post.extend(self.gh.calls)
+        with patch("tools.projectctl.diag.write_record", side_effect=OSError("private path")):
+            self.assert_post_unknown("APPROVAL_POST_UNCERTAIN_EVIDENCE")
+        self.assertEqual(self.gh.calls, calls_at_post)
+        self.assertNotIn("private path", "\n".join(self.out))
+        self.assertFalse((self.store.directory/"post-evidence.json").exists())
+
+    def test_post_readback_unknown_transport_aborts_without_retry(self):
+        self.init()
+        self.readback_clock()
+        self.gh.post_hook = lambda: setattr(self.gh, "get",
+            Mock(side_effect=ctl.Stop("SENSITIVE_API_ERROR")))
+        self.assert_post_unknown("APPROVAL_POST_UNCERTAIN_READBACK")
+        self.assertEqual(self.gh.get.call_count, 1)
+        self.assertEqual(self.sleeps, [])
+
+    def test_post_readback_deadline_applies_to_all_list_reads(self):
+        self.init()
+        self.readback_clock()
+        get = self.gh.get
+        limits = []
+
+        def hook():
+            def slow(path, *, timeout=45):
+                limits.append(timeout)
+                value = get(path)
+                self.elapsed += 8.0
+                return value
+            self.gh.get = slow
+
+        self.gh.post_hook = hook
+        self.assert_post_unknown("APPROVAL_POST_UNCERTAIN_TIMEOUT")
+        self.assertEqual(limits, [20.0, 12.0, 4.0])
+        self.assertEqual(self.sleeps, [])
+
+    def test_post_readback_approval_timestamp_and_grant_window_are_strict(self):
+        for kind, stamp, observed, code in (
+            ("far_future", NOW+timedelta(seconds=10), NOW, "TIMESTAMP"),
+            ("pre_request", NOW-timedelta(minutes=6), NOW, "CONFLICT"),
+            ("pre_grant", NOW-timedelta(minutes=3), NOW, "WINDOW"),
+            ("expiry_equal", NOW+timedelta(minutes=10), NOW+timedelta(minutes=10), "EXPIRED"),
+            ("parser_ttl_expired", NOW, NOW+timedelta(days=1), "EXPIRED"),
+        ):
+            with self.subTest(kind=kind):
+                self.clock.now = NOW
+                self.store = ctl.StateStore(self.path / kind)
+                self.gh = FakeGh(self.clock)
+                self.gateway = ctl.Gateway(self.gh)
+                self.init()
+                self.readback_clock()
+
+                def hook():
+                    self.gh.comments[-1]["created_at"] = self.gh.comments[-1]["updated_at"] = ctl.stamp(stamp)
+                    self.clock.now = observed
+
+                self.gh.post_hook = hook
+                self.assert_post_unknown("APPROVAL_POST_UNCERTAIN_"+code)
+                self.assertEqual(self.sleeps, [])
+
+    def test_post_abrupt_exit_before_or_after_response_evidence_then_restart(self):
+        cwd=Path(__file__).resolve().parents[1]
+        script = r"""
+import os,sys
+from pathlib import Path
+sys.path.insert(0, str(Path.cwd()/"tests"))
+from test_projectctl import FakeGh, Clock, ctl
+clock=Clock()
+gh=FakeGh(clock)
+g=ctl.Gateway(gh)
+replies=iter(["INITIALIZE", "APPROVE"])
+owner=ctl.Controller(g, ctl.StateStore(Path(sys.argv[1])), clock=clock,
+                     ask=lambda _: next(replies), output=lambda _: None)
+owner.run("initialize")
+if sys.argv[2] == "before":
+    gh.post_hook=lambda: os._exit(19)
+else:
+    g.confirm_post=lambda *args: os._exit(20)
+owner.run("approve")
+"""
+        for when, code in (("before", 19), ("after", 20)):
+            with self.subTest(when=when):
+                self.store = ctl.StateStore(self.path / when)
+                result = subprocess.run([sys.executable, "-c", script,
+                                         str(self.store.directory), when],
+                                        cwd=cwd, capture_output=True, check=False, timeout=20)
+                self.assertEqual(result.returncode, code, result.stderr.decode(errors="replace"))
+                p = self.state()["pending"]
+                self.assertEqual(p["stage"], "secret_written")
+                self.assertIsNone(p["approval_id"])
+                evidence = self.store.directory / "post-evidence.json"
+                self.assertEqual(evidence.exists(), when == "after")
+                if evidence.exists():
+                    row = json.loads(evidence.read_text(encoding="utf-8"))
+                    self.assertEqual(row["request_id"], p["request_id"])
+                    self.assertEqual(row["digest"], p["digest"])
+                    self.assertEqual(row["expires_at"], p["expires_at"])
+                    self.assertEqual(row["approval_id"], 1001)
+                    self.assertEqual(set(row), {"version", "request_id", "digest", "expires_at",
+                                                "approval_id", "recorded_at"})
+                self.out.clear()
+                self.assertEqual(self.run_cli("status"), "PENDING")
+                self.assertEqual("POST応答ID（未検証）" in "\n".join(self.out), when == "after")
+                with self.assertRaisesRegex(ctl.Stop,"PENDING_GRANT_BLOCKS_APPROVAL"):
+                    self.run_cli("approve")
+                self.assertEqual(self.gh.write_log, [])
+                self.assertEqual(self.gh.calls, [])
+                self.assertEqual(self.state()["pending"], p)
+
+    def test_diagnostic_sidecar_private_fixed_and_journal_immutable_on_status(self):
+        self.init()
+        self.readback_clock()
+        sentinel = "NEVER_DISPLAY_PRIVATE_RESPONSE_"+"123"
+        self.gh.post_hook = Mock(side_effect=ctl.Stop(sentinel))
+        with self.assertRaisesRegex(ctl.Stop,"^APPROVAL_POST_UNCERTAIN_RESPONSE$"):
+            self.approve()
+        record = self.store.directory / "last-diagnostic.json"
+        data = json.loads(record.read_text(encoding="utf-8"))
+        self.assertEqual(data, dict(version=1, code="APPROVAL_POST_UNCERTAIN_RESPONSE",
+                                    phase="post", at=ctl.stamp(NOW)))
+        if sys.platform != "win32":
+            self.assertEqual(record.stat().st_mode & 0o077, 0)
+        p = self.store.path.read_bytes()
+        calls = list(self.gh.calls)
+        self.out.clear()
+        self.assertEqual(self.run_cli("status"), "PENDING")
+        output = "\n".join(self.out)
+        self.assertIn("承認POSTの応答が不明", output)
+        self.assertIn("2026-12-28 08:10:00 UTC / 2026-12-28 17:10:00 JST", output)
+        self.assertIn("期限まで約10分0秒", output)
+        self.assertIn("成功確認の代用ではありません", output)
+        self.assertNotIn(sentinel, output)
+        self.assertEqual(record.read_text(encoding="utf-8").find(sentinel), -1)
+        self.assertEqual(self.gh.calls, calls)
+        self.assertEqual(self.store.path.read_bytes(), p)
+        # Corrupt diagnostics not authoritative; no arbitrary code output,
+        # no journal migration/overwrite, no false posted state.
+        record.write_text(json.dumps({"version":1, "code":sentinel,
+                                     "phase":"post", "at":ctl.stamp(NOW)}), encoding="utf-8")
+        self.out.clear()
+        self.assertEqual(self.run_cli("status"), "PENDING")
+        self.assertIn("ローカル停止記録を確認できません", "\n".join(self.out))
+        self.assertNotIn(sentinel, "\n".join(self.out))
+        self.assertEqual(self.store.path.read_bytes(), p)
+        self.assertEqual(self.gh.calls, calls)
+
+    def test_diagnostic_before_secret_and_unknown_metadata_conditions(self):
+        for kind in ("before", "secret", "metadata"):
+            with self.subTest(kind=kind):
+                self.store = ctl.StateStore(self.path / kind)
+                self.gh = FakeGh(self.clock)
+                self.gateway = ctl.Gateway(self.gh)
+                self.init()
+                if kind == "before":
+                    self.gh.active.add("queued")
+                    code, phase, writes = "WORKFLOW_ACTIVE_RECHECK", "before_secret", []
+                elif kind == "secret":
+                    self.gh.set_hook = Mock(side_effect=ctl.Stop("untrusted"))
+                    code, phase, writes = "SECRET_SET_UNCERTAIN", "secret_setting", ["grant"]
+                else:
+                    self.gh.set_hook = lambda: setattr(self.gh, "metadata", deepcopy(META))
+                    code, phase, writes = "SECRET_WRITE_UNVERIFIED", "secret_setting", ["grant"]
+                with self.assertRaisesRegex(ctl.Stop, f"^{code}$"):
+                    self.approve()
+                data = json.loads((self.store.directory/"last-diagnostic.json").read_text(encoding="utf-8"))
+                self.assertEqual((data["code"],data["phase"]), (code,phase))
+                self.assertEqual([x[0] for x in self.gh.write_log], writes)
+                self.assertNotIn("untrusted", "\n".join(self.out))
+
+    def test_old_v1_journal_no_sidecars_remains_ready_and_unchanged(self):
+        self.init()
+        data = self.store.path.read_bytes()
+        self.assertEqual(json.loads(data)["version"], 1)
+        self.assertFalse((self.store.directory/"post-evidence.json").exists())
+        self.assertFalse((self.store.directory/"last-diagnostic.json").exists())
+        calls = list(self.gh.calls)
+        self.assertEqual(self.run_cli("status"), "READY")
+        self.assertEqual(self.store.path.read_bytes(), data)
+        self.assertEqual(self.gh.calls, calls)
 
     def test_same_second_or_unverified_secret_metadata_no_comment(self):
         self.init()
@@ -723,6 +1209,11 @@ class GhTransportTests(unittest.TestCase):
         self.assertIn("--exec /usr/bin/python3 -E -s -B",script)
         self.assertIn("projectctl.py",script)
         self.assertIn("no overwrite",script)
+        self.assertIn("--hold-on-exit menu",script)
+        self.assertIn("[IO.File]::Replace($temp, $link, $backup)",script)
+        self.assertIn("Get-FileHash",script)
+        self.assertIn("$old.Arguments -cne $oldArgs",script)
+        self.assertNotIn("Set-ExecutionPolicy",script)
         self.assertNotIn("GH_TOKEN",script)
         if os.name == "nt":
             # Parse only; never instantiate COM or create a shortcut on CI.
@@ -731,6 +1222,51 @@ class GhTransportTests(unittest.TestCase):
                                    "-Command",command],env=os.environ|{"P12_TEST_PS1":str(path)},
                                   capture_output=True,check=False,timeout=20)
             self.assertEqual(result.returncode,0,result.stderr.decode(errors="replace"))
+
+    def test_http_include_status_and_rate_limit_only_fixed_codes(self):
+        for status, header, code in (
+            (429, b"", "API_RATE_LIMIT"),
+            (403, b"X-RateLimit-Remaining: 0\r\n", "API_RATE_LIMIT"),
+            (403, b"Retry-After: 5\r\n", "API_RATE_LIMIT"),
+            (403, b"X-RateLimit-Remaining: 1\r\n", "API_PERMISSION"),
+            (404, b"", "API_NOT_FOUND"),
+            (503, b"", "API_TRANSIENT"),
+        ):
+            with self.subTest(status=status,header=header):
+                stdout=b"HTTP/2.0 "+str(status).encode()+b" Error\r\n"+header+b"\r\nRAW_SECRET_BODY"
+                runner=Mock(return_value=subprocess.CompletedProcess([],1,stdout,b"RAW_SECRET_ERROR"))
+                g=ctl.Gh("/usr/bin/gh","/isolated","/owner-auth",runner=runner,home="/owner")
+                with self.assertRaisesRegex(ctl.Stop, f"^{code}$"):
+                    g.get("user", timeout=0.5)
+                runner.assert_called_once()
+                self.assertIn("--include", runner.call_args.args[0])
+                self.assertEqual(runner.call_args.kwargs["timeout"],0.5)
+        runner=Mock(return_value=subprocess.CompletedProcess([],0,b"HTTP/2.0 200 OK\nContent-Type: application/json\n\n{\"id\":1}",b""))
+        g=ctl.Gh("/usr/bin/gh","/isolated","/owner-auth",runner=runner,home="/owner")
+        self.assertEqual(g.get("user"), {"id":1})
+        runner.side_effect=subprocess.TimeoutExpired("gh",1)
+        with self.assertRaisesRegex(ctl.Stop,"^API_TRANSIENT$"):
+            g.get("user")
+        with self.assertRaisesRegex(ctl.Stop,"^GH_FAILED_OR_UNCERTAIN$"):
+            g.post_approval(INTAKE,APPROVAL_PREFIX+'{"request_id":1}')
+
+    def test_shortcut_hold_all_exit_results_and_direct_cli_unchanged(self):
+        for mode, result in (("POSTED_PENDING",0), ("NO_CANDIDATE",0),
+                             ("CANCELLED",0), ("ERROR",1)):
+            with self.subTest(mode=mode):
+                entry=Mock(return_value=result)
+                close=Mock(return_value="")
+                with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True):
+                    self.assertEqual(ctl.main(["--hold-on-exit","menu"],entrypoint=entry, ask_close=close),result)
+                    close.assert_called_once()
+                    self.assertEqual(ctl.main(["menu"],entrypoint=entry,ask_close=close),result)
+                    close.assert_called_once()
+                with patch("sys.stdin.isatty", return_value=False):
+                    self.assertEqual(ctl.main(["--hold-on-exit","menu"],entrypoint=entry,ask_close=close),result)
+                    close.assert_called_once()
+        close=Mock(side_effect=KeyboardInterrupt())
+        with patch("sys.stdin.isatty",return_value=True),patch("sys.stdout.isatty",return_value=True):
+            self.assertEqual(ctl.main(["--hold-on-exit","menu"],entrypoint=Mock(return_value=1),ask_close=close),1)
 
     def test_no_retry_or_raw_error_on_post_failure(self):
         runner=Mock(return_value=subprocess.CompletedProcess([],1,b"SECRET_RESPONSE",b"SECRET_ERROR"))

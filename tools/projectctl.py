@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 
 try:
@@ -25,6 +26,7 @@ try:
         MAX_COMMENT_BYTES, MAX_PAGES, IngressConfig, IngressError,
         parse_request, parse_approval, _load_json, _time, _positive_id)
     from .project_api import load_config
+    from . import projectctl_diagnostics as diag
     from .project_update import _desired, _expected
 except ImportError:
     from project_request_ingress import (
@@ -32,6 +34,7 @@ except ImportError:
         MAX_COMMENT_BYTES, MAX_PAGES, IngressConfig, IngressError,
         parse_request, parse_approval, _load_json, _time, _positive_id)
     from project_api import load_config
+    import projectctl_diagnostics as diag
     from project_update import _desired, _expected
 
 
@@ -43,6 +46,10 @@ ROOT = "repos/" + REPOSITORY
 ENV_ROOT = ROOT + "/environments/" + ENVIRONMENT
 TARGETS = frozenset((REPOSITORY, "dj-kata/sdvx_helper"))
 GRANT_SECONDS = 600
+# Read-only confirmation after a known successful POST response. No mutation retry.
+POST_CONFIRM_DELAYS = (0.0, 0.5, 1.0, 2.0)
+POST_CONFIRM_SECONDS = 20.0
+POST_CONFIRM_FUTURE_SECONDS = 4
 MAX_ATTEMPTS = 10000
 MAX_JSON = 16 * 1024 * 1024
 ACTIVE_STATUSES = ("queued", "in_progress", "waiting", "requested", "pending")
@@ -85,6 +92,41 @@ def time_value(value):
         raise Stop("INVALID_TIME") from None
 
 
+def http_json_body(result):
+    """Extract only fixed status/rate-limit facts from gh api --include.
+
+    Never pass arbitrary response headers, body or stderr to a diagnostic.
+    A response without a recognizable status header is unverified, not 404.
+    """
+    raw = result.stdout
+    if len(raw) > MAX_JSON + 32768:
+        raise Stop("GH_RESPONSE_TOO_LARGE")
+    # gh uses CRLF or LF between the HTTP header block and response body.
+    boundary = re.search(rb"\r\n\r\n|\n\n", raw[:32772])
+    require(boundary is not None, "GH_FAILED_OR_UNCERTAIN")
+    header, body = raw[:boundary.start()], raw[boundary.end():]
+    lines = header.splitlines()
+    signature = re.fullmatch(rb"HTTP/[0-9.]+ ([0-9]{3})(?: [^\r\n]*)?", lines[0]) if lines else None
+    require(len(header) <= 32768 and signature is not None, "GH_FAILED_OR_UNCERTAIN")
+    status = int(signature[1])
+    headers = {}
+    for line in lines[1:]:
+        key, delimiter, value = line.partition(b":")
+        if delimiter and key.lower() in (b"retry-after", b"x-ratelimit-remaining"):
+            headers[key.lower()] = value.strip()
+    if status == 429 or status == 403 and (headers.get(b"retry-after")
+                                           or headers.get(b"x-ratelimit-remaining") == b"0"):
+        raise Stop("API_RATE_LIMIT")
+    if status == 404:
+        raise Stop("API_NOT_FOUND")
+    if status == 401 or status == 403:
+        raise Stop("API_PERMISSION")
+    if 500 <= status <= 599:
+        raise Stop("API_TRANSIENT")
+    require(result.returncode == 0 and 200 <= status < 300, "GH_FAILED_OR_UNCERTAIN")
+    return body
+
+
 class Gh:
     """Fixed host, owner auth context, no environment token or raw output."""
 
@@ -102,20 +144,26 @@ class Gh:
             "GIT_TERMINAL_PROMPT": "0",
         }
 
-    def _run(self, args, data=None, *, json_result=True):
+    def _run(self, args, data=None, *, json_result=True, timeout=45, http=False, read_only=False):
         try:
             result = self.runner([self.executable, *args], input=data,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                cwd=self.directory, env=self.env, timeout=45,
+                cwd=self.directory, env=self.env, timeout=timeout,
                 check=False, shell=False)
-            require(result.returncode == 0, "GH_FAILED_OR_UNCERTAIN")
+            if http:
+                body = http_json_body(result)
+            else:
+                require(result.returncode == 0, "GH_FAILED_OR_UNCERTAIN")
+                body = result.stdout
             if json_result:
-                require(len(result.stdout) <= MAX_JSON, "GH_RESPONSE_TOO_LARGE")
-                return _load_json(result.stdout.decode("utf-8", errors="strict"))
-        except (OSError, subprocess.SubprocessError, IngressError, ValueError):
+                require(len(body) <= MAX_JSON, "GH_RESPONSE_TOO_LARGE")
+                return _load_json(body.decode("utf-8", errors="strict"))
+        except (OSError, subprocess.TimeoutExpired):
+            raise Stop("API_TRANSIENT" if read_only else "GH_FAILED_OR_UNCERTAIN") from None
+        except (subprocess.SubprocessError, IngressError, ValueError):
             raise Stop("GH_FAILED_OR_UNCERTAIN") from None
 
-    def get(self, path):
+    def get(self, path, *, timeout=45):
         require(path == "user" or any(path == f"repos/{repo}" or
                 path.startswith(f"repos/{repo}/") for repo in TARGETS),
                 "GH_ENDPOINT_NOT_ALLOWED")
@@ -124,7 +172,7 @@ class Gh:
         return self._run(["api", "--hostname", "github.com",
                           "-H", "Accept: application/vnd.github+json",
                           "-H", "X-GitHub-Api-Version: 2022-11-28",
-                          "--method", "GET", path])
+                          "--include", "--method", "GET", path], timeout=timeout, http=True, read_only=True)
 
     def set_grant(self, grant):
         self._run(["secret", "set", SECRET, "--env", ENVIRONMENT,
@@ -224,8 +272,10 @@ def approval_ids(comments):
 class Gateway:
     """Public references, selected Variables/secret metadata and one grant/post."""
 
-    def __init__(self, gh):
+    def __init__(self, gh, *, sleep=time.sleep, monotonic=time.monotonic):
         self.gh = gh
+        self.sleep = sleep
+        self.monotonic = monotonic
 
     def owner(self):
         data = self.gh.get("user")
@@ -290,9 +340,10 @@ class Gateway:
             require(apply >= start, "CONFIG_INVALID")
         return Context(config, ref["object"]["sha"], start, apply, tuple(sorted(v.items())))
 
-    def intake(self, cfg):
+    def intake(self, cfg, *, read=None):
+        read = self.gh.get if read is None else read
         expected = f"{API}/{ROOT}/issues/{cfg.issue_number}"
-        v = self.gh.get(f"{ROOT}/issues/{cfg.issue_number}")
+        v = read(f"{ROOT}/issues/{cfg.issue_number}")
         require(type(v) is dict and v.get("id") == cfg.issue_id
                 and type(v.get("id")) is int and v.get("number") == cfg.issue_number
                 and type(v.get("number")) is int and v.get("url") == expected
@@ -302,12 +353,13 @@ class Gateway:
                 and 0 <= v["comments"] < MAX_PAGES * 100, "INTAKE_MISMATCH")
         return v["comments"]
 
-    def comments(self, cfg):
-        before = self.intake(cfg)
+    def comments(self, cfg, *, read=None):
+        read = self.gh.get if read is None else read
+        before = self.intake(cfg, read=read)
         result = []
         seen = set()
         for page in range(1, MAX_PAGES + 1):
-            values = self.gh.get(f"{ROOT}/issues/{cfg.issue_number}/comments?per_page=100&page={page}")
+            values = read(f"{ROOT}/issues/{cfg.issue_number}/comments?per_page=100&page={page}")
             require(type(values) is list and len(values) <= 100, "COMMENTS_INVALID")
             for c in values:
                 require(type(c) is dict and _positive_id(c.get("id"))
@@ -315,7 +367,7 @@ class Gateway:
                 seen.add(c["id"])
                 result.append(c)
             if len(values) < 100:
-                require(self.intake(cfg) == before == len(result), "COMMENTS_CHANGED")
+                require(self.intake(cfg, read=read) == before == len(result), "COMMENTS_CHANGED")
                 return tuple(result)
         raise Stop("COMMENTS_LIMIT")
 
@@ -399,23 +451,144 @@ class Gateway:
                     "WORKFLOW_ACTIVE_RECHECK")
 
     def set_grant(self, grant):
-        self.gh.set_grant(grant)
+        try:
+            self.gh.set_grant(grant)
+        except Stop:
+            raise Stop("SECRET_SET_UNCERTAIN") from None
 
     def post(self, cfg, body):
-        return self.gh.post_approval(cfg.issue_number, body)
-
-    def confirm_post(self, cfg, response, expected_body, env, now):
-        require(type(response) is dict and _positive_id(response.get("id")), "APPROVAL_POST_UNCERTAIN")
-        comments = self.comments(cfg)
-        matches = [c for c in comments if c.get("body") == expected_body]
-        require(len(matches) == 1 and matches[0]["id"] == response["id"], "APPROVAL_POST_UNCERTAIN")
+        # Never send the mutation twice. A lost response cannot be correlated to
+        # a returned ID, so even an identical public body is not enough to move
+        # the local journal to posted.
         try:
-            approval = parse_approval(matches[0], cfg, now)
-        except IngressError:
-            raise Stop("APPROVAL_POST_UNCERTAIN") from None
-        require(approval.request_id == env.comment_id and approval.digest == env.digest
-                and approval.created_at >= env.created_at, "APPROVAL_POST_UNCERTAIN")
-        return approval
+            return self.gh.post_approval(cfg.issue_number, body)
+        except Stop as exc:
+            raise Stop("APPROVAL_POST_UNCERTAIN_RATE_LIMIT" if str(exc) == "API_RATE_LIMIT"
+                       else "APPROVAL_POST_UNCERTAIN_RESPONSE") from None
+
+    @staticmethod
+    def post_response_id(response, expected_body):
+        require(type(response) is dict and _positive_id(response.get("id"))
+                and response.get("body") == expected_body,
+                "APPROVAL_POST_UNCERTAIN_RESPONSE")
+        return response["id"]
+
+    def confirm_post(self, cfg, response, expected_body, env, clock, grant_start, expiry):
+        ident = self.post_response_id(response, expected_body)
+        deadline = self.monotonic() + POST_CONFIRM_SECONDS
+        request_expiry = env.created_at + timedelta(seconds=cfg.ttl_seconds)
+
+        def check_budget():
+            now = clock()
+            require(now < expiry <= request_expiry, "APPROVAL_POST_UNCERTAIN_EXPIRED")
+            require(grant_start <= now, "APPROVAL_POST_UNCERTAIN_TIMESTAMP")
+            remaining = deadline - self.monotonic()
+            require(remaining > 0, "APPROVAL_POST_UNCERTAIN_TIMEOUT")
+            # Also bound each call by the remaining grant time, without
+            # pretending elapsed monotonic time is UTC authorization time.
+            return min(remaining, (expiry - now).total_seconds())
+
+        def read(path):
+            # Restrict the entire paginated snapshot (not just the sleep).
+            # Each subprocess GET also receives the remaining time budget.
+            value = self.gh.get(path, timeout=min(45, check_budget()))
+            check_budget()
+            return value
+
+        def parsed(comment):
+            """A None return means only a small, still-future timestamp."""
+            require(type(comment) is dict and type(comment.get("id")) is int
+                    and comment["id"] == ident and comment.get("body") == expected_body,
+                    "APPROVAL_POST_UNCERTAIN_CONFLICT")
+            now = clock()
+            try:
+                approval = parse_approval(comment, cfg, now)
+            except IngressError as exc:
+                if str(exc) == "INGRESS_EXPIRED_OR_FUTURE":
+                    created = time_value(comment["created_at"])
+                    if now < created <= now + timedelta(seconds=POST_CONFIRM_FUTURE_SECONDS):
+                        require(grant_start <= created < expiry,
+                                "APPROVAL_POST_UNCERTAIN_WINDOW")
+                        # Do not skew the time used by the strict parser.
+                        # Wait only for the actual clock to catch up, then
+                        # re-read the exact comment and revalidate everything.
+                        return None
+                    raise Stop("APPROVAL_POST_UNCERTAIN_TIMESTAMP") from None
+                raise Stop("APPROVAL_POST_UNCERTAIN_METADATA") from None
+            require(approval.request_id == env.comment_id and approval.digest == env.digest
+                    and approval.created_at >= env.created_at,
+                    "APPROVAL_POST_UNCERTAIN_CONFLICT")
+            require(grant_start <= approval.created_at < expiry,
+                    "APPROVAL_POST_UNCERTAIN_WINDOW")
+            return approval
+
+        def handle_read_failure(exc, *, direct):
+            code = str(exc)
+            if code.startswith("APPROVAL_POST_UNCERTAIN_"):
+                raise exc
+            check_budget()
+            if code == "API_RATE_LIMIT":
+                raise Stop("APPROVAL_POST_UNCERTAIN_RATE_LIMIT") from None
+            if direct and code == "API_NOT_FOUND":
+                # Successful response identified the comment; a direct GET
+                # may still return 404 until replication catches up.
+                return "APPROVAL_POST_UNCERTAIN_NOT_VISIBLE"
+            if code == "COMMENTS_CHANGED":
+                return "APPROVAL_POST_UNCERTAIN_LIST_CHANGED"
+            if code == "API_TRANSIENT":
+                return "APPROVAL_POST_UNCERTAIN_READBACK"
+            # Auth, ambiguous transport, malformed response, and all other
+            # unknown read outcomes stop. They are never treated as absence.
+            raise Stop("APPROVAL_POST_UNCERTAIN_READBACK") from None
+
+        reason = "APPROVAL_POST_UNCERTAIN_NOT_VISIBLE"
+        for delay in POST_CONFIRM_DELAYS:
+            remaining = check_budget()
+            if remaining <= delay:
+                require((expiry-clock()).total_seconds() > delay,
+                        "APPROVAL_POST_UNCERTAIN_EXPIRED")
+                raise Stop("APPROVAL_POST_UNCERTAIN_TIMEOUT")
+            if delay:
+                self.sleep(delay)
+            try:
+                exact = read(f"{ROOT}/issues/comments/{ident}")
+            except Stop as exc:
+                reason = handle_read_failure(exc, direct=True)
+                continue
+            direct = parsed(exact)
+            if direct is None:
+                reason = "APPROVAL_POST_UNCERTAIN_TIMESTAMP"
+                continue
+            try:
+                comments = self.comments(cfg, read=read)
+            except Stop as exc:
+                reason = handle_read_failure(exc, direct=False)
+                continue
+            by_id = [c for c in comments if c["id"] == ident]
+            matches = [c for c in comments if c.get("body") == expected_body]
+            if not by_id and not matches:
+                reason = "APPROVAL_POST_UNCERTAIN_NOT_VISIBLE"
+                continue
+            require(len(matches) <= 1, "APPROVAL_POST_UNCERTAIN_DUPLICATE")
+            require(len(by_id) == len(matches) == 1 and matches[0]["id"] == ident,
+                    "APPROVAL_POST_UNCERTAIN_CONFLICT")
+            # The same owner might manually post a semantically identical
+            # approval with different JSON formatting. The preflight already
+            # blocks such IDs; keep that protection in the post readback too.
+            try:
+                other_owner_ids = approval_ids(c for c in comments if c["id"] != ident)
+            except Stop:
+                raise Stop("APPROVAL_POST_UNCERTAIN_METADATA") from None
+            require(env.comment_id not in other_owner_ids,
+                    "APPROVAL_POST_UNCERTAIN_DUPLICATE")
+            listed = parsed(matches[0])
+            if listed is None:
+                reason = "APPROVAL_POST_UNCERTAIN_TIMESTAMP"
+                continue
+            require(listed == direct, "APPROVAL_POST_UNCERTAIN_METADATA")
+            check_budget()
+            return listed
+        raise Stop(reason)
 
 
 class StateStore:
@@ -611,8 +784,9 @@ def display_candidate(e, ttl_seconds):
         f"  要求ID (request={e.comment_id})",
         f"  revision: {q.expected_revision}",
         f"  digest: {e.digest}",
-        f"  要求作成: {stamp(e.created_at)}",
-        f"  要求期限: {stamp(e.created_at + timedelta(seconds=ttl_seconds))} (UTC)",
+        f"  要求作成: {diag.time_pair(e.created_at)}",
+        f"  要求期限: {stamp(e.created_at + timedelta(seconds=ttl_seconds))} / "
+        f"{diag.time_pair(e.created_at + timedelta(seconds=ttl_seconds))}",
         "  個別grantは承認後最長10分、要求期限まで。残り60秒以下は承認不可。",
     ))
     return "\n".join(lines)
@@ -629,6 +803,65 @@ class Controller:
         self.clock = clock
         self.ask = ask
         self.out = output
+        self.failure_phase = "local"
+
+    def record_stop(self, code):
+        try:
+            diag.write_record(self.store, "last-diagnostic.json",
+                              {"version": 1, "code": diag.fixed_code(code),
+                               "phase": self.failure_phase, "at": stamp(self.clock())})
+        except Exception:
+            self.out("ローカル停止記録を書き込めませんでした（状態journalは変更していません）。")
+
+    def show_last_stop(self):
+        try:
+            d = diag.read_record(self.store, "last-diagnostic.json")
+            if d is None:
+                return
+            require(type(d) is dict and set(d) == {"version", "code", "phase", "at"}
+                    and type(d["version"]) is int and d["version"] == 1
+                    and type(d["code"]) is str and d["code"] in diag.DESCRIPTIONS
+                    and type(d["phase"]) is str and d["phase"] in diag.PHASES)
+            moment = time_value(d["at"])
+            self.out("最後のローカル停止記録（今回の状態とは限りません）："
+                     + diag.describe(d["code"]))
+            self.out(f"記録段階：{diag.PHASES[d['phase']]} / {diag.time_pair(moment)}")
+        except Exception:
+            self.out("ローカル停止記録を確認できません（状態journalとは別の参考情報です）。")
+
+    def record_post_response(self, pending, ident):
+        # Evidence is advisory only. The authoritative v1 pending row stays
+        # secret_written, approval_id=None until all readback checks succeed.
+        try:
+            diag.write_record(self.store, "post-evidence.json", {
+                "version": 1, "request_id": pending["request_id"], "digest": pending["digest"],
+                "approval_id": ident, "expires_at": pending["expires_at"],
+                "recorded_at": stamp(self.clock()),
+            })
+        except Exception:
+            raise Stop("APPROVAL_POST_UNCERTAIN_EVIDENCE") from None
+
+    def show_post_response(self, pending, intake):
+        if pending["stage"] != "secret_written":
+            return
+        try:
+            d = diag.read_record(self.store, "post-evidence.json")
+            if d is None:
+                return
+            require(type(d) is dict and set(d) == {
+                "version", "request_id", "digest", "approval_id", "expires_at", "recorded_at"}
+                and type(d["version"]) is int and d["version"] == 1
+                and _positive_id(d["request_id"]) and _positive_id(d["approval_id"])
+                and valid_sha(d["digest"], 64))
+            recorded = time_value(d["recorded_at"])
+            time_value(d["expires_at"])
+            if (d["request_id"], d["digest"], d["expires_at"]) != (
+                    pending["request_id"], pending["digest"], pending["expires_at"]):
+                return  # stale sidecar from an earlier attempt
+            self.out(f"POST応答ID（未検証）：{d['approval_id']} / {diag.time_pair(recorded)}")
+            self.out(f"公開参照候補（確認未完了）: https://github.com/{REPOSITORY}/issues/{intake}#issuecomment-{d['approval_id']}")
+        except Exception:
+            self.out("POST応答のローカル参考記録を確認できません。再投稿しないでください。")
 
     def confirm(self, prompt, phrase):
         try:
@@ -671,17 +904,32 @@ class Controller:
             return
         self.out(f"保留中 request={p['request_id']} digest={p['digest']} "
                  f"stage={p['stage']} expires={p['expires_at']}")
+        grant_expiry = time_value(p["expires_at"])
+        seconds = max(0, int((grant_expiry-self.clock()).total_seconds()))
+        self.out("個別grant期限：" + diag.time_pair(grant_expiry)
+                 + ("（発行確認なし）" if p["stage"] == "reserved" else ""))
+        if self.clock() >= grant_expiry:
+            self.out("期限経過（解除の十分条件ではありません）。")
+        else:
+            self.out(f"期限まで約{seconds//60}分{seconds%60}秒。")
         intake = state["intake"][0]
         self.out(f"要求: https://github.com/{REPOSITORY}/issues/{intake}#issuecomment-{p['request_id']}")
         if p["approval_id"] is not None:
             self.out(f"確認済み承認: https://github.com/{REPOSITORY}/issues/{intake}#issuecomment-{p['approval_id']}")
+        self.show_post_response(p, intake)
         self.out(f"公開実行一覧（個別成功の証拠ではない）: https://github.com/{REPOSITORY}/actions/workflows/{WORKFLOW}")
         self.out("処理結果は未確定。scan成功、投稿成功、期限経過だけでは保留を解除しません。")
-        self.out("本人がPrivate正本・実Projectと実行中/待機runを確認してください。")
+        self.out("再承認・再投稿・Secret再設定は行わないでください。")
+        if p["stage"] == "posted":
+            self.out("次の操作：本人がPrivate正本の終端と実Project状態・実行中/待機run・Secretメタデータを照合し、TERMINAL条件を満たすことを確認。")
+        else:
+            self.out("次の操作：本人がPrivate正本・実Projectと実行中/待機runを確認。未確認POSTの状態からTERMINAL解除はできません。")
+        self.out("HANDLEDは旧grantが失効または本人撤回済みで、本人が不明状態を正規処置した場合のみ。成功確認の代用ではありません。")
 
     def status(self):
         state = self.get_state()
         self.show_pending(state)
+        self.show_last_stop()
         # status is local only: no secret fetch, no actual receipt inference.
         return "PENDING" if state["pending"] else "READY"
 
@@ -753,6 +1001,7 @@ class Controller:
         return snapshot
 
     def approve(self):
+        self.failure_phase = "before_secret"
         state = self.get_state()
         if state["pending"] is not None:
             self.show_pending(state)
@@ -809,6 +1058,7 @@ class Controller:
         require(self.g.secret_metadata() == state["baseline"], "SECRET_METADATA_CHANGED")
         self.g.idle()
         require(self.clock() + timedelta(seconds=60) < expiry, "APPROVAL_EXPIRED_BEFORE_GRANT")
+        self.failure_phase = "secret_setting"
         self.g.set_grant(grant)
         after = self.g.secret_metadata()
         # Metadata is NOT a readback of the secret value or a CAS. With
@@ -822,6 +1072,7 @@ class Controller:
         pending["stage"] = "secret_written"
         pending["after_meta"] = after
         self.store.save(state)
+        self.failure_phase = "after_secret"
 
         self._recheck(state, first, chosen)
         require(self.g.secret_metadata() == after, "SECRET_METADATA_CHANGED")
@@ -829,15 +1080,18 @@ class Controller:
         require(self.clock() < expiry, "APPROVAL_EXPIRED_BEFORE_POST")
         body = APPROVAL_PREFIX + json.dumps({"request_id": chosen.comment_id,
                 "digest": chosen.digest}, separators=(",", ":"))
+        self.failure_phase = "post"
         response = self.g.post(first.context.config, body)
-        approved = self.g.confirm_post(first.context.config, response, body, chosen, self.clock())
-        require(grant_start <= approved.created_at < expiry, "APPROVAL_POST_UNCERTAIN")
+        self.record_post_response(pending, self.g.post_response_id(response, body))
+        approved = self.g.confirm_post(first.context.config, response, body, chosen, self.clock, grant_start, expiry)
+        require(grant_start <= approved.created_at < expiry, "APPROVAL_POST_UNCERTAIN_WINDOW")
         ident = approved.comment_id
         pending["stage"] = "posted"
         pending["approval_id"] = ident
         self.store.save(state)
         self.out(f"承認コメントを確認: {API.replace('api.github.com', 'github.com')}/{REPOSITORY}/issues/{first.context.config.issue_number}#issuecomment-{ident}")
         self.out("投稿成功は個別処理成功ではありません。本人確認または明示処置まで次のgrantは保留します。")
+        self.show_pending(state)
         return "POSTED_PENDING"
 
     def result(self, *, wait=False, menu=False):
@@ -885,18 +1139,37 @@ class Controller:
 
     def run(self, action):
         with self.store.lock():
-            if action == "menu":
-                # Normal shortcut: no ID copy, default approve for ready state.
-                state = self.store.load()
-                if state is None:
-                    self.out("初回移行にはinitializeが必要です。")
-                    return self.initialize()
-                if state["pending"] is not None:
-                    return self.result(wait=True,menu=True) if self.result_client is not None else self.resolve()
-                return self._approve_and_result(menu=True)
-            return {"initialize": self.initialize, "status": self.status,
-                    "resolve": self.resolve, "approve": self._approve_and_result,
-                    "result": self.result, "wait": lambda: self.result(wait=True)}[action]()
+            self.failure_phase = "local"
+            try:
+                return self._run_locked(action)
+            except (Exception, KeyboardInterrupt) as exc:
+                code = diag.fixed_code(str(exc)) if isinstance(exc, Stop) else "UNKNOWN_RECHECK"
+                # Never let optional diagnostics change the journal or failure
+                # disposition. Status itself remains local read-only.
+                if action != "status":
+                    self.record_stop(code)
+                    try:
+                        state = self.store.load()
+                        if state is not None and state["pending"] is not None:
+                            self.show_pending(state)
+                    except Exception:
+                        self.out("ローカル保留状態を確認できません。再操作せず本人が確認してください。")
+                self.out(f"停止段階：{diag.PHASES[self.failure_phase]}")
+                raise Stop(code) from None
+
+    def _run_locked(self, action):
+        if action == "menu":
+            # Normal shortcut: no ID copy, default approve for ready state.
+            state = self.store.load()
+            if state is None:
+                self.out("初回移行にはinitializeが必要です。")
+                return self.initialize()
+            if state["pending"] is not None:
+                return self.result(wait=True,menu=True) if self.result_client is not None else self.resolve()
+            return self._approve_and_result(menu=True)
+        return {"initialize": self.initialize, "status": self.status,
+                "resolve": self.resolve, "approve": self._approve_and_result,
+                "result": self.result, "wait": lambda: self.result(wait=True)}[action]()
 
 
 def private_home_directory(directory):
@@ -908,11 +1181,7 @@ def private_home_directory(directory):
             "OWNER_DIRECTORY_NOT_PRIVATE")
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description="本人専用 P12 個別承認（作業再開はレビュー合格ではない）")
-    parser.add_argument("action", nargs="?", default="menu",
-                        choices=("menu", "initialize", "status", "approve", "resolve", "result", "wait"))
-    args = parser.parse_args(argv)
+def run_entrypoint(args):
     try:
         require(os.name == "posix" and sys.platform.startswith("linux"), "USE_OWNER_WSL")
         require(sys.stdin.isatty() and sys.stdout.isatty(), "INTERACTIVE_OWNER_REQUIRED")
@@ -949,16 +1218,39 @@ def main(argv=None):
                                     result_client=ResultClient.configured(install,home))
             result = controller.run(args.action)
         print(result)
+        if result == "CANCELLED":
+            print("取消しました。次の操作：必要なら再起動し、現在の状態を確認してください。")
+        elif result == "NO_CANDIDATE":
+            print("次の操作：新しい要求が必要なときに起動してください。")
+        elif result == "INITIALIZED":
+            print("次の操作：通常起動時に候補を確認してください。")
+        elif result == "RESOLVED":
+            print("本人処置の記録を完了。個別処理の成功を意味しません。")
         return 0
     except Stop as exc:
-        # All Stop codes are constants from this module, never server strings.
-        print("停止: " + str(exc), file=sys.stderr)
+        print("停止: " + diag.describe(str(exc)), file=sys.stderr)
         return 1
     except (Exception, KeyboardInterrupt):
-        # Includes local filesystem/transport/format failures; do not print
-        # tracebacks or command payloads. A durable pending remains blocked.
-        print("停止: UNKNOWN_RECHECK（保留状態と本人の実状態確認が必要です）", file=sys.stderr)
+        print("停止: " + diag.describe("UNKNOWN_RECHECK"), file=sys.stderr)
         return 1
+
+
+def main(argv=None, *, entrypoint=run_entrypoint, ask_close=input):
+    parser = argparse.ArgumentParser(description="本人専用 P12 個別承認（作業再開はレビュー合格ではない）")
+    parser.add_argument("--hold-on-exit", action="store_true",
+                        help="本人ショートカット用：終了結果をEnterまで表示")
+    parser.add_argument("action", nargs="?", default="menu",
+                        choices=("menu", "initialize", "status", "approve", "resolve", "result", "wait"))
+    args = parser.parse_args(argv)
+    result = entrypoint(args)
+    # Only the reviewed shortcut passes this flag. No waiting in the direct
+    # CLI or non-interactive environments. Preserve success/failure exit code.
+    if args.hold_on_exit and sys.stdin.isatty() and sys.stdout.isatty():
+        try:
+            ask_close("Enterキーで閉じる：")
+        except (EOFError, KeyboardInterrupt):
+            pass
+    return result
 
 
 if __name__ == "__main__":

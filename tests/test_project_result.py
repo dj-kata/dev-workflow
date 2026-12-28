@@ -42,7 +42,7 @@ def metadata(e):
 
 
 class PublicGh(FakeGh):
-    def get(self,endpoint):
+    def get(self,endpoint,*,timeout=45):
         if endpoint.startswith(ROOT+"/issues/comments/"):
             self.calls.append(endpoint)
             ident=int(endpoint.rsplit("/",1)[-1])
@@ -55,7 +55,7 @@ class PublicGh(FakeGh):
             return dict(id=ident,repository=dict(id=ctl.REPO_ID,full_name=ctl.REPOSITORY),
                 head_branch="main",head_sha="a"*40,actor=dict(id=ctl.OWNER_ID),run_attempt=1,path=".github/workflows/project-requests.yml",
                 event="schedule",status="completed",conclusion="success")
-        return super().get(endpoint)
+        return super().get(endpoint,timeout=timeout)
 
 
 class MemoryFloor:

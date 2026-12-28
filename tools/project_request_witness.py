@@ -54,6 +54,7 @@ class WitnessRecord:
     origin_run_id: int
     phase: str
     recovery_run_id: int | None = None
+    request_key: str = ""
 
     def __post_init__(self):
         _id(self.sequence)
@@ -65,6 +66,8 @@ class WitnessRecord:
         require(self.previous != self.planned and self.operation in STATES
                 and self.phase in ("prepare", "finalize", "abort"), "WITNESS_RECORD_INVALID")
         _id(self.origin_run_id)
+        require(type(self.request_key) is str and re.fullmatch(r"[0-9a-f]{64}", self.request_key),
+                "WITNESS_RECORD_INVALID")
         if self.recovery_run_id is not None:
             require(self.phase != "prepare"
                     and _id(self.recovery_run_id) != self.origin_run_id, "WITNESS_RECORD_INVALID")
@@ -77,7 +80,7 @@ class WitnessRecord:
         return f"requests/{self.sequence}/terminal.json"
 
     def encode(self):
-        value = {"schema": 1, **self.__dict__}
+        value = {"schema": 2, **self.__dict__}
         return (json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n").encode("ascii")
 
     @classmethod
@@ -86,12 +89,19 @@ class WitnessRecord:
             require(type(raw) is bytes and len(raw) <= MAX_RECORD)
             value = json.loads(raw)
             require(type(value) is dict and type(value.get("schema")) is int
-                    and value.pop("schema") == 1)
+                    and value.pop("schema") == 2)
             record = cls(**value)
             require(record.encode() == raw, "WITNESS_RECORD_INVALID")
             return record
         except (TypeError, KeyError, ValueError, RecursionError):
             raise LedgerError("WITNESS_RECORD_INVALID") from None
+
+
+def request_key(request_id):
+    # Negative-only fence. A public comment ID hash is not secret anonymity.
+    # Never use the W fingerprint as proof of a request, an approval or a receipt.
+    return hashlib.sha256(b"dev-workflow-witness-abort-v2\0" +
+                          str(_id(request_id)).encode("ascii")).hexdigest()
 
 
 def verify_writer_separation(env, *, opener=None):
@@ -136,6 +146,7 @@ class WitnessSnapshot:
     blobs: dict = field(repr=False)
     finalized: tuple = field(repr=False)
     pending: WitnessRecord | None = field(repr=False)
+    aborted: frozenset = field(repr=False)
 
 
 class Witness:
@@ -178,11 +189,11 @@ class Witness:
                 origin = reader.commit(base)
                 require(origin.sha == base and not origin.parents and not origin.files
                         and not reader.tree(origin.tree), "WITNESS_ANCHOR_INVALID")
-                ancestry, blobs, finalized, pending, tree = {base}, {}, [], None, origin.tree
+                ancestry, blobs, finalized, pending, tree, aborted = {base}, {}, [], None, origin.tree, set()
             else:
-                ancestry, blobs, finalized, pending, tree = (
+                ancestry, blobs, finalized, pending, tree, aborted = (
                     set(previous.ancestry), dict(previous.blobs), list(previous.finalized),
-                    previous.pending, previous.tree)
+                    previous.pending, previous.tree, set(previous.aborted))
             require(len(ancestry) + len(chain) <= MAX_WITNESS_HISTORY + 1,
                     "WITNESS_HISTORY_LIMIT")
             require(self.checkpoint is None or self.checkpoint in ancestry or self.checkpoint in seen,
@@ -208,12 +219,14 @@ class Witness:
                         phase="prepare", recovery_run_id=None) == pending, "WITNESS_TRANSITION_INVALID")
                     if record.phase == "finalize":
                         finalized.append(record)
+                    elif record.operation in ("started", "stale"):
+                        aborted.add(record.request_key)
                     pending = None
                 ancestry.add(commit.sha)
                 blobs[path] = blob
                 tree = commit.tree
             require(reader.tree(_sha(tree)) == blobs, "WITNESS_TREE_INVALID")
-        result = WitnessSnapshot(head, tree, frozenset(ancestry), MappingProxyType(blobs), tuple(finalized), pending)
+        result = WitnessSnapshot(head, tree, frozenset(ancestry), MappingProxyType(blobs), tuple(finalized), pending, frozenset(aborted))
         self._verified = result
         return result
 
@@ -222,13 +235,16 @@ class Witness:
         require(len(snapshot.ancestry)-1 + count <= MAX_WITNESS_HISTORY,
                 "WITNESS_CAPACITY_INSUFFICIENT")
 
-    def append(self, snapshot, record):
+    def append(self, snapshot, record, *, before_advance=None):
         self.reserve(snapshot, 2 if record.phase == "prepare" else 1)
         require(record.sequence == len(snapshot.ancestry), "WITNESS_SEQUENCE_INVALID")
         require(self.read().head == snapshot.head, "WITNESS_HEAD_CHANGED")
         tree = _sha(self.api.create_tree(snapshot.tree, record.path, record.encode()))
         commit = _sha(self.api.create_commit(snapshot.head, tree))
-        self.api.advance(commit)
+        if before_advance is None:
+            self.api.advance(commit)
+        else:
+            self.api.advance(commit, before_send=before_advance)
         verified = self.read()
         # Require exact ref, not merely a prefix. Never authorize side effects
         # on a raced or unknown readback.
@@ -316,16 +332,18 @@ class WitnessLedger(Ledger):
         l = super().read()
         w = self.witness.read()
         expected = (self.anchor,) + tuple(r.planned for r in w.finalized)
+        def matches(record):
+            operation = l.operations.get(record.planned)
+            return (operation is not None and operation[:2] == (record.operation, record.origin_run_id)
+                    and request_key(operation[2]) == record.request_key)
         for r in w.finalized:
-            require(l.operations.get(r.planned) == (r.operation, r.origin_run_id),
-                    "WITNESS_LEDGER_OPERATION_MISMATCH")
+            require(matches(r), "WITNESS_LEDGER_OPERATION_MISMATCH")
         # Validate exact ordered history, not merely the current tip.
         if w.pending is not None:
             require(allow_pending, "WITNESS_PENDING_GLOBAL_HOLD")
             p = w.pending
             if l.head == p.planned:
-                require(l.operations.get(p.planned) == (p.operation, p.origin_run_id),
-                        "WITNESS_LEDGER_OPERATION_MISMATCH")
+                require(matches(p), "WITNESS_LEDGER_OPERATION_MISMATCH")
                 expected += (p.planned,)
         require(l.history == expected, "WITNESS_LEDGER_HISTORY_MISMATCH")
         # Detect changes during the independent reads. There is no cross-repo
@@ -337,9 +355,20 @@ class WitnessLedger(Ledger):
     def read(self):
         return self.pair()[0]
 
+    def replay_status(self, request_id, digest, **metadata):
+        result = super().replay_status(request_id, digest, **metadata)
+        if result == "UNKNOWN" and request_key(request_id) in self.witness._verified.aborted:
+            return "ABORTED_REQUEST"
+        return result
+
+    def _new_claim_blocked(self, record):
+        return request_key(record.request_id) in self.witness._verified.aborted
+
     def _append_record(self, snapshot, record):
         l, w = self.pair()
         require(l.head == snapshot.head, "WITNESS_HEAD_CHANGED")
+        if record.state in ("started", "stale"):
+            require(request_key(record.request_id) not in w.aborted, "WITNESS_ABORTED_REQUEST")
         # started: prepare/finalize + terminal prepare/abort + abandon pair.
         # A terminal attempt preserves the abort + abandon path. An abandon
         # itself can be interrupted repeatedly: finite capacity cannot promise
@@ -351,7 +380,8 @@ class WitnessLedger(Ledger):
         planned = _sha(self.api.create_commit(l.head, tree))
         p = WitnessRecord(len(w.ancestry), self.witness.generation, self.witness.ledger_id,
                 self.anchor, l.head, planned, record.state,
-                record.recovery_run_id or record.run_id, "prepare")
+                record.recovery_run_id or record.run_id, "prepare",
+                request_key=request_key(record.request_id))
         prepared = self.witness.append(w, p)
         require(prepared.pending == p, "WITNESS_PREPARE_NOT_VERIFIED")
         current, observed = self.pair(allow_pending=True)
@@ -394,12 +424,15 @@ class WitnessLedger(Ledger):
         expected_action = "abort" if l.head == p.previous else "finalize"
         require(approval.action == expected_action, "WITNESS_RECOVERY_MISMATCH")
         self.witness.reserve(w, 1)
-        ingress.check_main_head(main_sha)
-        current, observed = self.pair(allow_pending=True)
-        require(current.head == l.head and observed.head == w.head
-                and approval.not_before <= clock() < approval.expires_at,
-                "WITNESS_RECOVERY_MISMATCH")
+        def check_recovery():
+            current, observed = self.pair(allow_pending=True)
+            ingress.check_main_head(main_sha)
+            require(current.head == l.head and observed.head == w.head
+                    and self.api.head() == l.head and self.witness.api.head() == w.head
+                    and approval.not_before <= clock() < approval.expires_at,
+                    "WITNESS_RECOVERY_MISMATCH")
+        check_recovery()
         self.witness.append(w, replace(p, sequence=len(w.ancestry), phase=expected_action,
-                                      recovery_run_id=run_id))
+                                      recovery_run_id=run_id), before_advance=check_recovery)
         self.read()
         return True

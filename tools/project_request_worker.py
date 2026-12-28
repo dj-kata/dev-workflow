@@ -305,6 +305,9 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
         replay = ledger.replay_status(envelope.comment_id, envelope.digest, **metadata)
         if replay == "REPLAY_TERMINAL":
             continue
+        if replay == "ABORTED_REQUEST":
+            failed = True
+            continue
         require(replay == "UNKNOWN")
         if fresh_attempts >= MAX_FRESH_ATTEMPTS:
             # Stop without claiming further requests. Fresh candidates
@@ -313,14 +316,18 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
         fresh_attempts += 1
         # Revalidation before claim and once more immediately before P3.
         # Claim is a durable private receipt, not a Project mutation.
-        def revalidate():
-            ingress.check_main_head(config.main_sha)
+        def check_authorization_window():
             if approval is None:
                 require(config.standing is not None and config.standing.allows(envelope, clock()))
-                return ingress.revalidate_request(envelope)
-            require(envelope.authorization == "individual" and config.individual is not None
-                    and config.individual.allows(approval, "approve", clock()))
-            return ingress.revalidate(envelope, approval)
+            else:
+                require(envelope.authorization == "individual" and config.individual is not None
+                        and config.individual.allows(approval, "approve", clock()))
+
+        def revalidate():
+            ingress.check_main_head(config.main_sha)
+            check_authorization_window()
+            return (ingress.revalidate_request(envelope) if approval is None
+                    else ingress.revalidate(envelope, approval))
 
         try:
             require(revalidate() == req)
@@ -329,6 +336,9 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
             continue
         outcome = ledger.claim(envelope.comment_id, envelope.digest, config.run_id, **metadata)
         if outcome == "REPLAY_TERMINAL":
+            continue
+        if outcome == "ABORTED_REQUEST":
+            failed = True
             continue
         if outcome == "STALE_ORDER":
             # The private ledger already recorded the rejection. Never
@@ -354,7 +364,16 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
                 bound = revision_guard(api, req, envelope.created_at)
                 if verify_claim is not None:
                     verify_claim(envelope.comment_id, envelope.digest, config.run_id)
-                result = executor(api, bound)
+                # L/W verification and P3's revision reads may straddle an
+                # authorization deadline. Recheck after the last paired read,
+                # then pass the same trusted guard into every P3 write boundary.
+                check_authorization_window()
+                result = executor(api, replace(bound, _before_mutation=check_authorization_window))
+                # A read-only observation is not a completed approval if
+                # its verification itself finished after expiry. Never
+                # retroactively reject a fully verified, already-sent write.
+                if result.mutation_count == 0:
+                    check_authorization_window()
                 if req.apply and result.status in {"UPDATED", "UNCHANGED"}:
                     state = "succeeded"
                 elif not req.apply and result.status in {"DRY_RUN_CHANGE", "UNCHANGED"}:

@@ -11,7 +11,7 @@ from unittest.mock import patch
 from test_project_request_git import LocalFixture
 from tools import project_request_git as transport
 from tools.project_request_ledger import GitHubLedgerAPI
-from tools.project_request_witness import GitHubWitnessAPI, Witness, WitnessLedger, WitnessRecord
+from tools.project_request_witness import GitHubWitnessAPI, Witness, WitnessLedger, WitnessRecord, request_key
 
 D = "1" * 64
 EPOCH = "f" * 32
@@ -25,7 +25,8 @@ def witness_fixture(directory, ledger):
     for i, head in enumerate(ledger.chain[1:]):
         for phase in ("prepare", "finalize"):
             record = WitnessRecord(mark, EPOCH, 123, ledger.anchor, previous,
-                head, "started" if i % 2 == 0 else "succeeded", i // 2 + 2, phase)
+                head, "started" if i % 2 == 0 else "succeeded", i // 2 + 2, phase,
+                request_key=request_key(i // 2 + 1))
             raw = record.encode()
             commands.extend(f"commit refs/heads/sample\nmark :{mark}\n"
                             "committer Test <test@example.invalid> 1700000000 +0000\n"

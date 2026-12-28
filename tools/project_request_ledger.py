@@ -253,7 +253,7 @@ class GitHubLedgerAPI:
         self._verify_repository()
         return self._raw_call(method, path, payload)
 
-    def _raw_call(self, method, path, payload=None):
+    def _raw_call(self, method, path, payload=None, *, before_send=None):
         request = urllib.request.Request(
             ("https://api.github.com/repos/" + self.repository) + path,
             data=None if payload is None else json.dumps(payload).encode(),
@@ -265,6 +265,8 @@ class GitHubLedgerAPI:
             method=method,
         )
         # No blind mutation retry, especially for the final branch update.
+        if before_send is not None:
+            before_send()
         try:
             with self._opener.open(request, timeout=20) as response:
                 raw = response.read(MAX_RESPONSE + 1)
@@ -380,10 +382,16 @@ class GitHubLedgerAPI:
         })
         return _sha(value.get("sha"))
 
-    def advance(self, commit):
-        value, _ = self._call("PATCH", "/git/refs/heads/" + self.branch, {
-            "sha": _sha(commit), "force": False,
-        })
+    def advance(self, commit, *, before_send=None):
+        path = "/git/refs/heads/" + self.branch
+        payload = {"sha": _sha(commit), "force": False}
+        if before_send is None:
+            value, _ = self._call("PATCH", path, payload)
+        else:
+            # Recovery must check approval after the potentially slow identity
+            # check and again at the actual transport-send boundary.
+            self._verify_repository()
+            value, _ = self._raw_call("PATCH", path, payload, before_send=before_send)
         try:
             require(value["ref"] == "refs/heads/" + self.branch and value["object"]["type"] == "commit"
                     and value["object"]["sha"] == commit, "LEDGER_REF_READBACK_INVALID")
@@ -502,7 +510,7 @@ class Ledger:
             blobs[path] = blob
             ancestry.add(value.sha)
             history.append(value.sha)
-            operations[value.sha] = (record.state, record.recovery_run_id or record.run_id)
+            operations[value.sha] = (record.state, record.recovery_run_id or record.run_id, record.request_id)
             tree = value.tree
         # Check actual tip tree against *every* immutable historical record.
         # A changed/deleted file, hidden path, symlink or truncated tree fails.
@@ -559,6 +567,9 @@ class Ledger:
             return "REPLAY_TERMINAL"
         return "UNCERTAIN_STARTED"
 
+    def _new_claim_blocked(self, record):
+        return False
+
     def claim(self, request_id, digest, run_id, *, target_key, request_created_at, apply):
         """Claim a request or append an immutable stale rejection before API access."""
         record = Record(request_id, digest, run_id, "started", target_key=target_key,
@@ -571,6 +582,8 @@ class Ledger:
             if record.request_id in snapshot.terminal:
                 return "REPLAY_TERMINAL"
             return "UNCERTAIN_STARTED"
+        if self._new_claim_blocked(record):
+            return "ABORTED_REQUEST"
         # The controller checks unresolved claims before processing, but a
         # different run may claim between that check and ours. Re-check on
         # the same validated parent that is used for the CAS.

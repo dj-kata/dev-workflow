@@ -7,7 +7,7 @@
 P11では既存Private台帳 L（`dj-kata/project-request-ledger`）と別の独立Private検証台帳 W（`dj-kata/project-request-witness`）を組み合わせる。
 
 - LはP9のanchor・全履歴・immutable record・canonical tree/blob/commit・checkpoint・replay/order fence・R6〜R8の保護を維持する。WはLの履歴の代替ではなく、検証済みLの先端の変化を独立して記録する。Wにもowner指定の空root anchor、固定Private repo ID・branch、必要に応じ独立checkpointを設定する。
-- Wに許容するのは、型・epoch、順序付き操作、元run識別、Lの旧headと予定head、prepare/finalize/abortに必要な値のみ。元の要求本文・Project実フィールド・Project内部ID・個別結果通知・秘密・自由記述は複製しない。Wの情報もPrivateとし、公開workflow出力に載せない。
+- Wに許容するのは、型・epoch、順序付き操作、元run識別、Lの旧headと予定head、prepare/finalize/abortに必要な値、R6の公開comment ID由来の固定長fingerprintのみ。元の要求本文・Project実フィールド・Project内部ID・個別結果通知・秘密・自由記述は複製しない。Wの情報もPrivateとし、公開workflow出力に載せない。
 - L-only方式で新規runnerが過去の正当なprefixへのrollbackを検出するのは、外部に記録した最新checkpointがなければ不可能。独立Wの照合により単独L writerの過去prefix戻しや偽appendを拒否する。
 - WをPublic repoの保護branchに置く方式は採用しない。秘密鍵でコミット値を隠しても更新時刻・回数・公開申請との相関からPrivate作業を推測され得る。固定時刻のダミー更新・paddingは運用と同期処理を複雑にする。WをPrivate repoにする。
 - 実ownerが独立に保管するcheckpoint/backupは補助防御。Artifact・Cache・公開コメントを永続台帳の正本にしない。両repoの管理者権限・保護Environment・実行runnerが同時に侵害された場合の完全な保護はない。
@@ -54,7 +54,7 @@ L・W・Project間で原子的な分散transactionを提供するものではな
 {"version":1,"epoch":"00000000000000000000000000000001","witness_head":"1111111111111111111111111111111111111111","ledger_head":"2222222222222222222222222222222222222222","planned_commit":"3333333333333333333333333333333333333333","operation":"started","origin_run_id":123,"action":"abort","not_before":"2026-01-01T00:00:00Z","expires_at":"2026-01-01T01:00:00Z"}
 ```
 
-許可operationは `started|previewed|succeeded|failed|abandoned|stale`、actionは `abort|finalize` のみ。epochは32桁、各head/commitは40桁の小文字16進数。元runとの対応、現在の実時刻、L/Wのexact状態が合わなければ拒否。L未更新の場合はabortのみ、Lが予定commitに到達した場合は検証済みfinalizeのみ。元run終了の確認は復旧承認のnot_beforeより厳密に前であることを求める。本人は実行後に一回限りの復旧Secretを除去する。W-only rollbackで同じpendingが蘇る残存リスクに対しても、abortはWだけを更新しL/Projectへの再実行権限を持たない。
+許可operationは `started|previewed|succeeded|failed|abandoned|stale`、actionは `abort|finalize` のみ。epochは32桁、各head/commitは40桁の小文字16進数。元runとの対応、現在の実時刻、L/Wのexact状態が合わなければ拒否。L未更新の場合はabortのみ、Lが予定commitに到達した場合は検証済みfinalizeのみ。元run終了の確認は復旧承認のnot_beforeより厳密に前であることを求める。本人は実行後に一回限りの復旧Secretを除去する。W-only rollbackで同じpendingが蘇る場合も、abort操作自体はWだけを更新しL/Projectへの再実行権限を持たない。R6の中止fenceが失われる別リスクと復旧後手順は下記を参照。
 
 ## 容量と失敗時の境界（R2）
 
@@ -67,7 +67,7 @@ Lの上限は既存通り空anchorを除く10,000 commit。Wも独立の有限�
 ## 保証・残存リスク
 
 - Lだけの正当な旧commitへのrollback、偽append、ref削除、同名repo再作成は独立W/固定identity検査により停止する。Wだけの不一致も停止する。各repoのnon-force writeと読み戻しで競合を検出するが、一方向のGitHub ref APIは別repo間のCAS transactionではない。
-- W-onlyでprepare→abortを記録しLが変わらない場合、その正当な過去W prefixへのrollbackや構造上正しい偽W-only recordを常に識別できるわけではない。未変更Lのreceipt/order fenceは残り、新しいL append/Project実行権限にはならない。Wの改変自体の完全検出を保証しない。
+- W-onlyでprepare→abortを記録しLが変わらない場合、その正当な過去W prefixへのrollbackや構造上正しい偽W-only recordを常に識別できるわけではない。未変更Lの既存receipt/order fenceは残るが、R6のW-only中止fenceまで巻戻ると、元の有効な承認が残っている場合にfresh runnerが旧要求を認識し得る。Wの改変自体の完全検出を保証しない。本人による独立checkpointと承認取消を併用する。
 - 両writer、両repoを操作できるowner、同一runnerが侵害されると、L/W間で整合する過去prefixへのrollbackをstateless runnerだけで識別できない。独立保管checkpointより後の両履歴の共謀巻戻しも対象外。現在のref観測間に一時的に削除・再作成し同一SHAへ戻った事象を常時観測できない。
 - tokenが一つ漏れるだけでも担当Private repoの内容閲覧・履歴破壊によるDoSは起こり得る。別repoへの横展開を防ぐ権限構成が必要。Public側へW/L SHA・実repo ID・epoch・operation・回復件数等を出さず、固定一般エラー文のみとする。
 - 管理者による許可された操作と事故や侵害の完全な自動判別は不可能。ownerが状態を見て停止・資格情報失効・独立記録照合・復旧を決定する。Private Rulesetで強制push/削除自体を禁止できる方式とは保証が異なる。
@@ -115,3 +115,16 @@ Free modeのworkerは平常処理・復旧の前に、L writer→W、W writer→
 `PYTHONPATH=. python tests/bench_project_request_witness.py` はL/W別々の実Git一時領域と合成REST応答を利用し、処理済み要求0・10・100・500・1000件で測る。idle/既存orphanはL 6回・W 6回、通常新規1件のclaim→直前再照合2回→terminalはL 70回・W 102回で履歴件数に依存しない。scope否定GET 6回/実行は別計上（テストによる回数確認）。idle/orphanのfetchは2回、新規1件は8回。Public受付・Project APIの呼出しはこのベンチマークの対象外。既存ruleset modeのベンチマークは変更しない。
 
 15分のidle巡回でL/W+scope合計約72 REST/時、毎回新規1件なら約712 REST/時の見積り。コメント集中時・未処理fresh最大3件なら単純上限534 REST/実行（公開受付・Project API・失敗処理は別で、Git fetchも別）。既存R7の履歴件数に対し線形REST消費しない特性は維持するが、Free方式は二重証跡と再照合の分だけ定数コストが増える。Git転送・ローカル検証時間は履歴件数とともに増加する。合成値は実GitHubの通信遅延・quota保証ではない。低頻度pilotを維持し、rate limit、queue、timeout等の失敗は正常反映扱いせず、既存catch-upまたはownerの復旧へ回す。
+
+
+### 追加レビュー R4〜R6
+
+**R4（承認期限）**：個別/standingとも、claim後のL/W最終照合・private item revision確認の後、executor直前に現在時刻を再確認する。信頼済みworkerからP3へ内部callbackを渡し、P3の各add/field writeの直前、APIのread/checkが完了した時点で再確認する。CLI・受付JSONからcallbackを指定することはできない。これ以降はローカルのmutation引数組立て・HTTP送信だけであり、読取retry・先行GETはない。ただしネットワーク遅延・サーバ側処理時刻まで原子的に制限するものではない。初回送信前の期限切れはProject書込0・failed、既に送信した更新があれば次の期限切れによりpartial/unknown・started holdを継続。全mutationが期限内に送信され、最後の応答・照合のみ遅れた場合は既存の正確なreadbackで結果を確定する。送信済みを巻き戻さない。mutation数0のpreview/unchangedは最終観測後にも期限を確認し、期限切れの観測を成功receiptにしない。
+
+**R5（復旧期限）**：通常の承認判定に加えて、Wのtree/commit object作成およびrepository identityのGET後、ref PATCHの実HTTP送信直前にも独立L/Wのexact head、固定main、承認期限を確認。送信前に条件が崩れればref不変・未参照objectだけが残り得る。既に送信したPATCHの応答が期限を越えて遅れた場合は既存のexact readbackで確定し、応答不明なら再試行しない。refのnon-force、同一runでの新規要求禁止、復旧でLを送信しない条件は従来どおり。
+
+**R6（abort後の再処理）**：W schema 2には公開受付comment IDをdomain-separated SHA-256で表した固定長fingerprintを追加。元ID、body、digest、Projectの情報はWに複製しない。公開IDは推測可能でありfingerprintは匿名化や秘匿を保証しない。これは拒否専用の記録であり、Lへのreceipt追加・承認・Project操作の根拠にしない。Wのprepareとabort/finalizeのfingerprintを一致確認し、Lが実際に更新済みならLのrecord IDとも突き合わせる。
+
+startedまたはstaleのprepareをabortした場合、同じcomment IDをfresh runner、定期巡回、個別/standingのいずれでも再claimしない。本文編集・再承認でもIDが同じなら拒否。Lに成功/失敗receiptを捏造しない。W-onlyの偽記録は拒否を招き得るがL/Projectを前進させない。terminal/abandonのabortは既存startedのholdとowner復旧経路を維持する。旧schema 1は未配備だったため移行なし・拒否。合成旧台帳があれば保管し、既存履歴の削除/再初期化で無理に有効化しない。
+
+再開時の具体的手順：本人はP9を停止したまま、W abort後のexact L/W head対を独立checkpointとして保管・pinする。中止した旧受付について個別承認をEnvironmentから除去し、standing対象なら旧受付commentを削除（またはstandingを無効化し、古い要求を対象から外すnot_beforeへ進める）して、同じ要求を再送できないことを確認する。W-only rollbackで中止fenceが消えるリスクに対してこの独立措置が必要。旧受付がまだ候補の間はscanは正常反映扱いにならないが、他の正当な要求まで不必要にブロックしない。再処理を改めて希望する場合は実状態を再確認し、新しいcomment IDで新しい期限付き承認を取得する。実運用の設定・承認更新は今回のPRの作業対象外。

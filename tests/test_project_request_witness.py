@@ -85,7 +85,7 @@ class WitnessTests(unittest.TestCase):
     def test_forged_prepare_never_advances_l_even_with_approval(self):
         pair = Pair()
         # W-only writer chooses a plausible prior run and arbitrary new SHA.
-        rec = p.WitnessRecord(1, EPOCH, 1, ANCHOR, ANCHOR, "d"*40, "started", 40, "prepare")
+        rec = p.WitnessRecord(1, EPOCH, 1, ANCHOR, ANCHOR, "d"*40, "started", 40, "prepare", request_key=p.request_key(1))
         pair.w.raw_append(rec.path, rec.encode())
         before = list(pair.l.writes)
         with self.assertRaises(core.LedgerError):
@@ -150,7 +150,7 @@ class WitnessTests(unittest.TestCase):
         for change in ({"epoch":"a"*32},{"sequence":2},{"ledger_id":9},{"ledger_anchor":"c"*40}):
             with self.subTest(change=change):
                 pair = Pair()
-                rec = replace(p.WitnessRecord(1,EPOCH,1,ANCHOR,ANCHOR,"d"*40,"started",40,"prepare"),**change)
+                rec = replace(p.WitnessRecord(1,EPOCH,1,ANCHOR,ANCHOR,"d"*40,"started",40,"prepare",request_key=p.request_key(1)),**change)
                 pair.w.raw_append(rec.path,rec.encode())
                 with self.assertRaises(core.LedgerError):
                     pair.fresh().pair(allow_pending=True)

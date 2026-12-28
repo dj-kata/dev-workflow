@@ -98,11 +98,18 @@ def _storage_size(repo):
     return total
 
 
+WITNESS_REPOSITORY = "dj-kata/project-request-witness"
+WITNESS_BRANCH = "project-request-witness"
+WITNESS_REMOTE = "https://github.com/" + WITNESS_REPOSITORY + ".git"
+WITNESS_REF = "refs/heads/" + WITNESS_BRANCH
+
+
 def _fetch(repo, env, remote, *, timeout=GIT_TIMEOUT):
-    require(remote == REMOTE, "LEDGER_FETCH_REMOTE_INVALID")
+    require(remote in (REMOTE, WITNESS_REMOTE), "LEDGER_FETCH_REMOTE_INVALID")
+    ref = REF if remote == REMOTE else WITNESS_REF
     args = ["git", "--git-dir=" + str(repo), "fetch", "--no-tags",
             "--no-recurse-submodules", "--no-auto-maintenance",
-            remote, REF + ":" + LOCAL_REF]
+            remote, ref + ":" + LOCAL_REF]
     proc = None
     deadline = time.monotonic() + timeout
     try:
@@ -135,7 +142,10 @@ def _fetch(repo, env, remote, *, timeout=GIT_TIMEOUT):
 class GitHistoryWorkspace:
     """One process-local bare repository; never save a cross-run cache."""
 
-    def __init__(self):
+    def __init__(self, *, repository=REPOSITORY, branch=REF.rsplit("/", 1)[-1]):
+        require((repository, branch) in ((REPOSITORY, REF.rsplit("/", 1)[-1]),
+                (WITNESS_REPOSITORY, WITNESS_BRANCH)), "LEDGER_FETCH_REMOTE_INVALID")
+        self.remote = "https://github.com/" + repository + ".git"
         self.directory = TemporaryDirectory(prefix="project-ledger-")
         self.home = Path(self.directory.name)
         self.repo = self.home / "ledger.git"
@@ -158,7 +168,7 @@ class GitHistoryWorkspace:
         # verified. The local update is deliberately non-force; rollback
         # cannot overwrite even this temporary reference. Each changed head
         # is still completely inspected, not accepted based on local data.
-        _fetch(self.repo, _environment(self.home, api._token), REMOTE)
+        _fetch(self.repo, _environment(self.home, api._token), self.remote)
         api._verify_repository()
         actual = _local(self.repo, self.env,
                         ["rev-parse", "--verify", LOCAL_REF + "^{commit}"])

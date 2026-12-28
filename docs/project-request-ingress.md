@@ -17,6 +17,8 @@
 
 ## 永続受付台帳の選定
 
+GitHub FreeでPrivate Rulesetを利用できない個人環境向けには、独立Private witnessを用いる別モードを[P11の設計・設定手順](project-request-free-witness.md)に記載する。以下の従来方式の`PROTECTED=true`は実際のRuleset保護がある場合にのみ適用する。Freeで値を偽って有効化しない。P9のその他の認可・隔離・未確定hold・順序保護は両方式で維持する。実設定と運転は別途の本人許可が必要。
+
 | 方式 | 評価 |
 |---|---|
 | 公開Issueへの返信コメント | 簡単だが消去/編集、同一owner/Appによる偽応答や履歴欠落、権限共有、個別Project成否の公開推測を防げない。正式台帳に不採用 |
@@ -49,6 +51,8 @@ R7ではfresh runnerの全履歴を固定private repo/branchからread-only Git 
 - 順序検証・既存ID/digest/metadataの確認は同じ検証済みheadで行い、通常のnon-force追記/CAS/readbackに失敗したら実行しない。誤ったstale receipt・target/時刻/apply modeの変更等も台帳再読取時に拒否する。確定済みの同一receiptは検証済みin-process snapshotで判別して公開コメントを毎回全ページ再取得しないが、これは再実行権限ではない。未知の新規claimは引き続き公開情報の直前再読取・head検証・CASを行う。
 
 ## 本人の設定（レビュー・正式許可後）
+
+以下のPrivate Rulesetの手順は従来`ruleset`モード用。FreeでのPrivate台帳準備・W・mode・残存リスクの本人承認は[P11専用設定案](project-request-free-witness.md#本人の設定案独立レビュー別の実施許可後のみ)を参照し、実設定未承認の段階ではどちらの経路も有効化しない。
 
 1. 必要であれば従来P4の認証と実Project schemaをP7で先に確認する。専用公開受付Issueを本人が作り、Openのままにし、通常の進捗IssueやPRと混用しない。Issue numberとREST GETの数値 `id` は公開情報のみ。
 2. GitHubでprivate repo `dj-kata/project-request-ledger` を空の状態で作る（README/license/gitignore自動初期化なし）。**連携Appにアクセス権を与えない。** 独立した空ディレクトリから次を実施する想定（今は実行しない）。

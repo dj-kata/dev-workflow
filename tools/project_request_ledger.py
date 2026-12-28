@@ -31,6 +31,24 @@ MAX_RECORD = 512
 MAX_ID = 2**63 - 1
 
 
+def ledger_mode(env):
+    """An unset mode preserves the existing protected-ledger requirement."""
+    mode = env.get("PROJECT_REQUEST_LEDGER_MODE") or "ruleset"
+    require(mode in ("ruleset", "free-private-witness"), "LEDGER_MODE_INVALID")
+    require(env.get("PROJECT_REQUEST_LEDGER_ISOLATED") == "true",
+            "LEDGER_PROTECTION_AND_ISOLATION_REQUIRED")
+    if mode == "ruleset":
+        require(env.get("PROJECT_REQUEST_LEDGER_PROTECTED") == "true",
+                "LEDGER_PROTECTION_AND_ISOLATION_REQUIRED")
+        require(not env.get("PROJECT_REQUEST_WITNESS_RECOVERY"),
+                "LEDGER_MODE_INVALID")
+    else:
+        require(env.get("PROJECT_REQUEST_LEDGER_FREE_RISK_ACCEPTED") == "true"
+                and env.get("PROJECT_REQUEST_LEDGER_PROTECTED") in (None, "", "false"),
+                "LEDGER_FREE_MODE_NOT_APPROVED")
+    return mode
+
+
 class LedgerError(Exception):
     """Only fixed generic codes, never an API payload or credentials."""
 
@@ -169,6 +187,8 @@ class Snapshot:
     blobs: dict = field(repr=False)
     started: dict = field(repr=False)
     terminal: dict = field(repr=False)
+    history: tuple = field(repr=False)
+    operations: dict = field(repr=False)
 
 
 def _same_request(a, b):
@@ -204,6 +224,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 class GitHubLedgerAPI:
     """Fixed GitHub REST Git-data operations, with a separate private-repo token."""
 
+    record_type = Record
+    repository = REPOSITORY
+    branch = BRANCH
+
     def __init__(self, token, repository_id, *, opener=None):
         require(isinstance(token, str) and token and not any(c.isspace() for c in token),
                 "LEDGER_TOKEN_MISSING_OR_INVALID")
@@ -219,7 +243,7 @@ class GitHubLedgerAPI:
         value, _ = self._raw_call("GET", "")
         try:
             require(_id(value["id"]) == self._repository_id
-                    and value["full_name"] == REPOSITORY
+                    and value["full_name"] == self.repository
                     and value["private"] is True and value["visibility"] == "private",
                     "LEDGER_REPOSITORY_IDENTITY_MISMATCH")
         except (KeyError, TypeError):
@@ -231,7 +255,7 @@ class GitHubLedgerAPI:
 
     def _raw_call(self, method, path, payload=None):
         request = urllib.request.Request(
-            API_BASE + path,
+            ("https://api.github.com/repos/" + self.repository) + path,
             data=None if payload is None else json.dumps(payload).encode(),
             headers={"Authorization": "Bearer " + self._token,
                      "Accept": "application/vnd.github+json",
@@ -254,9 +278,9 @@ class GitHubLedgerAPI:
             raise LedgerError("LEDGER_API_FAILED") from None
 
     def head(self):
-        value, _ = self._call("GET", "/git/ref/heads/" + BRANCH)
+        value, _ = self._call("GET", "/git/ref/heads/" + self.branch)
         try:
-            require(value["ref"] == REF and value["object"]["type"] == "commit")
+            require(value["ref"] == "refs/heads/" + self.branch and value["object"]["type"] == "commit")
             return _sha(value["object"]["sha"])
         except (KeyError, TypeError):
             raise LedgerError("LEDGER_REF_INVALID") from None
@@ -268,7 +292,7 @@ class GitHubLedgerAPI:
         except ImportError:
             from project_request_git import GitHistoryWorkspace
         if self._git_workspace is None:
-            self._git_workspace = GitHistoryWorkspace()
+            self._git_workspace = GitHistoryWorkspace(repository=self.repository, branch=self.branch)
         try:
             with self._git_workspace.reader(self, head) as reader:
                 yield reader
@@ -340,7 +364,7 @@ class GitHubLedgerAPI:
 
     def create_tree(self, base, path, raw):
         # Record-created paths and bytes only.
-        record = Record.decode(raw)
+        record = self.record_type.decode(raw)
         require(record.path == path)
         value, _ = self._call("POST", "/git/trees", {
             "base_tree": _sha(base),
@@ -357,11 +381,11 @@ class GitHubLedgerAPI:
         return _sha(value.get("sha"))
 
     def advance(self, commit):
-        value, _ = self._call("PATCH", "/git/refs/heads/" + BRANCH, {
+        value, _ = self._call("PATCH", "/git/refs/heads/" + self.branch, {
             "sha": _sha(commit), "force": False,
         })
         try:
-            require(value["ref"] == REF and value["object"]["type"] == "commit"
+            require(value["ref"] == "refs/heads/" + self.branch and value["object"]["type"] == "commit"
                     and value["object"]["sha"] == commit, "LEDGER_REF_READBACK_INVALID")
         except (KeyError, TypeError):
             raise LedgerError("LEDGER_REF_READBACK_INVALID") from None
@@ -380,6 +404,13 @@ class Ledger:
     @classmethod
     def from_env(cls, env=None):
         env = os.environ if env is None else env
+        mode = ledger_mode(env)
+        if mode == "free-private-witness":
+            try:
+                from .project_request_witness import WitnessLedger
+            except ImportError:
+                from project_request_witness import WitnessLedger
+            return WitnessLedger.from_env(env)
         require(env.get("PROJECT_REQUEST_LEDGER_PROTECTED") == "true"
                 and env.get("PROJECT_REQUEST_LEDGER_ISOLATED") == "true",
                 "LEDGER_PROTECTION_AND_ISOLATION_REQUIRED")
@@ -428,11 +459,13 @@ class Ledger:
             ancestry = {base}
             blobs, started, terminal = {}, {}, {}
             tree = origin.tree
+            history, operations = [base], {}
         else:
             ancestry = set(previous.ancestry)
             blobs, started, terminal = (dict(previous.blobs), dict(previous.started),
                                         dict(previous.terminal))
             tree = previous.tree
+            history, operations = list(previous.history), dict(previous.operations)
         require(len(ancestry) + len(commits) <= MAX_HISTORY + 1,
                 "LEDGER_HISTORY_LIMIT")
         if self.checkpoint is not None:
@@ -468,12 +501,15 @@ class Ledger:
                 _advance_orders(applied, fences, record)
             blobs[path] = blob
             ancestry.add(value.sha)
+            history.append(value.sha)
+            operations[value.sha] = (record.state, record.recovery_run_id or record.run_id)
             tree = value.tree
         # Check actual tip tree against *every* immutable historical record.
         # A changed/deleted file, hidden path, symlink or truncated tree fails.
         require(reader.tree(_sha(tree)) == blobs, "LEDGER_TREE_TAMPER")
         snapshot = Snapshot(head, tree, frozenset(ancestry), MappingProxyType(blobs),
-                            MappingProxyType(started), MappingProxyType(terminal))
+                            MappingProxyType(started), MappingProxyType(terminal), tuple(history),
+                            MappingProxyType(operations))
         self._verified = snapshot
         return snapshot
 
@@ -489,6 +525,9 @@ class Ledger:
         needed = 2 if record.state == "started" else 1
         require(len(snapshot.ancestry) - 1 + needed <= MAX_HISTORY,
                 "LEDGER_CAPACITY_INSUFFICIENT")
+        self._append_record(snapshot, record)
+
+    def _append_record(self, snapshot, record):
         tree = _sha(self.api.create_tree(snapshot.tree, record.path, record.encode()))
         commit = _sha(self.api.create_commit(snapshot.head, tree))
         # A different writer's child commit is not an ancestor of ours.

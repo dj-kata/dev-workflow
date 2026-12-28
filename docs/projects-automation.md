@@ -111,7 +111,16 @@ gh workflow run project-update.yml \
 
 - main・管理元の固定repository・承認された実行者のみ、初期無効、実行環境を固定、`permissions: contents: read`、公式Actionの固定SHA、checkoutの資格情報を残さない。外部PR/任意ref/公開コメントから実行しない。
 - 許可リポジトリは管理元とsdvx_helperの公開項目から限定開始。リポジトリ、Issue/PR種別、番号、操作・短文コード、公開revisionなどを検証。値をshellへ埋め込まない。
-- publicのrun-nameは固定、子CLIの標準出力・標準エラーは破棄、成功/失敗の汎用メッセージだけを返す。Private情報を含み得る件数、diff、ID、APIエラー詳細やトークンをログ、summary、artifactに出さない。詳細検査は本人のPrivate環境で行う。
+- publicのrun-nameは固定、子CLIの標準出力・標準エラーは破棄する。手動更新では固定の粗い失敗分類（下記）だけを追加し、巡回・P9受付の汎用メッセージは変更しない。Private情報を含み得る件数、diff、ID、APIエラー詳細やトークンをログ、summary、artifactに出さない。詳細検査は本人のPrivate環境で行う。
+- 手動更新の診断分類（実行結果はいずれも失敗）:
+  - `INPUT_OR_CONFIGURATION_INVALID`: 指定・構成を確認する。
+  - `PUBLIC_REVISION_RECHECK`: 公開Issue/PRのrevisionを再取得し、要求の妥当性を再判断する。
+  - `STATE_OR_UNCERTAIN_RECHECK`: 期待条件、競合、応答不明等。Private環境で現状態を再確認する。
+  - `API_OR_ACCESS_RECHECK`: API/アクセス等の失敗。権限・一時障害等を再確認する。
+  - `UNKNOWN_RECHECK` または汎用失敗: 実行基盤・状況が不明。再確認する。
+  APIから受け取った文字列で分類名を生成せず、子プロセスの固定終了番号の許可表を使う。
+  書込み試行後の失敗は理由にかかわらず `STATE_OR_UNCERTAIN_RECHECK` にまとめる。これとは事前の状態不整合も同じ分類とし、項目の有無、書込みが試行・反映されたか、どの段階まで進んだか、フィールド、値、ID、件数を表示しない。公開revision・API/アクセスの分類は書込み試行前の判定に限定する。
+  いずれも未適用を保証せず、同一runの再実行や盲目的再送を行わない。
 - 共通の固定concurrency group `project-automation`（管理元repo内で共通）、`queue: max` / `cancel-in-progress: false` で更新と巡回を直列化する。公式[concurrency](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency)・[上限](https://docs.github.com/en/actions/reference/limits)によると旧既定singleでは待ち行列1件を新要求で置換、maxでは最大100件のpendingを保持する。超過は新規要求が取消される。スケジュール/手動、同一・別項目、別導入先の要求も同じキューで共存する。FIFOは待ち始め順でありdispatch順を保証しない。手動・標準Workflowなど外部更新とのcompare-and-swapはない。
 - 定期整合性検査（P6）は独立のCLI/Workflow。初期は読取/dry-runのみ、本人が許可した後に限定修復を有効化。CompletedのIssue・Merged PR等の確実な完了情報だけを扱い、非完了Close・親全子完了・停滞・次の一手不足・登録漏れ候補・不明フィールドは検出・判断依頼にとどめる。Issue/PRのClose/Merge、アーカイブ/削除は行わない。公開環境でPrivateな検出詳細を出さない。
 

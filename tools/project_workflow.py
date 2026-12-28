@@ -14,6 +14,11 @@ import subprocess
 import sys
 from urllib import request as urllib_request
 
+try:
+    from .project_diagnostics import PUBLIC_UPDATE_DIAGNOSTICS
+except ImportError:  # Direct script entrypoint
+    from project_diagnostics import PUBLIC_UPDATE_DIAGNOSTICS
+
 REPO = "dj-kata/dev-workflow"
 OWNER = "dj-kata"
 REPO_ID = 1513457188
@@ -105,7 +110,8 @@ def build_command(mode, env, event):
     require(type(inputs) is dict)
     if mode == "update":
         require(not set(inputs) - UPDATE_KEYS)
-        cmd = [sys.executable, str(ROOT / "tools" / "project_update.py")]
+        cmd = [sys.executable, str(ROOT / "tools" / "project_update.py"),
+               "--workflow-diagnostic-exit"]
         repo = choose(inputs, "repository", ALLOWED_REPOS)
         number = inputs.get("number")
         require(type(number) is int or isinstance(number, str))
@@ -193,6 +199,14 @@ def run(mode, env=None, *, runner=subprocess.run, repository_verifier=verify_sch
             cmd, cwd=ROOT, env=child_env, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=600, check=False, shell=False,
         )
+        if mode == "update" and type(result.returncode) is int:
+            category = PUBLIC_UPDATE_DIAGNOSTICS.get(result.returncode)
+            if category is not None:
+                # Both streams remain discarded. The only extra output is
+                # one literal from the allowlist, not an API or CLI string.
+                print("Project automation failed: " + category +
+                      ". Recheck before retrying; no automatic retry.")
+                return 1
         require(result.returncode == 0)
     except Exception:
         # Never stringify an exception, HTTP body, arguments, field or event.

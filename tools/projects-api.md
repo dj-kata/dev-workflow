@@ -96,6 +96,31 @@ Private Projectの登録有無、差分値、ID、エラーレスポンス、本
 詳細な差分を確認する場合は信頼済み非公開の運用環境が必要。
 ライブラリの内部戻り値・例外コードを公開ログに展開しない。
 
+### 初回登録後に停止した場合（P7）
+
+空欄のStatusと、登録時点ですでにTodoになっているStatusはどちらも初期値として許容する。
+ただし最初の読み取り後に標準WorkflowがTodoを設定したり、公開Issue/PRのrevisionが
+登録によって変わったり、membershipが直ちに読み返せない場合は、現在の競合検出が停止する。
+合成試験でこれらを再現できるが、実際の失敗がそのいずれかであったと断定できない。
+公式文書では [項目追加時のStatus設定](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-built-in-automations)
+と [追加と更新は別API呼び出し](https://docs.github.com/en/issues/planning-and-tracking-with-projects/automating-your-project/using-the-api-to-manage-projects)
+が説明されている。[Issue status同期](https://docs.github.com/en/issues/tracking-your-work-with-issues/learning-about-issues/about-issue-statuses)
+が有効な場合の影響も本人の読取確認対象とする。同期・標準Workflowの実設定や実際の時系列は未確認。
+
+復旧は本人が信頼済みPrivate環境で項目の存在・更新前期待値と公開revisionを再取得する。
+存在が確認できる場合は登録済み項目として、必要に応じて手動での再確認・新しい要求とdry-runを
+行う。公開入力に載せてよいコードだけを使用し、非公開値・未知の手入力は公開せず手動対応に戻す。
+未確定書込みは再送せず、登録済みかどうかが不明な場合は停止する。項目を消してaddから
+やり直したり、失敗時に期待revisionを自動更新したりしない。
+
+修正案は、独立レビューと本人判断後に (1) 初回登録対象の競合する標準Workflowを調整する、
+または (2) 登録とフィールド更新を明示的な別段階とし、初期値が落ち着いたことを確認してから
+新しい承認済み要求で更新する。GitHub側のCASがない限界は残る。単なるsleepや新規登録後の
+revision/全管理値の照合省略、追加の無条件再試行は採用しない。本変更は失敗分類の改善に
+限り、競合判定そのものおよび既存のP9 worker/exit 5/台帳のuncertain処理は変えない。
+手動Actionsでは [固定診断分類](../docs/projects-automation.md) を用いるが、
+普通のCLIの既存終了番号・出力は維持する。公開分類だけでは実原因・実反映有無は確定できない。
+
 ## ローカル模擬確認
 
 ```bash

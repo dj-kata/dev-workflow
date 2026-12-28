@@ -17,17 +17,22 @@ import stat
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 try:
     from .project_request_ingress import (
         API, REPOSITORY, OWNER_ID, OWNER_LOGIN, REQUEST_PREFIX, APPROVAL_PREFIX,
         MAX_COMMENT_BYTES, MAX_PAGES, IngressConfig, IngressError,
         parse_request, parse_approval, _load_json, _time, _positive_id)
+    from .project_api import load_config
+    from .project_update import _desired, _expected
 except ImportError:
     from project_request_ingress import (
         API, REPOSITORY, OWNER_ID, OWNER_LOGIN, REQUEST_PREFIX, APPROVAL_PREFIX,
         MAX_COMMENT_BYTES, MAX_PAGES, IngressConfig, IngressError,
         parse_request, parse_approval, _load_json, _time, _positive_id)
+    from project_api import load_config
+    from project_update import _desired, _expected
 
 
 REPO_ID = 1513457188
@@ -556,18 +561,61 @@ def attempted_ids(state):
     return {x["id"] for x in state["attempted"]}
 
 
-def display_candidate(e):
+def display_candidate(e, ttl_seconds):
+    """Render the validated request using the existing worker's field plan.
+
+    A local view of the reviewed public config supplies option *names*, not
+    live Private Project option IDs. _desired/_expected only map codes to
+    options and template text; the same plan logic can therefore be shared
+    without a Project lookup or introducing a second event policy.
+    """
     q = e.request
-    # Only fields that the existing strict parser has validated and public
-    # references. Do not display arbitrary issue titles/bodies/comments.
-    return (f"request={e.comment_id} {q.repository}#{q.number} ({q.kind}) "
-            f"event={q.event} {'APPLY' if q.apply else 'DRY RUN'} "
-            f"authorization={e.authorization} agent={e.reported_agent or 'unknown'}\n"
-            f"  expected_revision={q.expected_revision} created={stamp(e.created_at)}\n"
-            f"  expected_status={q.expected_status} category={q.expected_category} "
-            f"action={q.expected_action} next_step={q.expected_next_step_code}\n"
-            f"  resolved_action={q.resolved_action or '(none)'} "
-            f"next_step_code={q.next_step_code or '(preserve)'} digest={e.digest}")
+    config = load_config()
+    schema = SimpleNamespace(fields={
+        key: SimpleNamespace(options=spec["options"])
+        for key, spec in config.fields.items() if "options" in spec
+    })
+    expected = _expected(config, schema, q)
+    # Ingress accepts existing items only (register=none, no category input).
+    # This is the same category argument that execute() uses in that path.
+    desired = _desired(config, schema, q, q.category)
+    operations = {
+        "working": "作業開始・進行中",
+        "review": "レビュー依頼",
+        "verification": "実機確認依頼",
+        "decision": "判断依頼",
+        "resume": "指摘後の作業再開",
+        "complete": "完了反映",
+    }
+    lines = [
+        f"{q.repository} #{q.number}（{'Issue' if q.kind == 'issue' else 'PR'}）",
+        f"  操作: {operations[q.event]} ({q.event})",
+        "  実行モード: " + ("実更新（APPLY）" if q.apply else "ドライラン（DRY RUN：Projectを書き換えない）"),
+        "  承認方式: 個別承認",
+        f"  報告元（自己申告）: {e.reported_agent or '不明・未申告'}",
+        "  期待値 → 更新予定（Private Projectの現在値ではありません）",
+    ]
+    for key in ("status", "category", "action", "next_step"):
+        before = expected[key]
+        if key not in desired:
+            after = "（維持）"
+        elif desired[key] is None:
+            after = "（空欄にする）"
+        else:
+            after = desired[key]
+        lines.append(f"    {config.fields[key]['name']}: {before if before is not None else '（空欄）'} → {after}")
+    resolved = q.resolved_action
+    if resolved is not None:
+        lines.append("  解消申告された本人の対応: " + schema.fields["action"].options[resolved])
+    lines.extend((
+        f"  要求ID (request={e.comment_id})",
+        f"  revision: {q.expected_revision}",
+        f"  digest: {e.digest}",
+        f"  要求作成: {stamp(e.created_at)}",
+        f"  要求期限: {stamp(e.created_at + timedelta(seconds=ttl_seconds))} (UTC)",
+        "  個別grantは承認後最長10分、要求期限まで。残り60秒以下は承認不可。",
+    ))
+    return "\n".join(lines)
 
 
 class Controller:
@@ -702,7 +750,7 @@ class Controller:
         for ident in first.conflicts:
             self.out(f"同一項目に複数の有効候補のため除外: request={ident}")
         for idx, e in enumerate(first.candidates, 1):
-            self.out(f"[{idx}] " + display_candidate(e))
+            self.out(f"[{idx}] " + display_candidate(e, first.context.config.ttl_seconds))
         if not first.candidates:
             self.out("承認可能な公開候補なし。Private状態は未確認です。")
             return "NO_CANDIDATE"
@@ -716,7 +764,7 @@ class Controller:
             if index >= len(first.candidates):
                 return "CANCELLED"
             chosen = first.candidates[index]
-            self.out("選択した候補:\n" + display_candidate(chosen))
+            self.out("選択した候補:\n" + display_candidate(chosen, first.context.config.ttl_seconds))
         self.out("レビュー指摘による作業再開は、レビュー合格・マージ承認を意味しません。")
         self.out("旧要求の状態・本人対応の解消を本人が確認し、期待条件が妥当と判断した場合のみ承認してください。")
         if not self.confirm(f"表示した request={chosen.comment_id} に個別grantを設定し、直接承認を1件投稿しますか？",

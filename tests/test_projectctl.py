@@ -152,6 +152,128 @@ class FakeGh:
         return deepcopy(value)
 
 
+class ApprovalPreviewTests(unittest.TestCase):
+    def parsed(self, fields, *, ident=101):
+        raw = request(ident)
+        raw["body"] = REQUEST_PREFIX + json.dumps(fields, separators=(",", ":"))
+        return ctl.parse_request(raw, ctl.IngressConfig(ctl.REPO_ID, INTAKE, IID), NOW)
+
+    def test_r4_all_ingress_event_plans_match_actual_executor_fake_mutations(self):
+        from tools.project_api import ProjectAPI, load_config
+        from tools.project_request_ingress import REQUEST_EVENTS
+        from tools.project_update import execute
+        from test_project_api import FakeGitHub, content
+
+        cfg = load_config()
+        # Entries: event, expected (status/category/action/next_step),
+        # optionally requested next step / resolved action, planned fields.
+        # An absent planned key must be "維持", not clear, even if expected blank.
+        cases = [
+            ("working", ("todo", "theme", "clear", "clear"), None, None,
+             {"status": "in_progress"}),
+            ("working", ("todo", "task", "clear", "clear"), "working", None,
+             {"status": "in_progress", "next_step": "working"}),
+            ("working", ("todo", "theme", "review", "review"), None, None,
+             {"status": "in_progress"}),
+            ("review", ("todo", "task", "clear", "working"), "review", None,
+             {"status": "in_progress", "action": "review", "next_step": "review"}),
+            ("verification", ("in_progress", "theme", "review", "review"),
+             "verification", "review",
+             {"status": "in_progress", "action": "verification", "next_step": "verification"}),
+            ("decision", ("todo", "clear", "decision", "decision"), "decision", None,
+             {"status": "in_progress", "action": "decision", "next_step": "decision"}),
+            ("resume", ("in_progress", "task", "review", "review"), "resume", "review",
+             {"status": "in_progress", "action": "clear", "next_step": "resume"}),
+            ("resume", ("in_progress", "theme", "review", "review"), None, "review",
+             {"status": "in_progress", "action": "clear"}),
+            ("resume", ("todo", "theme", "clear", "working"), None, None,
+             {"status": "in_progress"}),
+            ("complete", ("in_progress", "task", "review", "review"), None, "review",
+             {"status": "done", "action": "clear", "next_step": "clear"}),
+            ("complete", ("in_progress", "theme", "clear", "working"), "clear", None,
+             {"status": "done", "action": "clear", "next_step": "clear"}),
+            ("complete", ("done", "theme", "clear", "clear"), None, None,
+             {"status": "done", "action": "clear", "next_step": "clear"}),
+        ]
+        self.assertEqual(set(REQUEST_EVENTS), {case[0] for case in cases})
+        keys = ("status", "category", "action", "next_step")
+
+        def option_name(key, code):
+            if code == "clear":
+                return "（空欄）"
+            if key == "next_step":
+                return cfg.next_steps[code]
+            return cfg.fields[key]["options"][code]
+
+        def fake_value(key, code):
+            if code == "clear":
+                return None
+            return cfg.next_steps[code] if key == "next_step" else f"{key}_{code}"
+
+        for event, expectations, next_code, resolved, plan in cases:
+            for apply in (False, True):
+                with self.subTest(event=event, expectations=expectations,
+                                  next_code=next_code, resolved=resolved, apply=apply):
+                    before = dict(zip(keys, expectations))
+                    fields = dict(repository="dj-kata/sdvx_helper", number=7,
+                                  kind="issue", event=event, apply=apply,
+                                  expected_revision=REV, expected_status=before["status"],
+                                  expected_category=before["category"], expected_action=before["action"],
+                                  expected_next_step_code=before["next_step"])
+                    if next_code is not None:
+                        fields["next_step_code"] = next_code
+                    if resolved is not None:
+                        fields["resolved_action"] = resolved
+                    envelope = self.parsed(fields)
+                    preview = ctl.display_candidate(envelope, 86400)
+                    fake = FakeGitHub()
+                    fake.raw_content = content(
+                        state="CLOSED" if event == "complete" else "OPEN",
+                        reason="COMPLETED" if event == "complete" else None,
+                        revision=REV)
+                    fake.registered = True
+                    fake.values.update({k: fake_value(k, code) for k, code in before.items()})
+                    fake.values["target"] = "target_now"
+                    start = deepcopy(fake.values)
+
+                    for key in keys:
+                        if key not in plan:
+                            after = "（維持）"
+                        elif plan[key] == "clear":
+                            after = "（空欄にする）"
+                        else:
+                            after = option_name(key, plan[key])
+                        self.assertEqual(preview.splitlines()[6 + keys.index(key)].strip(),
+                                         f"{cfg.fields[key]['name']}: {option_name(key, before[key])} → {after}")
+
+                    result = execute(ProjectAPI(fake), envelope.request)
+                    planned_values = {k: fake_value(k, code) for k, code in plan.items()}
+                    changed = {k: v for k, v in planned_values.items() if start[k] != v}
+                    if apply:
+                        self.assertEqual(dict(fake.writes), changed)
+                        self.assertEqual(result.mutation_count, len(changed))
+                        self.assertEqual(fake.values, {**start, **planned_values})
+                    else:
+                        self.assertFalse(fake.writes)
+                        self.assertEqual(fake.values, start)
+                        self.assertIn("ドライラン（DRY RUN：Projectを書き換えない）", preview)
+
+    def test_r4_pr_labels_and_expiry_from_actual_ingress_ttl(self):
+        raw = request(kind="pr", reported_agent="codex", apply=False)
+        cfg = ctl.IngressConfig(ctl.REPO_ID, INTAKE, IID, ttl_seconds=1800)
+        e = ctl.parse_request(raw, cfg, NOW)
+        output = ctl.display_candidate(e, cfg.ttl_seconds)
+        for expected in (
+            f"{REPO} #51（PR）", "指摘後の作業再開", "報告元（自己申告）: codex",
+            "期待値 → 更新予定（Private Projectの現在値ではありません）",
+            "要求ID (request=101)", f"revision: {REV}", f"digest: {e.digest}",
+            f"要求期限: {ctl.stamp(e.created_at+timedelta(seconds=1800))}",
+            "残り60秒以下は承認不可", "ドライラン", "解消申告された本人の対応: レビュー",
+        ):
+            self.assertIn(expected, output)
+        self.assertNotIn("実更新（APPLY）", output)
+
+
 class OwnerControllerTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -216,6 +338,57 @@ class OwnerControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(ctl.Stop,"PENDING_GRANT_BLOCKS_APPROVAL"):
             self.run_cli("approve", store=ctl.StateStore(self.path))
         self.assertEqual(len(self.gh.write_log),2)
+
+    def test_r4_complete_preview_and_explicit_clear_then_approval(self):
+        # Review repro: even without next_step_code, completion clears guidance.
+        # Exercise the real owner interaction and unchanged approval path.
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                # Each case has an independent owner journal and fake server.
+                self.store = ctl.StateStore(self.path / str(explicit))
+                self.gh = FakeGh(self.clock)
+                self.gateway = ctl.Gateway(self.gh)
+                self.out.clear()
+                self.init()
+                self.gh.targets[51].update(state="closed", state_reason="completed")
+                raw = request(event="complete")
+                fields = json.loads(raw["body"][len(REQUEST_PREFIX):])
+                if explicit:
+                    fields["next_step_code"] = "clear"
+                else:
+                    fields.pop("next_step_code")
+                raw["body"] = REQUEST_PREFIX + json.dumps(fields, separators=(",", ":"))
+                self.gh.comments = [raw]
+                self.assertEqual(self.run_cli("approve", [""]), "CANCELLED")
+                self.assertFalse(self.gh.write_log)
+                self.out.clear()
+                self.assertEqual(self.approve(), "POSTED_PENDING")
+                self.assertEqual([x[0] for x in self.gh.write_log], ["grant", "post"])
+                self.assertIn(
+                    "次の一手: 変更内容と検証結果をレビューする → （空欄にする）",
+                    "\n".join(self.out))
+
+    def test_r4_untrusted_strings_never_appear_and_dry_run_is_manual(self):
+        self.init()
+        sentinel = "\x1b[2J arbitrary public text"
+        valid = request(apply=False)
+        valid["user"]["name"] = sentinel
+        self.gh.targets[51].update(title=sentinel, body=sentinel)
+        invalid = [request(ident=200+i, **{field: sentinel}) for i, field in enumerate((
+            "repository", "event", "reported_agent", "expected_action",
+            "expected_status", "expected_category", "expected_next_step_code",
+            "expected_revision", "next_step_code", "resolved_action"))]
+        invalid.append(request(ident=250, title=sentinel))
+        self.gh.comments = [valid, *invalid]
+        self.assertEqual(self.run_cli("approve", [""]), "CANCELLED")
+        self.assertEqual(self.gh.write_log, [])
+        output = "\n".join(self.out)
+        self.assertNotIn(sentinel, output)
+        self.assertIn("ドライラン（DRY RUN：Projectを書き換えない）", output)
+        self.assertIn("報告元（自己申告）: dot", output)
+        self.assertNotIn("request=200", output)
+        self.assertEqual(self.approve(), "POSTED_PENDING")
+        self.assertEqual([x[0] for x in self.gh.write_log], ["grant", "post"])
 
     def test_no_automatic_release_even_expired_and_status_read_only(self):
         self.init()

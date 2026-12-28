@@ -116,3 +116,8 @@ paths.json の配列の添字（0起算）で old-番号 の原本と導入先�
 ## Projects 自動化（開発中）
 
 [設計・認証設定・安全な起動手順](docs/projects-automation.md)。実Project検証・公開・各導入先への適用は承認後に行う。
+
+## P12 本人専用の個別承認CLI（レビュー候補）
+
+[独立配置・初期移行・永続保留・本人確認の手順](docs/projectctl-owner-approval.md) を参照。
+既存P9/P11の認可・workerは変更せず、本人によるreview承認後だけ試験する。AIに承認用資格情報を渡さない。

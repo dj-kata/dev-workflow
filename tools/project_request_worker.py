@@ -10,12 +10,14 @@ try:
     from .project_api import GraphQLClient, ProjectAPI, ProjectError, load_config
     from .project_update import execute, _timestamp
     from .project_request_ingress import IngressClient, IngressConfig, IngressError, REQUEST_EVENTS
-    from .project_request_ledger import Ledger, target_key, canonical_created_at
+    from .project_request_ledger import Ledger, target_key, canonical_created_at, ledger_mode
+    from .project_request_witness import Recovery, verify_writer_separation
 except ImportError:
     from project_api import GraphQLClient, ProjectAPI, ProjectError, load_config
     from project_update import execute, _timestamp
     from project_request_ingress import IngressClient, IngressConfig, IngressError, REQUEST_EVENTS
-    from project_request_ledger import Ledger, target_key, canonical_created_at
+    from project_request_ledger import Ledger, target_key, canonical_created_at, ledger_mode
+    from project_request_witness import Recovery, verify_writer_separation
 
 OWNER = "dj-kata"
 OWNER_ID = 61326119
@@ -303,6 +305,9 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
         replay = ledger.replay_status(envelope.comment_id, envelope.digest, **metadata)
         if replay == "REPLAY_TERMINAL":
             continue
+        if replay == "ABORTED_REQUEST":
+            failed = True
+            continue
         require(replay == "UNKNOWN")
         if fresh_attempts >= MAX_FRESH_ATTEMPTS:
             # Stop without claiming further requests. Fresh candidates
@@ -311,14 +316,18 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
         fresh_attempts += 1
         # Revalidation before claim and once more immediately before P3.
         # Claim is a durable private receipt, not a Project mutation.
-        def revalidate():
-            ingress.check_main_head(config.main_sha)
+        def check_authorization_window():
             if approval is None:
                 require(config.standing is not None and config.standing.allows(envelope, clock()))
-                return ingress.revalidate_request(envelope)
-            require(envelope.authorization == "individual" and config.individual is not None
-                    and config.individual.allows(approval, "approve", clock()))
-            return ingress.revalidate(envelope, approval)
+            else:
+                require(envelope.authorization == "individual" and config.individual is not None
+                        and config.individual.allows(approval, "approve", clock()))
+
+        def revalidate():
+            ingress.check_main_head(config.main_sha)
+            check_authorization_window()
+            return (ingress.revalidate_request(envelope) if approval is None
+                    else ingress.revalidate(envelope, approval))
 
         try:
             require(revalidate() == req)
@@ -327,6 +336,9 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
             continue
         outcome = ledger.claim(envelope.comment_id, envelope.digest, config.run_id, **metadata)
         if outcome == "REPLAY_TERMINAL":
+            continue
+        if outcome == "ABORTED_REQUEST":
+            failed = True
             continue
         if outcome == "STALE_ORDER":
             # The private ledger already recorded the rejection. Never
@@ -345,9 +357,23 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
                 # P3 registration, category mutation, or blind partial retry.
                 require(req.register == "none" and req.category is None
                         and not req.retry_partial and req.event in REQUEST_EVENTS)
+                verify_claim = getattr(ledger, "verify_claim", None)
+                if verify_claim is not None:
+                    verify_claim(envelope.comment_id, envelope.digest, config.run_id)
                 api = api_factory()
                 bound = revision_guard(api, req, envelope.created_at)
-                result = executor(api, bound)
+                if verify_claim is not None:
+                    verify_claim(envelope.comment_id, envelope.digest, config.run_id)
+                # L/W verification and P3's revision reads may straddle an
+                # authorization deadline. Recheck after the last paired read,
+                # then pass the same trusted guard into every P3 write boundary.
+                check_authorization_window()
+                result = executor(api, replace(bound, _before_mutation=check_authorization_window))
+                # A read-only observation is not a completed approval if
+                # its verification itself finished after expiry. Never
+                # retroactively reject a fully verified, already-sent write.
+                if result.mutation_count == 0:
+                    check_authorization_window()
                 if req.apply and result.status in {"UPDATED", "UNCHANGED"}:
                     state = "succeeded"
                 elif not req.apply and result.status in {"DRY_RUN_CHANGE", "UNCHANGED"}:
@@ -371,7 +397,8 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
 
 
 def main(*, env=None, output=print, ingress_factory=IngressClient,
-         ledger_factory=Ledger.from_env, api_factory=None):
+         ledger_factory=Ledger.from_env, api_factory=None,
+         clock=lambda: datetime.now(timezone.utc), separation_check=verify_writer_separation):
     env = os.environ if env is None else env
     ledger = None
     ok = False
@@ -387,15 +414,29 @@ def main(*, env=None, output=print, ingress_factory=IngressClient,
         # These two protected Environment secrets are separate; neither is
         # sent to the public-repo REST ingress. The ledger is private.
         secrets = (token, env.get("PROJECT_TOKEN", ""), env.get("PROJECT_REQUEST_LEDGER_TOKEN", ""))
+        mode = ledger_mode(env)
+        if mode == "free-private-witness":
+            secrets += (env.get("PROJECT_REQUEST_WITNESS_TOKEN", ""),)
         require(all(type(value) is str and bool(value.strip()) for value in secrets)
                 and len(set(secrets)) == len(secrets))
-        require(env.get("PROJECT_REQUEST_LEDGER_PROTECTED") == "true"
-                and env.get("PROJECT_REQUEST_LEDGER_ISOLATED") == "true")
+        if mode == "free-private-witness":
+            separation_check(env)
         ledger = ledger_factory(env)
         ingress = ingress_factory(token, IngressConfig(REPO_ID, cfg.issue_number, cfg.issue_id))
         if api_factory is None:
             api_factory = lambda: ProjectAPI(GraphQLClient.from_env())
-        require(process(ingress, ledger, api_factory, cfg))
+        recovery = env.get("PROJECT_REQUEST_WITNESS_RECOVERY")
+        if recovery:
+            # Exact independent Environment approval, manual wake only.
+            # This path can never scan requests or instantiate Project.
+            require(mode == "free-private-witness"
+                    and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch")
+            approval = Recovery.parse(recovery)
+            ingress.check_main_head(cfg.main_sha)
+            require(ledger.recover_pending(approval, ingress=ingress, run_id=cfg.run_id,
+                                           main_sha=cfg.main_sha, clock=clock))
+        else:
+            require(process(ingress, ledger, api_factory, cfg, clock=clock))
         ok = True
     except Exception:
         ok = False

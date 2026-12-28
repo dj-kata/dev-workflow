@@ -83,10 +83,12 @@ class FakeGit:
         self.writes.append(("commit", key))
         return key
 
-    def advance(self, key):
+    def advance(self, key, *, before_send=None):
         if self.interleave:
             hook, self.interleave = self.interleave, None
             hook()
+        if before_send is not None:
+            before_send()
         if self.fail_before_advance:
             self.fail_before_advance = False
             raise LedgerError("LEDGER_API_FAILED")

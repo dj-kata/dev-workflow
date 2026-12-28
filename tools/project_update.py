@@ -3,8 +3,9 @@
 import argparse
 import re
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import Callable
 
 try:
     from .project_api import GraphQLClient, ProjectAPI, ProjectError, load_config
@@ -40,6 +41,8 @@ class Request:
     register: str = "none"
     apply: bool = False
     retry_partial: bool = False
+    # Trusted in-process guard; never parsed from CLI or ingress JSON.
+    _before_mutation: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -326,6 +329,8 @@ def execute(api, request):
             if api.find(schema, content) is not None:
                 raise ProjectError("REGISTRATION_CHANGED", 4)
             api.require_fresh_registration(schema, content)
+            if request._before_mutation is not None:
+                request._before_mutation()
             attempted = True
             new_id = api.add(schema, content)
             mutations += 1
@@ -355,6 +360,8 @@ def execute(api, request):
             before = api.read_item(schema, registered)
             if before != item:
                 raise ProjectError("PROJECT_ITEM_CONFLICT", 4)
+            if request._before_mutation is not None:
+                request._before_mutation()
             attempted = True
             api.write_field(schema, item, key, changed[key])
             mutations += 1

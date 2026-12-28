@@ -62,6 +62,7 @@ class FakeGh:
         self.clock = clock
         self.main = SHA
         self.metadata = deepcopy(META)
+        self.recovery_present = False
         self.active = set()
         self.comments = [request()]
         self.write_log = []
@@ -112,6 +113,9 @@ class FakeGh:
         elif path == ctl.ENV_ROOT+"/secrets":
             rows = [] if self.metadata is None else [
                 dict(name=ctl.SECRET, created_at=self.metadata[0], updated_at=self.metadata[1])]
+            if self.recovery_present:
+                rows.append(dict(name="PROJECT_REQUEST_WITNESS_RECOVERY",
+                    created_at=META[0], updated_at=META[1]))
             result = dict(total_count=len(rows), secrets=rows)
         elif path == f"{ROOT}/issues/{INTAKE}":
             result = self.issue(INTAKE, id=IID, comments=len(self.comments))
@@ -479,6 +483,35 @@ with StateStore(Path(sys.argv[1])).lock() as store:
         self.assertIsNotNone(self.state()["pending"])
         self.assertEqual(len(self.gh.write_log),2)
 
+    def test_recovery_setting_never_mixes_with_approval(self):
+        self.init()
+        self.gh.recovery_present = True
+        with self.assertRaisesRegex(ctl.Stop,"RECOVERY_CONFIGURATION_PRESENT"):
+            self.run_cli("approve")
+        self.assertEqual(self.gh.write_log,[])
+        # Reappearance during confirmation is also refused before writing.
+        self.gh.recovery_present = False
+        def ask(_):
+            self.gh.recovery_present = True
+            return "APPROVE"
+        with self.assertRaisesRegex(ctl.Stop,"RECOVERY_CONFIGURATION_PRESENT"):
+            self.run_cli("approve",ask=ask)
+        self.assertEqual(self.gh.write_log,[])
+
+    def test_owner_approval_edited_expired_or_app_authored_not_candidate(self):
+        self.init()
+        req=self.gh.comments[0]
+        for changes in (
+                {"created_at":ctl.stamp(NOW-timedelta(days=2))},
+                {"updated_at":ctl.stamp(NOW+timedelta(seconds=2))},
+                {"performed_via_github_app":{"id":APP_ID,"slug":APP_SLUG}}):
+            with self.subTest(changes=changes):
+                other=approval(200,req)
+                other.update(changes)
+                self.gh.comments=[req,other]
+                self.assertEqual(self.run_cli("approve"),"NO_CANDIDATE")
+        self.assertEqual(self.gh.write_log,[])
+
     def test_cross_process_lock_and_corruption_fail_closed(self):
         self.init()
         cwd=Path(__file__).resolve().parents[1]
@@ -509,6 +542,22 @@ class GhTransportTests(unittest.TestCase):
         self.assertFalse(kwargs["shell"])
         self.assertEqual(set(kwargs["env"]).intersection({"GH_TOKEN","GITHUB_TOKEN","GH_DEBUG"}),set())
         self.assertEqual(kwargs["env"]["GH_CONFIG_DIR"],"/owner-auth")
+
+    def test_shortcut_contract_and_windows_parser(self):
+        import os
+        path=Path(__file__).resolve().parents[1]/"tools"/"projectctl-shortcut.ps1"
+        script=path.read_text(encoding="utf-8")
+        self.assertIn("--exec /usr/bin/python3 -E -s -B",script)
+        self.assertIn("projectctl.py",script)
+        self.assertIn("no overwrite",script)
+        self.assertNotIn("GH_TOKEN",script)
+        if os.name == "nt":
+            # Parse only; never instantiate COM or create a shortcut on CI.
+            command="$e=$null; $t=$null; [System.Management.Automation.Language.Parser]::ParseFile($env:P12_TEST_PS1,[ref]$t,[ref]$e) | Out-Null; if($e.Count -ne 0){exit 1}"
+            result=subprocess.run(["powershell.exe","-NoProfile","-NonInteractive",
+                                   "-Command",command],env=os.environ|{"P12_TEST_PS1":str(path)},
+                                  capture_output=True,check=False,timeout=20)
+            self.assertEqual(result.returncode,0,result.stderr.decode(errors="replace"))
 
     def test_no_retry_or_raw_error_on_post_failure(self):
         runner=Mock(return_value=subprocess.CompletedProcess([],1,b"SECRET_RESPONSE",b"SECRET_ERROR"))

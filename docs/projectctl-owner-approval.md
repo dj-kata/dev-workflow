@@ -21,7 +21,7 @@
 
 local journalはgrantのID/digest/期限、stage、公開承認ID、Secretメタデータ、解決したID/digest・本人申告の処置区分/時刻を保存する。秘密値・token・Private receiptは保存しない。状態は原子的な置換、fsyncで保全し、プロセス間の非blocking lockを全操作/対話中保持。クラッシュによるkernel lock解放とjournalの保留を別扱いにする。journal破損から勝手に新規初期化しない。上限に達した履歴を自動削除しない。旧IDの再承認を拒否する。
 
-**制約**：Environment Secretは値を再読取できない。メタデータは実値やCASの証明ではなく、同秒更新・別端末/別管理者の操作を完全には検出できない。単一owner・単一状態dir・排他的な承認設定管理を前提にする。Secretを人手や別CLIで同時変更しない。更新日時が変化しない、created_at変更などの曖昧な応答は保留。runが既にenvを取得した可能性があるので、投稿済みでも前要求の終端確認/本人処置前に上書きしない。定期wakeやrun追加の競合を完全に原子的に排除するものではない。public runのqueued/in_progress/waiting/requested/pendingを保守的に拒否するが最終照合とmutationの間の競合は既存workerの検証に委ねる。public runの成功・期限切れ・cancel単独では終端判定不可。不明なら本人が既存復旧手順でPrivate正本・実状態を確認する。旧grantの停止が必要なら既存手順のowner操作、CLIは自動削除/abandon/recoveryを行わない。
+**制約**：Environment Secretは値を再読取できない。メタデータは実値やCASの証明ではなく、同秒更新・別端末/別管理者の操作を完全には検出できない。単一owner・単一状態dir・排他的な承認設定管理を前提にする。Secretを人手や別CLIで同時変更しない。更新日時が変化しない、created_at変更などの曖昧な応答は保留。runが既にenvを取得した可能性があるので、投稿済みでも前要求の終端確認/本人処置前に上書きしない。定期wakeやrun追加の競合を完全に原子的に排除するものではない。public runのqueued/in_progress/waiting/requested/pendingを保守的に拒否するが最終照合とmutationの間の競合は既存workerの検証に委ねる。public runの成功・期限切れ・cancel単独では終端判定不可。不明なら本人が既存復旧手順でPrivate正本・実状態を確認する。旧grantの停止が必要なら既存手順のowner操作、CLIは自動削除/abandon/recoveryを行わない。復旧設定のSecretメタデータが存在する間も個別承認・保留解除を拒否し、ownerが既存復旧を完了・設定を片付けるまで停止する。
 
 初期移行：以前の手動grantが存在していても値は読めない。既存grantが終端確定または明示処置済みで、実行中/待機runがなく、他の有効なgrantがないことをownerが確認してからinitializeを明示実行する。既に設定されたgrantを読み戻したり、CLIで勝手に上書き・撤回しない。CLIの状態dirを失った場合にも同じ独立確認を必須とし、旧IDの処理済みを推測しない。別端末の状態コピーによる並行運用は禁止。
 
@@ -42,14 +42,21 @@ P10導入前の確認：ショートカット再起動時の保留画面また�
 ```sh
 # owner専用環境。REVIEWED_SHAは独立レビューで確認した完全SHA。
 # 公開repoのowner管理checkoutで実行。未レビューのブランチを指定しない。
+set -eu
 umask 077
-install -d -m 700 "$HOME/.local/lib/dev-workflow-p12"
-git archive "$REVIEWED_SHA" tools/projectctl.py tools/project_request_ingress.py \
-  tools/project_update.py tools/project_api.py tools/project_diagnostics.py tools/project_config.json \
-  | tar -x -C "$HOME/.local/lib/dev-workflow-p12"
+dest="$HOME/.local/lib/dev-workflow-p12"
+test ! -e "$dest" && test ! -L "$dest"
+test "$(git rev-parse --verify "$REVIEWED_SHA^{commit}")" = "$REVIEWED_SHA"
+install -d -m 700 "$HOME/.local/lib"
+stage=$(mktemp -d "$HOME/.local/lib/.p12-install.XXXXXX")
+git archive -o "$stage/reviewed.tar" "$REVIEWED_SHA" tools/projectctl.py tools/project_request_ingress.py \
+  tools/project_update.py tools/project_api.py tools/project_diagnostics.py tools/project_config.json
+tar -x -f "$stage/reviewed.tar" -C "$stage"
+rm "$stage/reviewed.tar"
+mv -T "$stage" "$dest"
 ```
 
-- owner独立のgh認証設定：`~/.config/dev-workflow-p12-gh`（0700）にowner自身が専用認証を用意。初回owner認証は別途自身で行う。GH_TOKEN/GITHUB_TOKENやAIの認証情報を渡さない。CLIは固定github.com・絶対パスのsystem gh・最小環境で呼び出す。既存Project用PAT・L/W writerは使わない。必要なGitHub権限は本人のpublic metadata/Issues read-write、Variables read、Actions run read、Environment Secret管理。Environment管理権限をSecret名単位に限定できるとは仮定しない。実権限確認まで有効化しない。 [gh secret set](https://cli.github.com/manual/gh_secret_set)、[Environment secrets API](https://docs.github.com/en/rest/actions/secrets#create-or-update-an-environment-secret)、[variables API](https://docs.github.com/en/rest/actions/variables)、[gh api](https://cli.github.com/manual/gh_api) 参照。grantはstdin（不変URL/Secret名）、承認はstdin JSON、shell=False。API応答・stderr・secretを公開ログに出さない。CLIはSecret APIのmetadataのみ参照、値は取得しない。
+- owner独立のgh認証設定：`~/.config/dev-workflow-p12-gh`（0700）にowner自身が専用認証を用意。初回owner認証は別途自身で行う（専用GH_CONFIG_DIRを指定したgh auth status / gh auth login。必要権限はレビュー後に本人が確認し、AIに資格情報を渡さない）。GH_TOKEN/GITHUB_TOKENやAIの認証情報を渡さない。CLIは固定github.com・絶対パスのsystem gh・最小環境で呼び出す。既存Project用PAT・L/W writerは使わない。必要なGitHub権限は本人のpublic metadata/Issues read-write、Variables read、Actions run read、Environment Secret管理。Environment管理権限をSecret名単位に限定できるとは仮定しない。実権限確認まで有効化しない。 [gh secret set](https://cli.github.com/manual/gh_secret_set)、[Environment secrets API](https://docs.github.com/en/rest/actions/secrets#create-or-update-an-environment-secret)、[variables API](https://docs.github.com/en/rest/actions/variables)、[gh api](https://cli.github.com/manual/gh_api) 参照。grantはstdin（不変URL/Secret名）、承認はstdin JSON、shell=False。API応答・stderr・secretを公開ログに出さない。CLIはSecret APIのmetadataのみ参照、値は取得しない。
 - 初回 `python3 -E -s -B "$HOME/.local/lib/dev-workflow-p12/tools/projectctl.py" initialize`。通常起動はactionなし（menu：未初期化ならinit明示確認、pendingならresolve選択と明示確認、readyならapprove候補表示）。`status` はlocal journalのみ、`resolve` は本人確認、`approve` は候補表示・明示承認。確認迂回オプションなし。対象ID/digestは画面に表示し、確認語は短い APPROVE / TERMINAL / HANDLED。通常はIDのコピー不要。secretやコメントを繰り返し投稿しない。
 - Windowsの本人アカウントでは、レビュー済み版 `tools/projectctl-shortcut.ps1` を自身の信頼済み場所から `-Distribution Ubuntu-24.04 -OwnerUser <隔離済みWSLユーザー>` を指定して実行すれば「P12 Project approval.lnk」をDesktopへ作る。既存ショートカットは上書きしない。通常のホーム配置 `/home/<OwnerUser>` が前提。別ホームならowner自身がリンクの引数を正しく設定する。Windowsショートカットはownerだけが押すこと。Windows native上から本番CLIを直接実行しない。Windows環境の合成試験はコア/lockを検証し、実ショートカット作成とWSL/ghログイン・権限は本人の実機pilotで別確認する。
 - 停止/rollback：新規承認を停止、未確定/既存grantをownerだけで確認・既存の復旧作業へ。AIからSecret/台帳を操作しない。CLI撤去時も管理journalを保持し、処理済み/不明の証拠を失わない。P9の既存手動経路を維持。P10結果照会、P13 standing管理、P14完了イベント、P15展開には着手しない。

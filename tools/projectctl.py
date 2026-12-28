@@ -368,6 +368,11 @@ class Gateway:
     def secret_metadata(self):
         # List returns metadata only. A 404/auth error is NOT proof of absence.
         data = named_pages(self.gh, ENV_ROOT + "/secrets", "secrets")
+        # Never start a new individual grant while a separately authorized
+        # recovery setting is present. Its value cannot be read; owner must
+        # finish/clear the recovery path via the existing procedure.
+        require("PROJECT_REQUEST_WITNESS_RECOVERY" not in data,
+                "RECOVERY_CONFIGURATION_PRESENT")
         if SECRET not in data:
             return None
         v = data[SECRET]
@@ -740,7 +745,7 @@ class Controller:
         # run or changed metadata must not cause a grant overwrite.
         require(self.g.secret_metadata() == state["baseline"], "SECRET_METADATA_CHANGED")
         self.g.idle()
-        require(self.clock() < expiry, "APPROVAL_EXPIRED_BEFORE_GRANT")
+        require(self.clock() + timedelta(seconds=60) < expiry, "APPROVAL_EXPIRED_BEFORE_GRANT")
         self.g.set_grant(grant)
         after = self.g.secret_metadata()
         # Metadata is NOT a readback of the secret value or a CAS. With

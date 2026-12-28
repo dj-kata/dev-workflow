@@ -35,6 +35,10 @@ def parsed(c):
     return parse_request(c,IngressConfig(ctl.REPO_ID,INTAKE,IID),NOW)
 
 
+def binding(c=None):
+    return rd.receipt_binding(parsed(c or request(apply=False)))
+
+
 def metadata(e):
     q=e.request
     return dict(target_key=l.target_key(q.repository,q.kind,q.number),
@@ -219,7 +223,7 @@ class Verification(unittest.TestCase):
     def test_wait_reobserves_valid_pending_prepare_without_positive_inference(self):
         p,e,f=self.setup_book(None)
         prepare=rd.result(hold="witness_pending",diagnostic="P10_WITNESS_PREPARE")
-        settled=rd.result(receipt="previewed",identity="exact",hold="none",run_id=40,apply=False,
+        settled=rd.result(binding=binding(),receipt="previewed",identity="exact",hold="none",run_id=40,apply=False,
                           diagnostic="P10_RECEIPT_OBSERVED")
         ticks=[0.]
         def sleep(secs):ticks[0]+=secs
@@ -341,7 +345,7 @@ class HistoricAndUX(unittest.TestCase):
             s=self.phase(stage)
             c,e,status,aid,history=cl.historical_public(self.gateway,s["pending"],s["intake"],self.clock)
             self.assertEqual(status,"verified" if stage=="posted" else "found")
-            answer=rd.result(receipt="previewed",identity="exact",hold="none",project="match",
+            answer=rd.result(binding=binding(),receipt="previewed",identity="exact",hold="none",project="match",
                              run_id=40,apply=False,diagnostic="P10_RECEIPT_OBSERVED")
             eligible=cl.print_result(self.out.append,s,(answer,status,aid,"success","not_observed","match","verified"),self.clock)
             self.assertEqual(eligible,stage=="posted")
@@ -357,7 +361,7 @@ class HistoricAndUX(unittest.TestCase):
 
     def test_child_no_private_credential_or_process_env_and_typed_output(self):
         state=self.phase("secret_written")
-        response=rd.result(receipt="previewed",identity="exact",hold="none",
+        response=rd.result(binding=binding(),receipt="previewed",identity="exact",hold="none",
                            project="match",run_id=40,apply=False,diagnostic="P10_RECEIPT_OBSERVED")
         runner=Mock(return_value=SimpleNamespace(returncode=0,stdout=json.dumps(response).encode()))
         client=cl.ResultClient(Path("/reviewed/helper"),Path("/owner"),runner=runner)
@@ -373,7 +377,7 @@ class HistoricAndUX(unittest.TestCase):
 
     def test_result_read_only_stage_resume_and_expiration_display(self):
         state=self.phase("secret_written")
-        ans=rd.result(receipt="previewed",identity="exact",hold="none",project="match",
+        ans=rd.result(binding=binding(),receipt="previewed",identity="exact",hold="none",project="match",
                       run_id=40,apply=False,diagnostic="P10_RECEIPT_OBSERVED")
         mock=Mock()
         mock.inquire.return_value=(ans,"found",222,"success","not_observed","match","verified")
@@ -391,7 +395,7 @@ class HistoricAndUX(unittest.TestCase):
     def test_menu_after_approve_waits_then_requires_terminal(self):
         self.gh.comments=[request(apply=False)]
         mock=Mock()
-        answer=rd.result(receipt="previewed",identity="exact",hold="none",project="match",
+        answer=rd.result(binding=binding(),receipt="previewed",identity="exact",hold="none",project="match",
                          run_id=40,apply=False,diagnostic="P10_RECEIPT_OBSERVED")
         mock.inquire.return_value=(answer,"verified",1001,"success","not_observed","match","verified")
         iterable=iter(["INITIALIZE","APPROVE","TERMINAL"])
@@ -408,7 +412,7 @@ class HistoricAndUX(unittest.TestCase):
     def test_normal_result_command_never_resolves_even_if_eligible(self):
         state=self.phase("posted")
         mock=Mock()
-        ans=rd.result(receipt="previewed",identity="exact",hold="none",project="match",
+        ans=rd.result(binding=binding(),receipt="previewed",identity="exact",hold="none",project="match",
                        run_id=40,apply=False,diagnostic="P10_RECEIPT_OBSERVED")
         mock.inquire.return_value=(ans,"verified",222,"success","not_observed","match","verified")
         c=ctl.Controller(self.gateway,self.store,result_client=mock,clock=self.clock,
@@ -427,7 +431,7 @@ class HistoricAndUX(unittest.TestCase):
         with self.assertRaises(ctl.Stop):ctl0.run("approve")
         with self.store.lock():pending=self.store.load()
         self.assertEqual(pending["pending"]["stage"],"secret_written")
-        ans=rd.result(receipt="previewed",identity="exact",hold="none",project="match",
+        ans=rd.result(binding=binding(),receipt="previewed",identity="exact",hold="none",project="match",
                       run_id=40,apply=False,diagnostic="P10_RECEIPT_OBSERVED")
         child=Mock(return_value=SimpleNamespace(returncode=0,stdout=json.dumps(ans).encode()))
         client=cl.ResultClient(Path("/reviewed/helper"),Path("/owner"),runner=child)
@@ -453,7 +457,7 @@ class HistoricAndUX(unittest.TestCase):
 
     def test_terminal_recheck_changed_evidence_preserves_pending(self):
         state=self.phase("posted")
-        ans=rd.result(receipt="previewed",identity="exact",hold="none",project="match",
+        ans=rd.result(binding=binding(),receipt="previewed",identity="exact",hold="none",project="match",
                   run_id=40,apply=False,diagnostic="P10_RECEIPT_OBSERVED")
         good=(ans,"verified",222,"success","not_observed","match","verified")
         bad=(rd.result(),"verified",222,"success","not_observed","match","verified")
@@ -465,8 +469,83 @@ class HistoricAndUX(unittest.TestCase):
         with self.store.lock():self.assertEqual(self.store.load(),state)
         self.assertEqual(self.gh.write_log,[])
 
+    def test_terminal_before_after_exact_evidence_not_just_eligible(self):
+        for change,fields in (
+            ("mode_receipt_run_project",dict(receipt="succeeded",apply=True,run_id=52,project="not_configured")),
+            ("run",dict(run_id=52)),("recovery",dict(recovery_run_id=52)),
+            ("project_capability",dict(project="not_configured")),
+            ("project_mismatch",dict(project="mismatch")),
+            ("global_hold",dict(hold="orphan")),
+            ("request_id",dict(binding={**binding(),"request_id":999})),
+            ("digest",dict(binding={**binding(),"digest":D2})),
+            ("target",dict(binding={**binding(),"number":52})),
+            ("revision",dict(binding={**binding(),"revision":ctl.stamp(NOW-timedelta(hours=1))})),
+            ("identity",dict(identity="digest_only",binding=None,project="not_evaluated")),
+        ):
+            with self.subTest(change=change):
+                state=self.phase("posted")
+                base=rd.result(binding=binding(),receipt="previewed",identity="exact",hold="none",project="match",
+                    run_id=40,apply=False,diagnostic="P10_RECEIPT_OBSERVED")
+                good=(base,"verified",222,"success","not_observed","match","verified")
+                bad=({**base,**fields},*good[1:])
+                mock=Mock();mock.inquire.side_effect=[good,bad]
+                c=ctl.Controller(self.gateway,self.store,result_client=mock,clock=self.clock,
+                                 ask=lambda _: "TERMINAL",output=self.out.append)
+                with self.assertRaisesRegex(ctl.Stop,"P10_RESOLUTION_RECHECK"):c.run("menu")
+                with self.store.lock():self.assertEqual(self.store.load(),state)
+        self.assertEqual(self.gh.write_log,[])
+
+    def test_terminal_approval_metadata_hold_change_and_observation_time(self):
+        for index,value in ((1,"ambiguous"),(2,333),(3,"failure"),(4,"active"),(5,"different"),(6,"mismatch")):
+            s=self.phase("posted")
+            a=rd.result(binding=binding(),receipt="previewed",identity="exact",hold="none",project="match",
+                        run_id=40,apply=False,diagnostic="P10_RECEIPT_OBSERVED")
+            good=(a,"verified",222,"success","not_observed","match","verified")
+            bad=list(good);bad[index]=value
+            mock=Mock();mock.inquire.side_effect=[good,tuple(bad)]
+            c=ctl.Controller(self.gateway,self.store,result_client=mock,clock=self.clock,ask=lambda _: "TERMINAL",output=self.out.append)
+            with self.assertRaisesRegex(ctl.Stop,"P10_RESOLUTION_RECHECK"):c.run("menu")
+            with self.store.lock():self.assertEqual(self.store.load(),s)
+        s=self.phase("posted")
+        good=(a,"verified",222,"success","not_observed","match","verified")
+        # observation time (and unrelated L/W head, absent from response) is not a stable binding
+        later=({**a,"observed_at":ctl.stamp(NOW+timedelta(seconds=10))},*good[1:])
+        mock=Mock();mock.inquire.side_effect=[good,later]
+        c=ctl.Controller(self.gateway,self.store,result_client=mock,clock=self.clock,ask=lambda _: "TERMINAL",output=self.out.append)
+        self.assertEqual(c.run("menu"),"RESOLVED")
+        self.assertEqual(self.gh.write_log,[])
+
+    def test_child_wrong_binding_refused_and_manual_resolve_preserved(self):
+        state=self.phase("posted")
+        ans=rd.result(binding={**binding(),"number":52},receipt="previewed",identity="exact",hold="none",
+                      project="match",run_id=40,apply=False,diagnostic="P10_RECEIPT_OBSERVED")
+        wrong_mode={**ans,"binding":binding(),"receipt":"succeeded","apply":True}
+        for result in (ans,wrong_mode):
+            child=Mock(return_value=SimpleNamespace(returncode=0,stdout=json.dumps(result).encode()))
+            client=cl.ResultClient(Path("/reviewed/helper"),Path("/owner"),runner=child)
+            evidence=client.inquire(self.gateway,state,wait=False,clock=self.clock)
+            self.assertEqual(evidence[0]["receipt"],"unverified")
+        seq=iter(("1","TERMINAL"))
+        c=ctl.Controller(self.gateway,self.store,result_client=client,clock=self.clock,ask=lambda _:next(seq),output=self.out.append)
+        self.assertEqual(c.run("resolve"),"RESOLVED")
+        self.assertEqual(child.call_count,1)
+
+    def test_unrelated_validated_ledger_advance_does_not_change_terminal_key(self):
+        s=self.phase("posted")
+        e=parsed(request(apply=False))
+        p=Pair();p.book.claim(e.comment_id,e.digest,40,**metadata(e))
+        p.book.finish(e.comment_id,e.digest,40,"previewed")
+        f=MemoryFloor(p)
+        before=rd.observe(p.fresh(),f,e.comment_id,e.digest,e)
+        p.book.claim(987,D1,52,**{**metadata(e),"target_key":l.target_key(ctl.REPOSITORY,"issue",52),"apply":True})
+        p.book.finish(987,D1,52,"succeeded")
+        after=rd.observe(p.fresh(),f,e.comment_id,e.digest,e)
+        wrap=lambda r:(r,"verified",222,"success","not_observed","match","verified")
+        self.assertIsNotNone(cl.terminal_evidence_key(s,wrap(before)))
+        self.assertEqual(cl.terminal_evidence_key(s,wrap(before)),cl.terminal_evidence_key(s,wrap(after)))
+
     def test_typed_result_rejects_inconsistent_terminal_or_arbitrary_text(self):
-        valid=rd.result(receipt="previewed",identity="exact",hold="none",project="match",run_id=40,
+        valid=rd.result(binding=binding(),receipt="previewed",identity="exact",hold="none",project="match",run_id=40,
                         apply=False,diagnostic="P10_RECEIPT_OBSERVED")
         cl.validate_result(valid)
         for change in ({"apply":True},{"hold":"witness_pending"},{"identity":"negative_only"},

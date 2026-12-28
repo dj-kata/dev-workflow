@@ -5,7 +5,7 @@ stay in this process. The existing P11 validators remain authoritative.
 """
 from __future__ import annotations
 
-import getpass
+import io
 import hashlib
 import json
 import os
@@ -21,7 +21,6 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-import warnings
 
 try:
     from . import project_api as pa
@@ -193,6 +192,38 @@ class Floor:
             self.value=new
 
 
+def read_owner_tty(slot):
+    """Use the controlling terminal only; no fallback to the IPC streams."""
+    import termios
+    try:
+        fd=os.open("/dev/tty",os.O_RDWR|os.O_NOCTTY)
+    except OSError:
+        raise ReaderError("P10_OWNER_TTY_REQUIRED") from None
+    try:
+        require(os.isatty(fd),"P10_OWNER_TTY_REQUIRED")
+        old=termios.tcgetattr(fd)
+        quiet=old[:]
+        quiet[3]=(quiet[3] | termios.ICANON | termios.ISIG) & ~(termios.ECHO | termios.ECHONL)
+        # FileIO can operate on a character device without seeking; the
+        # ordinary buffered open("r+") requires a seekable stream.
+        with io.TextIOWrapper(io.FileIO(fd,"r+",closefd=False),encoding="utf-8") as tty:
+            try:
+                termios.tcsetattr(fd,termios.TCSAFLUSH,quiet)
+                tty.write(f"P10 {slot} 読取専用PAT（保存しません）: ")
+                tty.flush()
+                line=tty.readline(4097)
+                require(line.endswith("\n"),"P10_CREDENTIAL_INPUT_INCOMPLETE")
+            finally:
+                termios.tcsetattr(fd,termios.TCSAFLUSH,old)
+                tty.write("\n")
+                tty.flush()
+        return line[:-1]
+    except (OSError,UnicodeError,EOFError):
+        raise ReaderError("P10_CREDENTIAL_INPUT_STOPPED") from None
+    finally:
+        os.close(fd)
+
+
 def read_credential(config, slot, *, home):
     require(slot in ("ledger","witness","project"))
     if config.provider=="secret-service":
@@ -233,11 +264,7 @@ def read_credential(config, slot, *, home):
     else:
         # Only the child owner helper can access its controlling TTY.
         # Never put the credential in the request or response pipe.
-        with open("/dev/tty","r+",encoding="utf-8") as tty:
-            require(tty.isatty(),"P10_OWNER_TTY_REQUIRED")
-            with warnings.catch_warnings():
-                warnings.simplefilter("error",getpass.GetPassWarning)
-                value=getpass.getpass(f"P10 {slot} 読取専用PAT（保存しません）: ",stream=tty)
+        value=read_owner_tty(slot)
     require(type(value) is str and 0<len(value)<=4096 and not any(c.isspace() for c in value),
             "P10_CREDENTIAL_INVALID")
     if slot in ("ledger","witness"):
@@ -344,9 +371,15 @@ def project_current(api, pinned_id, env, record):
         return "unavailable"
 
 
-def result(*,receipt="unverified",identity="none",hold="unavailable",project="not_evaluated",
+def receipt_binding(env):
+    q=env.request
+    return dict(request_id=env.comment_id,digest=env.digest,repository=q.repository,
+                kind=q.kind,number=q.number,revision=q.expected_revision)
+
+
+def result(*,binding=None,receipt="unverified",identity="none",hold="unavailable",project="not_evaluated",
            run_id=None,recovery_run_id=None,apply=None,diagnostic="P10_LOOKUP_UNAVAILABLE"):
-    return dict(receipt=receipt,identity=identity,hold=hold,project=project,run_id=run_id,
+    return dict(binding=binding,receipt=receipt,identity=identity,hold=hold,project=project,run_id=run_id,
                 recovery_run_id=recovery_run_id,apply=apply,diagnostic=diagnostic,
                 observed_at=timestamp(now()))
 
@@ -385,7 +418,8 @@ def observe(book, floor, ident, digest, env, *, project=None,pinned_project=None
             final_l, final_w=book.pair(allow_pending=True)
             if (final_l.head!=ls.head or final_w.head!=ws.head or final_w.pending is not None):
                 return result(hold="inconsistent",diagnostic="P10_LEDGER_INCONSISTENT")
-        return result(receipt=record.state,identity=identity,hold=hold,project=project_state,
+        return result(binding=receipt_binding(env) if identity=="exact" else None,
+                      receipt=record.state,identity=identity,hold=hold,project=project_state,
                       run_id=record.run_id,recovery_run_id=record.recovery_run_id,apply=record.apply,
                       diagnostic="P10_RECEIPT_OBSERVED")
     except ReaderError as exc:
@@ -482,7 +516,12 @@ def main():
                     pt=read_credential(config,"project",home=home)
                     require(pt!=lt and pt!=wt,"P10_TOKEN_SEPARATION_REQUIRED")
                     project=pa.ProjectAPI(ReadProjectClient(pt))
-                except Exception:
+                except Exception as exc:
+                    # An interrupted interactive entry stops the entire
+                    # helper, rather than reading private state afterwards.
+                    if config.provider=="prompt" and isinstance(exc,ReaderError) and str(exc) in (
+                            "P10_OWNER_TTY_REQUIRED","P10_CREDENTIAL_INPUT_STOPPED","P10_CREDENTIAL_INPUT_INCOMPLETE"):
+                        raise
                     # Optional read scope cannot obscure a verified Ledger
                     # observation. A missing/invalid token is not read auth.
                     project=None

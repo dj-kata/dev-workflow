@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from contextlib import contextmanager
 from pathlib import Path
 from datetime import timedelta, timezone
 import subprocess
@@ -14,12 +16,12 @@ import subprocess
 try:
     from . import project_result_reader as reader
     from .project_request_ingress import (API, REPOSITORY, OWNER_ID, OWNER_LOGIN,
-        APPROVAL_PREFIX, MAX_COMMENT_BYTES, IngressConfig, _positive_id, _time,
+        APPROVAL_PREFIX, MAX_COMMENT_BYTES, IngressConfig, IngressError, _positive_id, _time,
         parse_approval, _load_json)
 except ImportError:
     import project_result_reader as reader
     from project_request_ingress import (API, REPOSITORY, OWNER_ID, OWNER_LOGIN,
-        APPROVAL_PREFIX, MAX_COMMENT_BYTES, IngressConfig, _positive_id, _time,
+        APPROVAL_PREFIX, MAX_COMMENT_BYTES, IngressConfig, IngressError, _positive_id, _time,
         parse_approval, _load_json)
 
 ROOT="repos/"+REPOSITORY
@@ -155,12 +157,23 @@ def run_observation(g,run_id):
 
 
 def validate_result(value):
-    expected={"receipt","identity","hold","project","run_id","recovery_run_id","apply","diagnostic","observed_at"}
+    expected={"binding","receipt","identity","hold","project","run_id","recovery_run_id","apply","diagnostic","observed_at"}
     if (type(value) is not dict or set(value)!=expected or value["receipt"] not in RECEIPTS
             or value["identity"] not in IDENTITY or value["hold"] not in HOLDS
             or value["project"] not in PROJECT or value["diagnostic"] not in DIAGNOSTICS
             or any(value[k] is not None and not _positive_id(value[k]) for k in ("run_id","recovery_run_id"))
             or value["apply"] is not None and type(value["apply"]) is not bool):
+        raise ValueError("P10_BAD_RESULT")
+    binding=value["binding"]
+    if value["identity"]=="exact":
+        if (type(binding) is not dict or set(binding)!={"request_id","digest","repository","kind","number","revision"}
+                or not _positive_id(binding["request_id"]) or not _positive_id(binding["number"])
+                or binding["kind"] not in ("issue","pr")
+                or binding["repository"] not in ("dj-kata/dev-workflow","dj-kata/sdvx_helper")
+                or not isinstance(binding["digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",binding["digest"])):
+            raise ValueError("P10_BAD_RESULT")
+        _time(binding["revision"])
+    elif binding is not None:
         raise ValueError("P10_BAD_RESULT")
     _time(value["observed_at"])
     if value["receipt"] in ("succeeded","previewed","failed","stale","abandoned","started"):
@@ -173,6 +186,35 @@ def validate_result(value):
                                       or value["receipt"] not in ("succeeded","previewed")):
         raise ValueError("P10_BAD_RESULT")
     return value
+
+
+@contextmanager
+def preserve_controlling_tty():
+    """Restore owner terminal even if the isolated helper is killed/timeout.
+
+    The child normally restores its own modes. Its process timeout can bypass
+    finally (SIGKILL), so retain only terminal attributes, never input bytes.
+    """
+    fd=None
+    old=None
+    if os.name=="posix":
+        import termios
+        try:
+            fd=os.open("/dev/tty",os.O_RDWR|os.O_NOCTTY)
+            if os.isatty(fd):
+                old=termios.tcgetattr(fd)
+        except OSError:
+            pass
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                if old is not None and termios.tcgetattr(fd)!=old:
+                    termios.tcsetattr(fd,termios.TCSAFLUSH,old)
+            finally:
+                os.close(fd)
+
 
 
 class ResultClient:
@@ -204,12 +246,16 @@ class ResultClient:
             # Separate process receives only typed public request metadata.
             # No P12 auth context or tokens are inherited. The helper handles
             # bounded polling and read-only private Git verification internally.
-            reply=self.runner(["/usr/bin/python3","-E","-s","-B",str(self.helper)],
-                 input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                 timeout=180,env=safe_env,cwd=str(self.home),check=False,shell=False)
+            with preserve_controlling_tty():
+                reply=self.runner(["/usr/bin/python3","-E","-s","-B",str(self.helper)],
+                     input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                     timeout=180,env=safe_env,cwd=str(self.home),check=False,shell=False)
             if reply.returncode!=0 or len(reply.stdout)>reader.LIMIT:
                 raise ValueError("P10_HELPER_FAILED")
             answer=validate_result(_load_json(reply.stdout.decode("utf-8",errors="strict")))
+            if answer["identity"]=="exact" and (env is None or answer["binding"]!=reader.receipt_binding(env)
+                    or answer["apply"] is not env.request.apply):
+                raise ValueError("P10_BAD_RESULT")
         except KeyboardInterrupt:
             # No subsequent network calls after explicit cancellation.
             return reader.result(),approval,approval_id,"not_observed","not_observed","unavailable",history
@@ -220,7 +266,7 @@ class ResultClient:
         final_c,final_env,final_approval,final_id,final_history=historical_public(g,p,state["intake"],clock)
         if c is not None and (final_c!=c or env!=final_env):
             if answer["identity"]=="exact":
-                answer={**answer,"identity":"digest_only","project":"not_evaluated"}
+                answer={**answer,"identity":"digest_only","project":"not_evaluated","binding":None}
         # The helper is read-only; public diagnostics never mutate pending.
         run=run_observation(g,answer["run_id"])
         recovery=run_observation(g,answer["recovery_run_id"])
@@ -231,6 +277,36 @@ class ResultClient:
         except Exception:
             grant_meta="unavailable"
         return answer,final_approval,final_id,run,recovery,grant_meta,final_history
+
+
+def terminal_evidence_key(state,evidence):
+    """Immutable proof the owner was shown; never includes observation time.
+
+    This compares only the particular request's evidence. An unrelated L/W
+    head advance is not a reason to invalidate the owner's attestation.
+    """
+    p=state["pending"]
+    try:
+        r,approval,aid,run,recovery,meta,history=evidence
+        validate_result(r)
+        b=r["binding"]
+        eligible=(p["stage"]=="posted" and r["receipt"] in ("succeeded","previewed")
+                  and r["identity"]=="exact" and r["hold"]=="none"
+                  and approval=="verified" and aid==p["approval_id"]
+                  and history=="verified" and meta=="match"
+                  and run in ("success","failure","completed")
+                  and r["project"] in ("match","not_configured")
+                  and b["request_id"]==p["request_id"] and b["digest"]==p["digest"])
+        if not eligible:
+            return None
+        # Immutable snapshots, not references into a mutable mock or journal.
+        return (p["request_id"],p["digest"],p["stage"],p["approval_id"],
+                tuple(p["after_meta"]),p["expires_at"],tuple(state["intake"]),
+                tuple(b[k] for k in ("repository","kind","number","revision")),
+                r["identity"],r["receipt"],r["apply"],r["run_id"],r["recovery_run_id"],
+                r["project"],r["hold"],approval,aid,run,recovery,meta,history)
+    except (KeyError,TypeError,ValueError,AttributeError,IngressError):
+        return None
 
 
 def print_result(output,state,evidence,clock):
@@ -244,6 +320,15 @@ def print_result(output,state,evidence,clock):
     output("元要求："+{"verified":"履歴本文とmetadata一致","mismatch":"編集・不一致または証拠不足","unavailable":"取得不能（削除・権限・通信の区別不能）"}[history])
     output("直接承認："+APPROVAL[approval]+(f" / ID {approval_id}" if approval_id is not None else ""))
     output("L/W："+RECEIPTS[result["receipt"]]+" / "+IDENTITY[result["identity"]])
+    # Display only the typed, public request identity, not private receipt data.
+    try:
+        validate_result(result)
+        b=result["binding"]
+        if b is not None and b["request_id"]==p["request_id"] and b["digest"]==p["digest"]:
+            output(f"対象：{b['repository']} #{b['number']} ({b['kind']}) / revision {b['revision']}")
+            output("要求digest："+b["digest"])
+    except (TypeError,ValueError,KeyError,AttributeError,IngressError):
+        pass
     output("実行モード："+("実更新" if result["apply"] is True else
                          "ドライラン" if result["apply"] is False else "未確認"))
     output("全体状態："+HOLDS[result["hold"]])
@@ -255,10 +340,7 @@ def print_result(output,state,evidence,clock):
     output("Secretメタデータ："+{"match":"一致","different":"未確認または変化",
         "missing":"現在未設定","unavailable":"照会不能"}[meta])
     output("診断："+result["diagnostic"])
-    eligible=(p["stage"]=="posted" and result["receipt"] in ("succeeded","previewed")
-              and result["identity"]=="exact" and result["hold"]=="none"
-              and approval=="verified" and history=="verified" and meta=="match" and run in ("success","failure","completed")
-              and result["project"] in ("match","not_configured"))
+    eligible=terminal_evidence_key(state,evidence) is not None
     if eligible:
         output("解除候補：本人が終端・実状態を確認してTERMINAL。自動解除はしません。")
     elif p["stage"]!="posted":

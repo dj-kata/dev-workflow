@@ -933,7 +933,7 @@ class Controller:
         # status is local only: no secret fetch, no actual receipt inference.
         return "PENDING" if state["pending"] else "READY"
 
-    def resolve(self, *, selected=None):
+    def resolve(self, *, selected=None, expected_evidence=None):
         state = self.get_state()
         p = state["pending"]
         require(p is not None, "NO_PENDING_GRANT")
@@ -975,14 +975,20 @@ class Controller:
             # the read-only lookup after the owner entered TERMINAL, before
             # the existing durable resolution. No auto-resolution.
             try:
-                from .project_result_client import print_result
+                from .project_result_client import print_result, terminal_evidence_key
             except ImportError:
-                from project_result_client import print_result
+                from project_result_client import print_result, terminal_evidence_key
             evidence=self.result_client.inquire(self.g,state,wait=False,clock=self.clock)
+            # Reject malformed/changed evidence before rendering it as an
+            # eligible terminal. The fixed stop cannot leak arbitrary fields.
+            require(expected_evidence is not None
+                    and terminal_evidence_key(state,evidence)==expected_evidence,
+                    "P10_RESOLUTION_RECHECK")
             require(print_result(self.out,state,evidence,self.clock),"P10_RESOLUTION_RECHECK")
             require(self.g.context(require_enabled=False) == ctx and self.g.secret_metadata() == current,
                     "DISPOSITION_STATE_CHANGED")
             self.g.idle()
+            require(self.store.load()==state,"P10_RESOLUTION_RECHECK")
         state["baseline"] = current
         state["attempted"].append({"id": p["request_id"], "digest": p["digest"],
                                    "disposition": disposition,
@@ -1103,16 +1109,17 @@ class Controller:
             return "NO_PENDING_RESULT"
         require(self.result_client is not None, "P10_RESULT_READER_NOT_CONFIGURED")
         try:
-            from .project_result_client import print_result
+            from .project_result_client import print_result, terminal_evidence_key
         except ImportError:
-            from project_result_client import print_result
+            from project_result_client import print_result, terminal_evidence_key
         self.out("個別結果を読取専用で照会中。中断しても保留は残ります。")
         evidence=self.result_client.inquire(self.g,state,wait=wait,clock=self.clock)
         eligible=print_result(self.out,state,evidence,self.clock)
-        if menu and eligible:
+        expected_evidence=terminal_evidence_key(state,evidence)
+        if menu and eligible and expected_evidence is not None:
             # Reuse the original owner-attested TERMINAL checks. Even
             # complete evidence is only a suggestion, never an auto-clear.
-            return self.resolve(selected="1")
+            return self.resolve(selected="1",expected_evidence=expected_evidence)
         if menu:
             self.out("保留は維持しました。正規処置が必要な場合は本人が確認し resolve を実行してください。")
             # Never lead the owner from a failed/unknown observation to

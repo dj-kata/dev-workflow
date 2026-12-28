@@ -1,13 +1,13 @@
 # P10-1a 本人用の個別結果確認（独立レビュー候補）
 
 親 #25 / 設計 #41 / P12 #52・#53、P12投稿確認・Windows UX改善 #54。
-**P12 R5〜R8を先にレビュー・マージし、P10 PRに最新mainを通常mergeで統合・再試験してから本人導入する。** 本文はP10の合成検証段階であり、実値・実認証/実Projectを操作していない。既存P9/P11のworker、認可、Private台帳は変更しない。P10-1bの自動解除・D/EのAI照会は未実装。
+**P12 #55はmainへマージ済み。P10 #56に通常mergeで統合済み、独立再レビュー後にのみ本人導入する。** 本文はP10の合成検証段階であり、実値・実認証/実Projectを操作していない。既存P9/P11のworker、認可、Private台帳は変更しない。P10-1bの自動解除・D/EのAI照会は未実装。
 
 ## 何が変わるか
 
 - 既存P12の承認用PATやGH_CONFIG_DIRにPrivate L/W・Projectの権限を追加しない。
 - 承認後のmenuはread-only helperを別プロセスで呼び、最長120秒のlookup間隔の予算（親プロセス全体180秒のtimeout）で個別結果を待つ。次回menuでも保留中ならlookupを再開する。Ctrl+C・終了は再投稿/再承認せず保留維持。
-- result（1回の照会）/wait（有限poll）は読取のみ。statusは従来どおりlocal-only。通常のapproveも設定済みなら承認後waitするが解除しない。menuの正常結果だけは既存TERMINALを提示、ownerが明示入力した後にread-only再照会と既存metadata/idleチェックを繰り返してから既存journalを解除する。不一致時は保留。HANDLEDは正規処置のためだけで通常成功の選択肢ではない。
+- result（1回の照会）/wait（有限poll）は読取のみ。statusは従来どおりlocal-only。通常のapproveも設定済みなら承認後waitするが解除しない。menuの正常結果だけは既存TERMINALを提示、ownerが明示入力した後にread-only再照会と既存metadata/idleチェックを繰り返し、同じ要求ID/digest・対象/revision・終端/mode/run・承認ID・Project確認能力・hold・grant条件と一致してから既存journalを解除する。観測時刻や別要求による正当な台帳前進は比較しない。矛盾・劣化時は固定診断P10_RESOLUTION_RECHECKで保留。手動resolve/HANDLEDは従来の本人独立確認経路のまま。HANDLEDは正規処置のためだけで通常成功の選択肢ではない。
 - reserved/secret_writtenでも保存済みrequest ID/digestを利用。公開承認が見つかってもjournalをpostedへ昇格させない。grantの再設定、承認コメントの再投稿、Secret削除をしない。非postedでは旧grant期限経過/撤回と本人正規処置の上で既存HANDLEDを選ぶ。
 - 25時間/7日/長期経過後も元の公開metadataとdigestを当時の作成時点で履歴として検証する。現在の認可parser/TTLは変えず、履歴用parseをclaim/approvalに使わない。元コメント編集/消失/API不能は未確認表示。L/Wのdigestのみ一致する場合も対象/revision等の裏付け不足を明示する。
 - journal v1を**そのまま維持**。1aはTERMINAL/HANDLEDを本人が確認する方式のため、v2への移行・新しい自動解除の正本を作らない。v1の古いpending/attemptedを破壊せず、履歴の不足箇所は未確認にする。v2および自動解除は1bの別承認・別レビュー。
@@ -26,34 +26,98 @@ P12と同じowner専用OS/VM/WSL環境。AIが同じWindows主体、WSL root、o
 
 既存CLIでstatusを実行してpendingがないことを確認。**pending中にコード更新・認証変更・初期化・旧版rollbackをしない**。不明なら既存owner手順で解決する。WindowsデスクトップショートカットとP12専用state/gh認証dirはそのまま維持する。旧版ツリーとjournalは別のowner-only保存先へ保全し、認証ファイルの無用な複製/外部移動を避ける。既存Secretは変更しない。
 
-以下はP12 R5〜R8とP10の統合後にレビュー済みのexact SHAを使う例。owner管理の公開repo checkoutで実行（AIに開放しない）。P12先行PRが新しい補助ファイルを追加した場合は統合後の配布一覧に従うこと。
+以下をowner管理の公開repo checkoutで **bash** に入って実行（zshからもbashに入る）。実際に導入した旧版の完全SHAを `OLD_SHA`、独立レビュー済み統合版の完全SHAを `NEW_SHA` に事前設定する。#53旧版と#55新版のいずれからも、旧ファイル一致・既存owner.lock排他・v1 journal READYを再検証する。旧版の実状態は本人が別途確認済みであること。未レビューbranchを自動採用しない。
 
-~~~sh
-set -eu
+~~~bash
+# 事前に本人が status / 手動正本確認を実施済み。
+# 例: #53 main 5c5048094c519d2feb0a32e2f54439a81c88ff95
+#     #55 マージmain e92ba63923efa628b380f300fef355894fbeb811
+set -euo pipefail
 umask 077
-# REVIEWED_SHA は独立レビューで確認した統合後の完全SHAを本人が指定
-test "$(git rev-parse --verify "$REVIEWED_SHA^{commit}")" = "$REVIEWED_SHA"
-base="$HOME/.local/lib"
-dest="$base/dev-workflow-p12"
+: "${OLD_SHA:?旧版のレビュー済み完全SHAを設定}"
+: "${NEW_SHA:?新版のレビュー済み完全SHAを設定}"
+dest="$HOME/.local/lib/dev-workflow-p12"
+state="$HOME/.local/state/dev-workflow-p12"
 test -d "$dest" && test ! -L "$dest"
-stage=$(mktemp -d "$base/.p10-install.XXXXXX")
-git archive -o "$stage/reviewed.tar" "$REVIEWED_SHA" \
- tools/projectctl.py tools/projectctl-shortcut.ps1 \
- tools/project_result_client.py tools/project_result_reader.py \
- tools/project_request_ingress.py tools/project_update.py tools/project_api.py \
- tools/project_diagnostics.py tools/project_config.json \
- tools/project_request_ledger.py tools/project_request_witness.py tools/project_request_git.py
+test -d "$state" && test ! -L "$state"
+test -f "$state/owner.lock" && test ! -L "$state/owner.lock"
+test "$(git rev-parse --verify "$OLD_SHA^{commit}")" = "$OLD_SHA"
+test "$(git rev-parse --verify "$NEW_SHA^{commit}")" = "$NEW_SHA"
+core=(tools/projectctl.py tools/project_request_ingress.py tools/project_update.py
+      tools/project_api.py tools/project_diagnostics.py tools/project_config.json)
+p12extras=(tools/projectctl_diagnostics.py tools/projectctl-shortcut.ps1)
+p10extras=(tools/project_result_client.py tools/project_result_reader.py
+           tools/project_request_ledger.py tools/project_request_witness.py tools/project_request_git.py)
+old_files=("${core[@]}")
+new_files=("${core[@]}")
+# #53には診断モジュールがなく、旧ps1は配布時に省略した場合がある。
+# #55以降の診断モジュールは必須。P10版は追加5ファイル全て必須。
+for f in "${p12extras[@]}"; do
+    if git cat-file -e "$OLD_SHA:$f" 2>/dev/null; then
+        if [[ "$f" != tools/projectctl-shortcut.ps1 ]] || test -f "$dest/$f"; then
+            old_files+=("$f")
+        fi
+    fi
+    if git cat-file -e "$NEW_SHA:$f" 2>/dev/null; then
+        new_files+=("$f")
+    fi
+done
+if git cat-file -e "$OLD_SHA:tools/project_result_reader.py" 2>/dev/null; then
+    old_files+=("${p10extras[@]}")
+fi
+if git cat-file -e "$NEW_SHA:tools/project_result_reader.py" 2>/dev/null; then
+    new_files+=("${p10extras[@]}")
+    # 統合版では#55の両ファイルが必須。
+    for f in "${p12extras[@]}"; do git cat-file -e "$NEW_SHA:$f"; done
+fi
+stage=$(mktemp -d "$HOME/.local/lib/.p12-upgrade.XXXXXX")
+git archive -o "$stage/reviewed.tar" "$NEW_SHA" "${new_files[@]}"
 tar -xf "$stage/reviewed.tar" -C "$stage"
 rm "$stage/reviewed.tar"
 chmod -R go-rwx "$stage"
-# P12 R5〜R8 統合後のレビュー済み補助ファイルも同じSHAで展開・確認。
 /usr/bin/python3 -E -s -B "$stage/tools/projectctl.py" --help
-# 一意の退避先。既存installを削除・上書きせず入替える。
-backup="$base/dev-workflow-p12.backup-$(date -u +%Y%m%dT%H%M%SZ)"
-test ! -e "$backup" && test ! -L "$backup"
-mv "$dest" "$backup"
-if ! mv "$stage" "$dest"; then mv "$backup" "$dest"; exit 1; fi
+printf '%s\n' "$NEW_SHA" > "$stage/REVIEWED_SHA"
+(
+    flock -n 9
+    # インストール済み旧版の必須ファイルの一致を再検証。
+    if test -e "$dest/REVIEWED_SHA" || test -L "$dest/REVIEWED_SHA"; then
+        test -f "$dest/REVIEWED_SHA" && test ! -L "$dest/REVIEWED_SHA"
+        test "$(cat "$dest/REVIEWED_SHA")" = "$OLD_SHA"
+    fi
+    for f in "${old_files[@]}"; do
+        test -f "$dest/$f" && test ! -L "$dest/$f"
+        git show "$OLD_SHA:$f" | cmp - "$dest/$f"
+    done
+    # 新版を起動せず、旧版のv1検証を既存lock内でローカル実施。
+    /usr/bin/python3 -I -B - "$dest/tools" "$state" <<'PY'
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from projectctl import StateStore, _load_json
+store = StateStore(Path(sys.argv[2]))
+store._private(store.directory, is_dir=True)
+store._private(store.lock_path)
+store._private(store.path)
+data = _load_json(store.path.read_text(encoding="utf-8"))
+store.validate(data)
+if data["pending"] is not None:
+    raise SystemExit("pending exists: update refused")
+PY
+    backup=$(mktemp -d "$HOME/.local/lib/.p12-backup.XXXXXX")
+    mv -T "$dest" "$backup/installed"
+    if ! mv -T "$stage" "$dest"; then
+        mv -T "$backup/installed" "$dest"
+        exit 1
+    fi
+    printf 'Previous installation: %s\n' "$backup/installed"
+) 9<"$state/owner.lock"
+# 新版直接CLIのローカルstatusのみ確認。initializeを繰り返さない。
+/usr/bin/python3 -E -s -B "$dest/tools/projectctl.py" status
 ~~~
+
+統合版のarchiveはcore 6ファイル、P12診断・ショートカット2ファイル、P10 reader/clientとL/W検証3ファイル（計13）を含む。旧版P12専用の更新コマンドはP10追加ファイルを省くため、統合版では上記を使用する。更新中に他CLIを使わない。stage/backupはowner専用の別名ディレクトリ、既存state/owner.lock/gh認証/既存Secret/診断sidecarは移動・削除・初期化しない。失敗時は既存installを保持し、入替途中にdest不在なら退避先のSHAと内容を確認し同じ排他・READY条件で復旧する。
+
+ロールバックも同じ手順でOLD/NEWを逆に指定し、既存v1 journalを保持する（pending中不可）。#53へ戻す場合は `--hold-on-exit` 非対応なので、#55で保存した既知旧リンクを安全に戻すか、WSL端末で直接実行する。#55以降への更新では固定先と `--hold-on-exit menu` を保つ。[P12のショートカット更新・UNCエラー回避](projectctl-owner-approval.md#unc経由の署名エラーショートカット更新) を参照。
 
 新規アプリを起動するのにinitializeを再実行しない。P12 journalのschema v1は不変、after_meta/attempted/pending等も引継がれる。shortcutの更新/UNC署名エラーの回避とウィンドウ保持は先行するP12 R7/R8の手順を使い、PowerShellの実行ポリシーを恒久変更しない。
 
@@ -122,7 +186,7 @@ foreach ($slot in @('ledger','witness')) { # Project read用は許可した場�
 
 WSL ownerでファイルのmodeとownerを確認し、chmod 600を行う。reader.json credential_provider は windows-dpapi。helperの固定Windows PowerShell（/mnt/c/Windows/System32/...）は暗号化blobをstdinから受け取り、復号値をread-only helper内のpipeにのみ返す。固定path・OS連携不能なら照会不能として保留。テキストのPATを通常のファイル、GH_TOKEN、shell履歴、引数、Gitに保管しない。
 
-- prompt：OS credential store/独立DPAPIが利用できない場合の明示的fallback。owner controlling TTYで非echo入力、helperのメモリ内のみ（getpass警告時は拒否）。各lookupプロセスで入力が必要なので通常は安全なstoreを推奨。自動で他providerへ切り替えない。別slotに同じ値を設定しない。Project read設定済みでも任意scope利用不能ならL/W結果と現在値の「不明」を分けて表示する。
+- prompt：OS credential store/独立DPAPIが利用できない場合の明示的fallback。owner controlling TTYを直接開き、通常ファイルのseekに依存せず非echo入力、helperのメモリ内のみ。TTYなし・EOF・中断は停止、IPC stdin/stdoutへのfallbackなし。通常はhelper、timeout/強制終了時は親が端末設定を復元する。各lookupプロセスで入力が必要なので通常は安全なstoreを推奨。自動で他providerへ切り替えない。別slotに同じ値を設定しない。Project read設定済みでも任意scope利用不能ならL/W結果と現在値の「不明」を分けて表示する。
 
 ## 通常操作
 

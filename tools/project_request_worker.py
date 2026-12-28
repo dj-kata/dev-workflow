@@ -10,14 +10,16 @@ try:
     from .project_api import GraphQLClient, ProjectAPI, ProjectError, load_config
     from .project_update import execute, _timestamp
     from .project_request_ingress import IngressClient, IngressConfig, IngressError, REQUEST_EVENTS
-    from .project_request_ledger import Ledger, target_key, canonical_created_at, ledger_mode
-    from .project_request_witness import Recovery, verify_writer_separation
+    from .project_request_ledger import Ledger, LedgerError, target_key, canonical_created_at, ledger_mode
+    from .project_request_witness import Recovery, verify_writer_separation, WriterSeparationError, ProbeFailure
+    from .project_diagnostics import RequestDiagnostic as Diagnostic
 except ImportError:
     from project_api import GraphQLClient, ProjectAPI, ProjectError, load_config
     from project_update import execute, _timestamp
     from project_request_ingress import IngressClient, IngressConfig, IngressError, REQUEST_EVENTS
-    from project_request_ledger import Ledger, target_key, canonical_created_at, ledger_mode
-    from project_request_witness import Recovery, verify_writer_separation
+    from project_request_ledger import Ledger, LedgerError, target_key, canonical_created_at, ledger_mode
+    from project_request_witness import Recovery, verify_writer_separation, WriterSeparationError, ProbeFailure
+    from project_diagnostics import RequestDiagnostic as Diagnostic
 
 OWNER = "dj-kata"
 OWNER_ID = 61326119
@@ -169,15 +171,22 @@ class Settings:
     individual: IndividualPolicy | None = None
 
 
-def settings(env, event):
+def _ignore_stage(_):
+    pass
+
+
+def settings(env, event, *, startup_stage=_ignore_stage):
     # All runtime metadata comes from GitHub, not from a request comment.
+    startup_stage(Diagnostic.WORKFLOW_CONTEXT_INVALID)
     require(env.get("GITHUB_REPOSITORY") == REPO and env.get("GITHUB_REPOSITORY_ID") == str(REPO_ID))
     require(env.get("GITHUB_REF") == "refs/heads/main")
     require(env.get("GITHUB_ACTOR") == OWNER and env.get("GITHUB_ACTOR_ID") == str(OWNER_ID))
     require(env.get("GITHUB_TRIGGERING_ACTOR") == OWNER and env.get("GITHUB_RUN_ATTEMPT") == "1")
+    startup_stage(Diagnostic.CONFIGURATION_INVALID)
     require(env.get("PROJECT_AUTOMATION_ENABLED") == "true" and env.get("PROJECT_REQUESTS_ENABLED") == "true")
     require(env.get("PROJECT_REQUESTS_ENV_READY") == "true"
             and env.get("PROJECT_REQUESTS_APPROVAL_READY") == "true")
+    startup_stage(Diagnostic.WORKFLOW_CONTEXT_INVALID)
     slug = env.get("GITHUB_WORKFLOW_REF", "")
     require(slug == f"{REPO}/.github/workflows/project-requests.yml@refs/heads/main")
     sha = env.get("GITHUB_SHA", "")
@@ -192,8 +201,10 @@ def settings(env, event):
         require(type(repo) is dict and repo.get("id") == REPO_ID
                 and repo.get("full_name") == REPO and repo.get("private") is False)
     run_id = integer(env.get("GITHUB_RUN_ID"))
+    startup_stage(Diagnostic.CONFIGURATION_INVALID)
     issue_number = integer(env.get("PROJECT_REQUEST_ISSUE_NUMBER"))
     issue_id = integer(env.get("PROJECT_REQUEST_ISSUE_ID"))
+    startup_stage(Diagnostic.WORKFLOW_CONTEXT_INVALID)
     if event_name != "schedule":
         sender = event.get("sender")
         require(type(sender) is dict and sender.get("login") == OWNER
@@ -213,6 +224,7 @@ def settings(env, event):
                 and event.get("schedule") == "7,22,37,52 * * * *")
     else:
         require(event.get("inputs") in (None, {}))
+    startup_stage(Diagnostic.CONFIGURATION_INVALID)
     start = timestamp(env.get("PROJECT_REQUESTS_NOT_BEFORE"))
     apply_start = None
     if (env.get("PROJECT_AUTOMATION_APPLY_ENABLED") == "true"
@@ -253,11 +265,17 @@ def bind_private_item_revision(api, request, created_at):
 
 
 def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(timezone.utc),
-            executor=execute, revision_guard=bind_private_item_revision):
+            executor=execute, revision_guard=bind_private_item_revision,
+            startup_stage=_ignore_stage):
     # All API and ledger state must be complete and authenticated before any
     # attempt, including recovery of orphaned claims from deleted comments.
+    startup_stage(Diagnostic.PUBLIC_INGRESS_RECHECK)
     ingress.check_main_head(config.main_sha)
+    startup_stage(Diagnostic.PRIVATE_STORAGE_VALIDATION_RECHECK)
     orphans = ledger.unresolved()
+    # After the initial health checks, never classify private recovery,
+    # individual requests, writes, or receipt outcomes separately.
+    startup_stage(Diagnostic.UNKNOWN_RECHECK)
     if orphans:
         recovery = {item.request_id: item for item in ingress.recovery_requests()}
         for ident, digest, claim_run in orphans:
@@ -279,6 +297,7 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
         # Recovery is a distinct run; do not mix abandonment and new
         # mutations. Next wake will scan fresh state.
         return True
+    startup_stage(Diagnostic.PUBLIC_INGRESS_RECHECK)
     candidates = {envelope.comment_id: (envelope, owner)
                   for envelope, owner in ingress.approved_requests()
                   if envelope.authorization == "individual" and config.individual is not None
@@ -287,6 +306,7 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
         for envelope in ingress.valid_requests():
             if envelope.comment_id not in candidates and config.standing.allows(envelope, clock()):
                 candidates[envelope.comment_id] = (envelope, None)
+    startup_stage(Diagnostic.UNKNOWN_RECHECK)
     failed = False
     fresh_attempts = 0
     for envelope, approval in sorted(candidates.values(), key=lambda pair: (
@@ -396,31 +416,67 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
     return not failed
 
 
+# The internal transport codes below are fixed, never forwarded. Identity,
+# anchors, history, refs, bounds and paired-read validation share one category.
+_STORAGE_READ_CODES = frozenset(("LEDGER_API_FAILED", "LEDGER_FETCH_FAILED",
+                                 "LEDGER_FETCH_TIMEOUT", "LEDGER_LOCAL_GIT_FAILED"))
+
+
+def _public_failure(stage, exc):
+    if stage is Diagnostic.CREDENTIAL_SEPARATION_RECHECK:
+        if (type(exc) is WriterSeparationError and exc.automatic is True
+                and type(exc.reason) is ProbeFailure):
+            return {
+                ProbeFailure.AUTHENTICATION: Diagnostic.AUTOMATIC_TOKEN_AUTHENTICATION_RECHECK,
+                ProbeFailure.FORBIDDEN: Diagnostic.AUTOMATIC_TOKEN_FORBIDDEN_RECHECK,
+                ProbeFailure.TRANSPORT: Diagnostic.AUTOMATIC_TOKEN_TRANSPORT_RECHECK,
+            }.get(exc.reason, Diagnostic.AUTOMATIC_TOKEN_SCOPE_RECHECK)
+        return stage
+    if stage is Diagnostic.PRIVATE_STORAGE_VALIDATION_RECHECK:
+        if not isinstance(exc, LedgerError):
+            return Diagnostic.UNKNOWN_RECHECK
+        if (len(exc.args) == 1 and type(exc.args[0]) is str
+                and exc.args[0] in _STORAGE_READ_CODES):
+            return Diagnostic.PRIVATE_STORAGE_ACCESS_RECHECK
+    return stage
+
+
 def main(*, env=None, output=print, ingress_factory=IngressClient,
          ledger_factory=Ledger.from_env, api_factory=None,
          clock=lambda: datetime.now(timezone.utc), separation_check=verify_writer_separation):
     env = os.environ if env is None else env
     ledger = None
     ok = False
+    stage = Diagnostic.WORKFLOW_CONTEXT_INVALID
+    failure = Diagnostic.UNKNOWN_RECHECK
+
+    def startup_stage(value):
+        nonlocal stage
+        stage = value
+
     try:
         path = Path(env["GITHUB_EVENT_PATH"])
         with path.open("rb") as stream:
             raw = stream.read(MAX_EVENT_BYTES + 1)
         require(len(raw) <= MAX_EVENT_BYTES)
         event = json_exact(raw)
-        cfg = settings(env, event)
+        cfg = settings(env, event, startup_stage=startup_stage)
+        startup_stage(Diagnostic.CONFIGURATION_INVALID)
         token = env.get("GITHUB_TOKEN", "")
-        require(type(token) is str and bool(token.strip()))
-        # These two protected Environment secrets are separate; neither is
-        # sent to the public-repo REST ingress. The ledger is private.
+        # The independent Environment credentials are not sent to public
+        # ingress. Check the same whitespace constraints as their clients
+        # before constructing HTTP headers; do not infer a token's scope.
         secrets = (token, env.get("PROJECT_TOKEN", ""), env.get("PROJECT_REQUEST_LEDGER_TOKEN", ""))
         mode = ledger_mode(env)
         if mode == "free-private-witness":
             secrets += (env.get("PROJECT_REQUEST_WITNESS_TOKEN", ""),)
-        require(all(type(value) is str and bool(value.strip()) for value in secrets)
+        require(all(type(value) is str and bool(value)
+                    and not any(c.isspace() for c in value) for value in secrets)
                 and len(set(secrets)) == len(secrets))
         if mode == "free-private-witness":
+            startup_stage(Diagnostic.CREDENTIAL_SEPARATION_RECHECK)
             separation_check(env)
+        startup_stage(Diagnostic.CONFIGURATION_INVALID)
         ledger = ledger_factory(env)
         ingress = ingress_factory(token, IngressConfig(REPO_ID, cfg.issue_number, cfg.issue_id))
         if api_factory is None:
@@ -432,23 +488,30 @@ def main(*, env=None, output=print, ingress_factory=IngressClient,
             require(mode == "free-private-witness"
                     and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch")
             approval = Recovery.parse(recovery)
+            startup_stage(Diagnostic.PUBLIC_INGRESS_RECHECK)
             ingress.check_main_head(cfg.main_sha)
+            startup_stage(Diagnostic.UNKNOWN_RECHECK)
             require(ledger.recover_pending(approval, ingress=ingress, run_id=cfg.run_id,
                                            main_sha=cfg.main_sha, clock=clock))
         else:
-            require(process(ingress, ledger, api_factory, cfg, clock=clock))
+            require(process(ingress, ledger, api_factory, cfg, clock=clock,
+                            startup_stage=startup_stage))
         ok = True
-    except Exception:
+    except Exception as exc:
+        failure = _public_failure(stage, exc)
         ok = False
     finally:
-        closer = getattr(ledger, "close", None)
-        if closer is not None:
-            try:
+        try:
+            closer = getattr(ledger, "close", None)
+            if closer is not None:
                 closer()
-            except Exception:
-                ok = False
+        except Exception:
+            # Preserve an earlier failure; cleanup-only failure is generic.
+            if ok:
+                failure = Diagnostic.UNKNOWN_RECHECK
+            ok = False
     if not ok:
-        output("Project request scan failed or requires review.")
+        output("Project request scan failed or requires review. [" + failure.value + "]")
         return 1
     # A successful scan is not a claim that every request was applied.
     # The private ledger is authoritative; never print item/count/IDs.

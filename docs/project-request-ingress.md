@@ -38,7 +38,7 @@ R7ではfresh runnerの全履歴を固定private repo/branchからread-only Git 
 
 **R8 容量の事前確保:** 台帳の固定上限は空anchorを除く10,000 commit（要求件数ではない）。新規claimは `started` と将来の `terminal`（通常完了・失敗・preview・owner承認済みabandonのいずれか）の計2 commitを予約できる場合に限る。古い順序の拒否receiptは1 commit。各appendは同じ検証済みCAS親で、tree/commit/ref作成より前に必要容量を確認する。残り1なら新規claim不可、既存orphanのterminalまたはstale receiptには使用可能（orphanがある場合はstaleも不可）。残り0では新規appendは全て不可だが、検証済み履歴の読取・確定済みreplay照合は可能。容量不足でProject APIへ進まず、Git writeも行わない。競合で古い十分な容量の親から未参照Git objectが作られ得るが、non-force CASでref更新に失敗しProjectは実行しない。再走査は最新親で再判定し、blind retryしない。
 
-上限接近時はownerがprivateな読取でanchor以降のcommit数・未確定receiptを確認し、受付量と残容量を管理すること。遅くとも残り2件分のcommit容量を切る前に新規applyを停止し、orphanがあれば承認済み回復を優先する。上限に達した旧実装由来のorphanは読取可能だがterminalを追加できないため、新規処理を停止して別途設計レビューする。上限値の変更、履歴削除・初期化・自動rotation・generation切替はR8の対象外。世代跨ぎのreplay/order fenceを維持する別設計が必要であり、旧台帳をそのまま捨てない。公開ログは従来の中立的な失敗文のみ。容量不足が疑われる場合もprivate台帳をownerが確認する。
+上限接近時はownerがprivateな読取でanchor以降のcommit数・未確定receiptを確認し、受付量と残容量を管理すること。遅くとも残り2件分のcommit容量を切る前に新規applyを停止し、orphanがあれば承認済み回復を優先する。上限に達した旧実装由来のorphanは読取可能だがterminalを追加できないため、新規処理を停止して別途設計レビューする。上限値の変更、履歴削除・初期化・自動rotation・generation切替はR8の対象外。世代跨ぎのreplay/order fenceを維持する別設計が必要であり、旧台帳をそのまま捨てない。公開ログは中立的な失敗文と[起動段階の固定診断分類](#公開安全な起動診断と再確認)のみ。容量不足や個別要求の状態を識別する出力は行わず、ownerがprivate台帳を確認する。
 
 
 ## 同じ項目の要求順序（R6）
@@ -142,3 +142,30 @@ project-approve/v1
 明示 `authorization:"standing"` の要求だけが候補。本人の優先対象変更、新規登録、削除、未解決対応の解除/置換、resolved_actionの自己申告、自由文、その他の包括許可なし。完了時の既存のowner向け案内も曖昧なら個別承認が必要。既存の別の本人対応が残っている場合は新しい要求だけで解消しない。P3の期待値と実状態検証を維持し、未知の状態なら停止。期限経過・範囲外を拒否。実行中の分散的取消を完全保証できないため停止時はstanding/共通/個別apply変数をfalseにし、workflow無効化・実行中/待機job取消、必要に応じtoken失効、private ledgerと実Projectをownerが再確認する。既存個別承認と違う許可モードへ自動fallbackしない。
 
 P7/P9の実試験では本人が承認したテスト用項目/台帳だけを使用し、実App・直接owner metadata、同一ownerのAppが承認コメントを編集した場合のmetadata/時刻、独立Environment secretの権限分離、event/actor、Environment保護、repoのscope/isolation、private ledger実non-force CAS、run取消・API部分失敗・復旧と公開ログ非漏洩を確認する。現段階のモック試験は実Project操作成功ではない。
+
+
+## 公開安全な起動診断と再確認
+
+worker は失敗時に従来の exit 1 と中立的な失敗文を維持し、末尾に固定分類を1つだけ出力する。成功時の exit 0 とメッセージも従来どおりで、個別要求の反映成功を表すものではない。追加のAPI照会・書込・公開Artifactは行わず、既存の検証位置で分類する。
+
+| 分類 | 本人が非公開で確認する項目 |
+|---|---|
+| `WORKFLOW_CONTEXT_INVALID` | mainからの新規手動実行か、run attempt=1、固定workflow/owner/repository、event payload・入力なし・受付IDの対応を確認。イベント全文や環境変数を公開しない。 |
+| `CONFIGURATION_INVALID` | Environmentの名称・main制限、必須設定、数値ID・小文字40桁SHA・epoch・UTC日時（末尾Z）・任意の承認設定の形式を既存手順と照合。資格情報は空白を含まず互いに異なること。具体的な値・どのSecretが不正かは出力しない。 |
+| `CREDENTIAL_SEPARATION_RECHECK` | Free modeの分離確認を完了できない。各専用資格情報の選択repo、期限、scope、隔離を本人が再確認。どのPrivate側・資格情報で失敗したか、HTTP状態やアクセス可否は公開しない。 |
+| `AUTOMATIC_TOKEN_AUTHENTICATION_RECHECK` | 自動tokenの分離照会で認証エラー（401）。GitHubが付与するtokenと実行コンテキストを確認。PATへの置換は禁止。 |
+| `AUTOMATIC_TOKEN_FORBIDDEN_RECHECK` | 自動tokenの分離照会で403。権限不足・レート制限等を区別できないため安全停止。403を正常、隔離成功とは扱わない。 |
+| `AUTOMATIC_TOKEN_TRANSPORT_RECHECK` | 自動tokenの分離照会で通信・リクエスト生成等の失敗。障害/レート制限等を確認するが、認可は緩和しない。 |
+| `AUTOMATIC_TOKEN_SCOPE_RECHECK` | 上記以外の自動tokenの分離照会が未確認。アクセス可能・その他HTTP応答を区別して公開しない。 |
+| `PRIVATE_STORAGE_ACCESS_RECHECK` | 起動時のPrivate storage REST/Git取得・ローカルGit処理の失敗。本人が許可された環境で各専用資格情報、通信、固定repo/branchと検証用Git fetchを確認。 |
+| `PRIVATE_STORAGE_VALIDATION_RECHECK` | 起動時のPrivate storage検証に失敗。identity、visibility、anchor、checkpoint、ref、履歴とL/W整合性、安全停止条件等を本人が非公開で確認。具体的な台帳・履歴・状態を出力しない。 |
+| `PUBLIC_INGRESS_RECHECK` | mainの現在head、固定受付のrepo/Issue ID・Open状態、REST読取とページング整合性を再確認。 |
+| `UNKNOWN_RECHECK` | その他の失敗、要求の処理・復旧や終了時の異常を含む。公開ログだけで個別の結果を判定せず、本人がprivateな正本を再確認。 |
+
+分離照会での404のみを従来どおり否定確認として扱う。404だけでtokenの真正性や全権限を証明するものではなく、既存の肯定的identity/visibility確認や本人によるscope確認を必須のまま維持する。403、401、通信失敗、redirectやその他応答はすべてfail closed。自動tokenだけ大分類を分けるのは、Actions固有の認証/通信差と本人管理の資格情報を切り分けるためであり、対象Private repoやレスポンス本文・ヘッダーを示さない。[RESTのトラブルシューティング](https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api)、[既定のActions環境変数](https://docs.github.com/en/actions/reference/workflows-and-actions/variables)、[workflow_dispatch payload](https://docs.github.com/en/webhooks/webhook-events-and-payloads#workflow_dispatch)参照。
+
+### 要求0件の実環境再検証（独立レビュー・本人によるマージ後）
+
+- 既存の正常な認可・隔離の設定を維持し、apply、standing、scheduleを無効のまま、個別承認・復旧許可が未設定で、固定受付IssueがOpen・要求なしであることを本人が確認する。既存台帳に未確定処理がないことは本人が非公開で確認。既存状態を初期化・削除して合わせない。
+- GitHub Actionsの **Project request processing → Run workflow → main** で新規手動起動（旧runのRe-runはrun attempt制約により不可）。gate、process、最終exitと固定分類だけを確認する。未承認の実Project操作、Secretや環境ダンプ、API本文、tracebackの取得・共有を行わない。
+- 失敗時はrun URLと固定診断分類のみを共有する。401/403や通信エラーを許可扱いにする変更、PROTECTEDの偽申告、権限の拡張・tokenの使い回しを行わない。正常時もこの試験は空受付の読取成功で、個別更新・実apply成功ではない。実機での再確認は別途本人が行う。

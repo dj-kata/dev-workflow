@@ -97,7 +97,8 @@ GitHub Projects 自動更新管理 (A1a・ローカル案のみ)
   IssueとPRの同repo同番号の混同は拒否する。
 - 1でrepo別の対象/型/番号・許可event、identity一致した公開タイトルとOpen／Closed／Merged、
   公開revisionを表示する。取得不能やidentity変更は理由コードを示し、旧対象に新identityを
-  自動で結び直さない。タイトルの制御文字は置換する。3/4で番号を複数選択、削除は `REMOVE`。
+  自動で結び直さない。既知・適用申告・保存案間の数値identityとrepo IDの矛盾を拒否し、
+  同一セッション内の削除再追加でも既に観測したIDを保持する。タイトルの制御文字は置換する。3/4で番号を複数選択、削除は `REMOVE`。
   6の整理候補は確認できたCompleted/Mergedのみ選択可能で不明は候補扱いしない。
   Not plannedや未マージClosedを完了として扱わない。これらの公開結果はProject Doneの証明ではない。
 - イベントは最小 working、作業管理 working/review/verification/decision、
@@ -142,7 +143,9 @@ v1（1〜100件、16KiB、共通 not_before/expires_at、最大30日）を変更
 
 合成GET回数（2repoの場合）：10件12回、100件102回。import・一覧再確認・追加・保存再照会は
 別観測で、全対象が同じ10/100件の追加＋保存ではそれぞれ24/204 GET（失敗時は短絡）。
-既存のworker、P12/P10、実設定への呼出0。匿名API実地測定・実Windowsショートカット作成は
+既存のworker、P12/P10、実設定への呼出0。合成2repo/10件・100件の時間測定も回帰報告に併記する（ネットワーク遅延を含まない）。
+Windows CIでは PowerShell AST による構文検査を行う（リンク作成・WSL起動は行わない）。
+匿名API実地測定・実Windowsショートカット作成は
 未実施で、本人の独立レビュー後の実機操作性確認事項。
 
 ## 更新・アンインストール・旧版復旧（本人のみ）

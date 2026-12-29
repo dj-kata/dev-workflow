@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import sys
 import tempfile
 import time
@@ -397,6 +398,25 @@ class PlannerTest(unittest.TestCase):
         self.assertEqual(plan.proposal.ids()[A], identity(A))
         self.assertIn("identity変更", p.obs_code(plan.proposal, plan.observations[A], A))
 
+    def test_draft_remove_readd_and_repo_recreation(self):
+        plan = self.planner
+        plan.new(END)
+        plan.add([A], ("working",))
+        plan.remove([A])
+        self.api.overrides[A] = p.Observation(A, (501, 999), "replacement", "Open", NOW)
+        self.api.overrides[B] = p.Observation(B, (777, 10002), "repo replacement", "Open", NOW)
+        for key in (A, B):
+            with self.assertRaisesRegex(p.PlanError, "PUBLIC_IDENTITY"):
+                plan.add([key], ("working",))
+        self.assertFalse(plan.proposal.items())
+
+    def test_state_reload_rejects_inconsistent_identity_across_records(self):
+        plan = self.imported(True)
+        updated = replace(plan.proposal, identities=((A, (777, 1)),))
+        data = replace(plan.staged(), draft=updated)
+        with self.assertRaisesRegex(p.PlanError, "STATE_CORRUPT"):
+            p.State.parse(p.compact(data.payload()))
+
     def test_unknown_import_can_be_preserved_but_not_changed_saved(self):
         self.api.overrides[A] = p.Observation(A, None, code="PUBLIC_UNAVAILABLE")
         plan = self.imported()
@@ -666,6 +686,29 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("remote未確認・未変更", proc.stdout)
         self.assertIn("既知policyなし", proc.stdout)
+
+
+class ShortcutTest(unittest.TestCase):
+    def test_fixed_entrypoint_and_no_credentials(self):
+        script = (WD/"tools/project-standing-plan-shortcut.ps1").read_text()
+        self.assertIn("P13 Standing policy plan.lnk", script)
+        self.assertIn("/usr/bin/python3 -E -s -B $script --hold-on-exit menu", script)
+        self.assertNotIn("projectctl.py", script)
+        self.assertNotIn("GH_TOKEN", script)
+        self.assertNotIn("Invoke-WebRequest", script)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell AST parser")
+    def test_windows_powershell_ast(self):
+        exe = shutil.which("powershell") or shutil.which("pwsh")
+        self.assertTrue(exe, "PowerShell unavailable")
+        path = str(WD/"tools/project-standing-plan-shortcut.ps1").replace("'", "''")
+        command = ("$errors=$null; $tokens=$null; "
+                   "[System.Management.Automation.Language.Parser]::ParseFile("
+                   f"'{path}',[ref]$tokens,[ref]$errors) | Out-Null; "
+                   "if ($errors.Count -ne 0) { exit 1 }")
+        proc = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", command],
+                              capture_output=True, timeout=30)
+        self.assertEqual(proc.returncode, 0)
 
 
 if __name__ == "__main__":

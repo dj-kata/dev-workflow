@@ -393,6 +393,23 @@ def checked_record(raw):
     return Record(proposal, parse_time(raw["noted_at"]), raw["source"])
 
 
+def identity_fences(proposals):
+    keys, repos = {}, {}
+    for proposal in proposals:
+        if proposal is None:
+            continue
+        for key, ident in proposal.identities:
+            need(keys.setdefault(key, ident) == ident and
+                 repos.setdefault(key[0], ident[0]) == ident[0], "PUBLIC_IDENTITY")
+    return keys, repos
+
+
+def state_proposals(state):
+    return (state.known.proposal if state.known else None,
+            state.last_applied.proposal if state.last_applied else None,
+            state.draft)
+
+
 @dataclass(frozen=True)
 class State:
     known: Record | None = None
@@ -415,7 +432,9 @@ class State:
             if known and known.source == "owner_reported_applied":
                 need(known == applied)
             draft = checked_proposal(data["draft"]) if data["draft"] is not None else None
-            return cls(known, applied, draft)
+            state = cls(known, applied, draft)
+            identity_fences(state_proposals(state))
+            return state
         except (TypeError, ValueError, OverflowError, UnicodeError, RecursionError, PlanError):
             raise PlanError("STATE_CORRUPT") from None
 
@@ -556,6 +575,15 @@ class Planner:
         self.state, self.api, self.now = state, api, now
         self.proposal = state.draft or (state.known.proposal if state.known else None)
         self.observations = {}
+        self.history, self.repo_history = identity_fences(state_proposals(state))
+
+    def remember(self, proposal):
+        keys = dict(self.history)
+        repos = dict(self.repo_history)
+        for key, ident in proposal.identities:
+            need(keys.setdefault(key, ident) == ident and
+                 repos.setdefault(key[0], ident[0]) == ident[0], "PUBLIC_IDENTITY")
+        self.history, self.repo_history = keys, repos
 
     def require_draft(self):
         need(self.proposal is not None, "NEW_OR_IMPORT")
@@ -571,16 +599,14 @@ class Planner:
         observations = self.api.observe(base.items())
         # Initial import records presently observed IDs, not historical IDs.
         # Never silently replace IDs previously recorded for the same target.
-        previous = {}
-        for old in (self.state.known, self.state.last_applied):
-            if old:
-                for key, ident in old.proposal.identities:
-                    if key in previous:
-                        need(previous[key] == ident, "PUBLIC_IDENTITY")
-                    previous[key] = ident
-        ids = {k: previous.get(k, obs.identity) for k, obs in observations.items()
-               if k in previous or obs.identity is not None}
+        ids = {}
+        for key, obs in observations.items():
+            if key in self.history:
+                ids[key] = self.history[key]
+            elif obs.identity is not None and self.repo_history.get(key[0], obs.identity[0]) == obs.identity[0]:
+                ids[key] = obs.identity
         plan = validate(Proposal(policy, tuple(sorted(ids.items()))))
+        self.remember(plan)
         rec = Record(plan, self.now(), "owner_reported_applied" if owner_applied else "known_import")
         self.state = replace(self.state, known=rec, last_applied=rec if owner_applied else self.state.last_applied, draft=None)
         self.proposal, self.observations = plan, observations
@@ -602,8 +628,10 @@ class Planner:
             start = old.policy.not_before
         # Every real change has a new future boundary; don't accidentally
         # extend the common end or silently pick a new expiry.
-        self.proposal = validate(Proposal(StandingPolicy(start, until, tuple(sorted(items.items()))),
-                                          tuple(sorted(ids.items()))))
+        plan = validate(Proposal(StandingPolicy(start, until, tuple(sorted(items.items()))),
+                                 tuple(sorted(ids.items()))))
+        self.remember(plan)
+        self.proposal = plan
         return True
 
     def add(self, keys, events):
@@ -630,6 +658,9 @@ class Planner:
             # Removed-and-readded known target is not automatically rebound
             # to replacement content. Require explicit removal of historical
             # record / separate review rather than silently migrating scope.
+            need(self.history.get(key, obs.identity) == obs.identity and
+                 self.repo_history.get(key[0], obs.identity[0]) == obs.identity[0],
+                 "PUBLIC_IDENTITY")
             for rec in (self.state.known, self.state.last_applied):
                 if rec and key in rec.proposal.items():
                     need(rec.proposal.ids().get(key) == obs.identity, "PUBLIC_IDENTITY")

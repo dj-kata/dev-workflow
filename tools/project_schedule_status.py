@@ -625,7 +625,13 @@ def observe_target(api, target, as_of, detail_days):
         # 簡易schedule一覧が固定cutoffの30日間全件なら、同一観測の
         # 部分期間をフィルタするだけでよい。再取得を省くため、その後の
         # 追加/変更は観測しない。対象jobは同じrun/attemptを個別確認。
-        if sched.complete and not sched.errors:
+        if "history_changed" in errors:
+            # 同一cutoffの観測に矛盾があるとき、別の読み取りを追加して
+            # 矛盾を隠さない。観測した部分件数のみを残す。
+            detail = History([r for r in sched.runs if r.created >= detail_start],
+                             False, ["history_changed"])
+            detail_source = "partial_quick_snapshot"
+        elif sched.complete and not sched.errors:
             detail = History([r for r in sched.runs if r.created >= detail_start], True)
             detail_source = "quick_snapshot"
         else:
@@ -785,8 +791,9 @@ def render(report):
             jobcov = "確認範囲で完了" if stats["job_statistics_complete"] else "一部のみ・成功数は下限"
             lines.extend([
                 f"直近{stats['days']}日間（schedule）: {coverage}"
-                + ("（簡易全件観測を再利用）" if stats["source"] == "quick_snapshot"
-                   else "（日次窓の追加取得）"),
+                + {"quick_snapshot": "（簡易全件観測を再利用）",
+                   "partial_quick_snapshot": "（観測矛盾のため部分件数のみ）",
+                   "paged": "（日次窓の追加取得）"}[stats["source"]],
                 f"  観測run数: {stats['observed_runs']}",
                 "  run状態: " + (", ".join(
                     f"{STATE_LABELS.get(k, '不明')}={v}" for k, v in sorted(stats["run_states"].items()))

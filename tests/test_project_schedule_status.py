@@ -467,6 +467,24 @@ class ScheduleStatusTests(unittest.TestCase):
                 self.assertTrue(t["schedule_success"]["newer_unconfirmed"])
                 self.assertTrue(t["any_success"]["newer_unconfirmed"])
 
+    def test_cross_list_inconsistency_cannot_be_complete_detail(self):
+        fake = self.normal()
+        def override(url, path, q, count):
+            if path == s.workflow_path(P9) + "/runs" and "event" not in q:
+                return Response(url, dict(total_count=0, workflow_runs=[]))
+        fake.override = override
+        r = fake.report(7)
+        t = r["targets"][0]
+        stats = t["statistics"]
+        self.assertEqual(stats["source"], "partial_quick_snapshot")
+        self.assertFalse(stats["run_history_complete"])
+        self.assertFalse(stats["job_statistics_complete"])
+        self.assertIsNone(stats["max_observed_interval_seconds"])
+        self.assertTrue(r["partial"])
+        self.assertIn("history_changed", t["diagnostics"])
+        self.assertFalse(any("/runs?" in req.full_url and "per_page=100" in req.full_url
+                             for req, _ in fake.requests))
+
     def test_cross_list_missing_inside_partial_coverage(self):
         # 最新20件に収まるはずのschedule runが別一覧に欠落。
         sched = s.History([s.Run(1, 1, "schedule", at(minutes=5), "completed", "success")])

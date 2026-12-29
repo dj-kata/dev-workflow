@@ -12,6 +12,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from datetime import timedelta, timezone
 import subprocess
+import select
+import threading
+import time
 
 try:
     from . import project_result_reader as reader
@@ -50,10 +53,105 @@ RUN={"not_observed":"対応run未確認","unavailable":"run metadata照会不能
 DIAGNOSTICS=frozenset(("P10_LOOKUP_UNAVAILABLE","P10_RATE_LIMIT","P10_FLOOR_ROLLBACK","P10_FLOOR_CHANGED",
                        "P10_REPOSITORY_MISMATCH","P10_REF_INVALID","P10_LEDGER_INCONSISTENT",
                        "P10_WITNESS_PREPARE","P10_ABORT_NEGATIVE_ONLY","P10_NO_RECORD_OBSERVED",
-                       "P10_DIGEST_MISMATCH","P10_RECORD_MISMATCH","P10_RECEIPT_OBSERVED"))
+                       "P10_DIGEST_MISMATCH","P10_RECORD_MISMATCH","P10_RECEIPT_OBSERVED",
+                       "P10_OBSERVATION_CHANGED","P10_OBSERVATION_RETRY_LIMIT","P10_WAIT_TIMEOUT",
+                       "P10_READ_BUDGET","P10_PRIVATE_ACCESS_UNAVAILABLE",
+                       "P10_GIT_FETCH_RECHECK","P10_HELPER_TIMEOUT","P10_FLOOR_INVALID"))
+PROGRESS_TEXT={
+    "READING":"台帳を検証中",
+    "WAITING":"対応する台帳記録はまだ未観測です",
+    "STARTED":"startedを確認（終端未確定）",
+    "PREPARE":"Witness prepare未解決。再照会します",
+    "RECHECK":"更新競合の可能性を含む観測不一致。再検証します",
+    "PROJECT":"Project現在値を照合中",
+    "OBSERVED":"台帳の観測が完了（最終照合前）",
+    "STOPPED":"照会を安全停止しました",
+}
+DIAGNOSTIC_TEXT={
+    "P10_OBSERVATION_CHANGED":"更新競合の可能性を含む観測不一致",
+    "P10_OBSERVATION_RETRY_LIMIT":"観測競合の再検証上限。保留を維持します",
+    "P10_WITNESS_PREPARE":"Witness prepare未解決",
+    "P10_LEDGER_INCONSISTENT":"Ledger/Witness履歴不整合",
+    "P10_FLOOR_ROLLBACK":"checkpoint/floorまたは履歴の後退",
+    "P10_FLOOR_CHANGED":"ローカルfloorが変化",
+    "P10_FLOOR_INVALID":"ローカルfloorの検証条件不一致",
+    "P10_PRIVATE_ACCESS_UNAVAILABLE":"読取API取得不能",
+    "P10_GIT_FETCH_RECHECK":"Git取得・検証不能",
+    "P10_RATE_LIMIT":"API制限。指定された待機時間より早く再試行しません",
+    "P10_WAIT_TIMEOUT":"有限待機上限。次回起動時に再照会できます",
+    "P10_READ_BUDGET":"API呼出上限。保留を維持します",
+    "P10_HELPER_TIMEOUT":"helper時間上限。保留を維持します",
+}
 
 
-def historical_public(g,pending,intake,clock,*,approvals=True):
+@contextmanager
+def progress_pipe(output):
+    """Dedicated bounded progress channel. Never relay arbitrary child bytes.
+
+    stdout remains one result JSON; stderr is discarded. The heartbeat is
+    generated locally and cannot assert any remote state.
+    """
+    rd,wr=os.pipe()
+    done=threading.Event()
+    started=time.monotonic()
+    def show(message):
+        seconds=int(time.monotonic()-started)
+        output(f"[{seconds//60:02d}:{seconds%60:02d}] {message}")
+    def receive():
+        buf=b""
+        total=0
+        last=time.monotonic()
+        try:
+            while not done.is_set():
+                ready,_,_=select.select([rd],[],[],.25)
+                if ready:
+                    data=os.read(rd,512)
+                    if not data: break
+                    total+=len(data)
+                    if total>8192: break
+                    buf+=data
+                    while b"\n" in buf:
+                        item,buf=buf.split(b"\n",1)
+                        code=item.decode("ascii",errors="replace")
+                        if code in PROGRESS_TEXT:
+                            show(PROGRESS_TEXT[code])
+                            last=time.monotonic()
+                    if len(buf)>64: break
+                if time.monotonic()-last>=10:
+                    show("読取照会の応答待ち（保留維持）")
+                    last=time.monotonic()
+        except (OSError,ValueError):
+            pass
+    thread=threading.Thread(target=receive,daemon=True)
+    thread.start()
+    try:
+        yield wr
+    finally:
+        os.close(wr)
+        # Drain completed progress before final result; no unbounded join.
+        thread.join(timeout=.5)
+        done.set()
+        thread.join(timeout=.5)
+        os.close(rd)
+
+
+
+class PublicRead:
+    def __init__(self, gh, seconds, calls):
+        self.gh=gh
+        self.deadline=time.monotonic()+seconds
+        self.calls=calls
+
+    def get(self, endpoint, *, timeout=45):
+        remaining=self.deadline-time.monotonic()
+        if remaining<=0 or self.calls<=0:
+            raise ValueError("P10_PUBLIC_READ_LIMIT")
+        self.calls-=1
+        return self.gh.get(endpoint,timeout=min(timeout,remaining))
+
+
+def historical_public(g,pending,intake,clock,*,approvals=True,read=None):
+    read=g.gh.get if read is None else read
     cfg=IngressConfig(reader.REPO_ID,*intake)
     ident=pending["request_id"]
     digest=pending["digest"]
@@ -64,8 +162,8 @@ def historical_public(g,pending,intake,clock,*,approvals=True):
     # Public metadata/identity check is independent from L/W access. Never
     # require an enabled grant or current TTL to inspect historical results.
     try:
-        g.repo(REPOSITORY)
-        v=g.gh.get(f"{ROOT}/issues/{cfg.issue_number}")
+        g.repo(REPOSITORY,read=read)
+        v=read(f"{ROOT}/issues/{cfg.issue_number}")
         if (type(v) is not dict or type(v.get("id")) is not int or v["id"]!=cfg.issue_id
                 or v.get("number")!=cfg.issue_number or "pull_request" in v
                 or v.get("repository_url")!=API+"/"+ROOT):
@@ -73,7 +171,7 @@ def historical_public(g,pending,intake,clock,*,approvals=True):
     except Exception:
         return comment,env,approval,approval_id,history
     try:
-        c=g.gh.get(f"{ROOT}/issues/comments/{ident}")
+        c=read(f"{ROOT}/issues/comments/{ident}")
         history="mismatch"
         c=reader.minimal_comment(c)
         env=reader.historic_request(c,cfg,ident,digest)
@@ -86,7 +184,7 @@ def historical_public(g,pending,intake,clock,*,approvals=True):
         return comment,env,approval,approval_id,history
     try:
         matches=[]
-        for c in g.comments(cfg):
+        for c in g.comments(cfg,read=read):
             body=c.get("body")
             user=c.get("user")
             if (type(body) is not str or not body.startswith(APPROVAL_PREFIX)
@@ -118,7 +216,7 @@ def historical_public(g,pending,intake,clock,*,approvals=True):
                 approval="ambiguous"
             else:
                 # Individual GET must agree with the complete list snapshot.
-                direct=reader.minimal_comment(g.gh.get(f"{ROOT}/issues/comments/{a.comment_id}"))
+                direct=reader.minimal_comment(read(f"{ROOT}/issues/comments/{a.comment_id}"))
                 if direct!=reader.minimal_comment(c):
                     approval="ambiguous"
                 else:
@@ -129,11 +227,12 @@ def historical_public(g,pending,intake,clock,*,approvals=True):
     return comment,env,approval,approval_id,history
 
 
-def run_observation(g,run_id):
+def run_observation(g,run_id,*,timeout=45,read=None):
+    read=g.gh.get if read is None else read
     if not _positive_id(run_id):
         return "not_observed"
     try:
-        value=g.gh.get(f"{ROOT}/actions/runs/{run_id}")
+        value=read(f"{ROOT}/actions/runs/{run_id}",timeout=timeout)
         owner=value.get("repository",{})
         if (not isinstance(value,dict) or value.get("id")!=run_id
                 or owner.get("id")!=reader.REPO_ID or owner.get("full_name")!=REPOSITORY
@@ -230,9 +329,10 @@ class ResultClient:
             return None
         return cls(install/"tools/project_result_reader.py",home)
 
-    def inquire(self,g,state,*,wait,clock):
+    def inquire(self,g,state,*,wait,clock,progress=None):
         p=state["pending"]
-        c,env,approval,approval_id,history=historical_public(g,p,state["intake"],clock,approvals=False)
+        first=PublicRead(g.gh,30,3)
+        c,env,approval,approval_id,history=historical_public(g,p,state["intake"],clock,approvals=False,read=first.get)
         payload=dict(request_id=p["request_id"],digest=p["digest"],intake=state["intake"],
                      comment=c,wait=wait)
         safe_env={"HOME":str(self.home),"PATH":"/usr/bin:/bin","LC_ALL":"C.UTF-8"}
@@ -246,10 +346,16 @@ class ResultClient:
             # Separate process receives only typed public request metadata.
             # No P12 auth context or tokens are inherited. The helper handles
             # bounded polling and read-only private Git verification internally.
+            args=["/usr/bin/python3","-E","-s","-B",str(self.helper)]
+            kwargs=dict(input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                        timeout=reader.HELPER_TIMEOUT,env=safe_env,cwd=str(self.home),
+                        check=False,shell=False)
             with preserve_controlling_tty():
-                reply=self.runner(["/usr/bin/python3","-E","-s","-B",str(self.helper)],
-                     input=data,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-                     timeout=180,env=safe_env,cwd=str(self.home),check=False,shell=False)
+                if progress is not None and os.name=="posix" and self.runner is subprocess.run:
+                    with progress_pipe(progress) as fd:
+                        reply=self.runner(args+["--progress-fd",str(fd)],pass_fds=(fd,),**kwargs)
+                else:
+                    reply=self.runner(args,**kwargs)
             if reply.returncode!=0 or len(reply.stdout)>reader.LIMIT:
                 raise ValueError("P10_HELPER_FAILED")
             answer=validate_result(_load_json(reply.stdout.decode("utf-8",errors="strict")))
@@ -259,19 +365,33 @@ class ResultClient:
         except KeyboardInterrupt:
             # No subsequent network calls after explicit cancellation.
             return reader.result(),approval,approval_id,"not_observed","not_observed","unavailable",history
+        except subprocess.TimeoutExpired:
+            answer=reader.result(diagnostic="P10_HELPER_TIMEOUT")
         except Exception:
             answer=reader.result()
-        # Re-observe original public proof after a wait; if body changed or
-        # lost, do not present a fully verified historic identity.
-        final_c,final_env,final_approval,final_id,final_history=historical_public(g,p,state["intake"],clock)
+        # Public run is supplementary, never the proof of a receipt.
+        # A completed receipt can precede runner shutdown by a few seconds.
+        run_reader=PublicRead(g.gh,30 if wait else 15,5)
+        run=run_observation(g,answer["run_id"],timeout=10,read=run_reader.get)
+        if wait and answer["identity"]=="exact" and answer["receipt"] in ("succeeded","previewed") and run=="active":
+            for delay in (3,7,10):
+                if time.monotonic()+delay>=run_reader.deadline:
+                    break
+                if progress: progress("対応するActionsが実行中／待機中。終了を確認しています。")
+                time.sleep(delay)
+                run=run_observation(g,answer["run_id"],timeout=10,read=run_reader.get)
+                if run!="active": break
+        recovery=run_observation(g,answer["recovery_run_id"],timeout=10,read=run_reader.get)
+        # Re-observe public approval and original proof after ALL waiting.
+        # The budget may leave them unavailable, never falsely verified.
+        final=PublicRead(g.gh,45,207)
+        final_c,final_env,final_approval,final_id,final_history=historical_public(
+            g,p,state["intake"],clock,read=final.get)
         if c is not None and (final_c!=c or env!=final_env):
             if answer["identity"]=="exact":
                 answer={**answer,"identity":"digest_only","project":"not_evaluated","binding":None}
-        # The helper is read-only; public diagnostics never mutate pending.
-        run=run_observation(g,answer["run_id"])
-        recovery=run_observation(g,answer["recovery_run_id"])
         try:
-            meta=g.secret_metadata()
+            meta=g.secret_metadata(read=final.get)
             grant_meta="missing" if meta is None else (
                 "match" if p["after_meta"] is not None and meta==p["after_meta"] else "different")
         except Exception:
@@ -339,7 +459,8 @@ def print_result(output,state,evidence,clock):
         output("復旧run："+RUN[recovery]+f" / https://github.com/{REPOSITORY}/actions/runs/{result['recovery_run_id']}")
     output("Secretメタデータ："+{"match":"一致","different":"未確認または変化",
         "missing":"現在未設定","unavailable":"照会不能"}[meta])
-    output("診断："+result["diagnostic"])
+    code=result["diagnostic"]
+    output("診断："+code+("："+DIAGNOSTIC_TEXT[code] if code in DIAGNOSTIC_TEXT else ""))
     eligible=terminal_evidence_key(state,evidence) is not None
     if eligible:
         output("解除候補：本人が終端・実状態を確認してTERMINAL。自動解除はしません。")

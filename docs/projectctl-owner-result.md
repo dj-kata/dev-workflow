@@ -1,13 +1,13 @@
 # P10-1a 本人用の個別結果確認（独立レビュー候補）
 
 親 #25 / 設計 #41 / P12 #52・#53、P12投稿確認・Windows UX改善 #54。
-**P12 #55はmainへマージ済み。P10 #56に通常mergeで統合済み、独立再レビュー後にのみ本人導入する。** 本文はP10の合成検証段階であり、実値・実認証/実Projectを操作していない。既存P9/P11のworker、認可、Private台帳は変更しない。P10-1bの自動解除・D/EのAI照会は未実装。
+**P12 #55・P10 #56はmainへマージ済み。本人による統合導入と個別更新・再照会・TERMINAL解除は確認済み。** #58の追加修正は合成検証段階であり、実値・実認証/実Projectを操作していない。既存P9/P11のworker、認可、Private台帳は変更しない。P10-1bの自動解除・D/EのAI照会は未実装。
 
 ## 何が変わるか
 
 - 既存P12の承認用PATやGH_CONFIG_DIRにPrivate L/W・Projectの権限を追加しない。
-- 承認後のmenuはread-only helperを別プロセスで呼び、最長120秒のlookup間隔の予算（親プロセス全体180秒のtimeout）で個別結果を待つ。次回menuでも保留中ならlookupを再開する。Ctrl+C・終了は再投稿/再承認せず保留維持。
-- result（1回の照会）/wait（有限poll）は読取のみ。statusは従来どおりlocal-only。通常のapproveも設定済みなら承認後waitするが解除しない。menuの正常結果だけは既存TERMINALを提示、ownerが明示入力した後にread-only再照会と既存metadata/idleチェックを繰り返し、同じ要求ID/digest・対象/revision・終端/mode/run・承認ID・Project確認能力・hold・grant条件と一致してから既存journalを解除する。観測時刻や別要求による正当な台帳前進は比較しない。矛盾・劣化時は固定診断P10_RESOLUTION_RECHECKで保留。手動resolve/HANDLEDは従来の本人独立確認経路のまま。HANDLEDは正規処置のためだけで通常成功の選択肢ではない。
+- 承認後のmenuはread-only helperを別プロセスで呼び、読取観測240秒の予算（helper全体330秒のtimeout）で個別結果を待つ。次回menuでも保留中ならlookupを再開する。Ctrl+C・終了は再投稿/再承認せず保留維持。
+- result（1回の照会、観測競合時のみ有限再検証）/wait（有限poll）は読取のみ。statusは従来どおりlocal-only。通常のapproveも設定済みなら承認後waitするが解除しない。menuの正常結果だけは既存TERMINALを提示、ownerが明示入力した後にread-only再照会と既存metadata/idleチェックを繰り返し、同じ要求ID/digest・対象/revision・終端/mode/run・承認ID・Project確認能力・hold・grant条件と一致してから既存journalを解除する。観測時刻や別要求による正当な台帳前進は比較しない。矛盾・劣化時は固定診断P10_RESOLUTION_RECHECKで保留。手動resolve/HANDLEDは従来の本人独立確認経路のまま。HANDLEDは正規処置のためだけで通常成功の選択肢ではない。
 - reserved/secret_writtenでも保存済みrequest ID/digestを利用。公開承認が見つかってもjournalをpostedへ昇格させない。grantの再設定、承認コメントの再投稿、Secret削除をしない。非postedでは旧grant期限経過/撤回と本人正規処置の上で既存HANDLEDを選ぶ。
 - 25時間/7日/長期経過後も元の公開metadataとdigestを当時の作成時点で履歴として検証する。現在の認可parser/TTLは変えず、履歴用parseをclaim/approvalに使わない。元コメント編集/消失/API不能は未確認表示。L/Wのdigestのみ一致する場合も対象/revision等の裏付け不足を明示する。
 - journal v1を**そのまま維持**。1aはTERMINAL/HANDLEDを本人が確認する方式のため、v2への移行・新しい自動解除の正本を作らない。v1の古いpending/attemptedを破壊せず、履歴の不足箇所は未確認にする。v2および自動解除は1bの別承認・別レビュー。
@@ -115,6 +115,8 @@ PY
 /usr/bin/python3 -E -s -B "$dest/tools/projectctl.py" status
 ~~~
 
+#58からの更新では現在の#56統合版（本人が確認した旧完全SHA）をOLD_SHA、独立レビュー後のマージ済み完全SHAをNEW_SHAとする。全13ファイルを同じ手順で更新し、reader.json、floor.json、DPAPI暗号化ファイル、reader.lockも既存のまま保全。再initialize・資格情報再登録・floor作り直しは不要。ショートカットの引数・配置先に変更はない。
+
 統合版のarchiveはcore 6ファイル、P12診断・ショートカット2ファイル、P10 reader/clientとL/W検証3ファイル（計13）を含む。旧版P12専用の更新コマンドはP10追加ファイルを省くため、統合版では上記を使用する。更新中に他CLIを使わない。stage/backupはowner専用の別名ディレクトリ、既存state/owner.lock/gh認証/既存Secret/診断sidecarは移動・削除・初期化しない。失敗時は既存installを保持し、入替途中にdest不在なら退避先のSHAと内容を確認し同じ排他・READY条件で復旧する。
 
 ロールバックも同じ手順でOLD/NEWを逆に指定し、既存v1 journalを保持する（pending中不可）。#53へ戻す場合は `--hold-on-exit` 非対応なので、#55で保存した既知旧リンクを安全に戻すか、WSL端末で直接実行する。#55以降への更新では固定先と `--hold-on-exit menu` を保つ。[P12のショートカット更新・UNCエラー回避](projectctl-owner-approval.md#unc経由の署名エラーショートカット更新) を参照。
@@ -210,6 +212,32 @@ P12のWindows shortcut（先行R7版）を起動し、APPROVEは今まで通り�
 
 ## 読取負荷と残存リスク
 
-P11既存の全履歴検証を再利用し、同一helper内のGit workspaceのみ再利用する。通常の1回のpairは初回L/Wそれぞれ6 REST＋Git fetch1、head不変時それぞれ4 REST・fetchなし。最大6観測（待機0/5/10/20/30/30秒、合計95秒、観測時間を含む120秒予算、なお1回のI/O時間は個別timeout、親プロセス180秒上限）。無変化最大26 REST/repo（合計52）、毎回head変化時は36 REST/repo・fetch最大6/repo。任意Project現在値を照合した場合は再pair分を加算。公開側は初回/最終の元コメント直接GET、最終の全コメントページ＋件数再確認、承認直接GET、run metadata、Secret名・日時のみ。個別TERMINAL前に再観測を行う。常時巡回や本番workflow起動は増やさない。
+### R7: 観測競合と履歴破損の区別
+
+L/Wを原子的には読めない。合成試験では L のstarted読取後、W読取直前にwriterのfinishが完了すると旧版が初回のみ不整合となり、再読取で正常に確定した。実環境の直接原因は未確定。P11のpair検証・全履歴検証は変更しない。整合性エラーのうち、L/Wの比較・最終head変化時は再読取したREST headが観測済みheadから変化した場合のみ競合候補とする。REST headとGit fetch headの不一致は、取得予定だったSHAを保持する。次の試行は既存の検証済みprefix、独立checkpoint/floor、RESTで観測済みの取得予定SHAをすべて祖先として証明し、pair全体を再検証する。stableな不一致、破損、rollback、epoch/repo不一致は再試行で隠さず停止。確定したpairでもProject照会後のpairが変われば、古い照合結果を破棄して最初から再照会する。未解決prepareではterminalもfloor前進も不可。無関係の正当な履歴前進は正常再検証後のみ受理。各試行で成功が成立するまで解除を提案しない。既存TERMINAL前後の証拠比較は維持。
+
+### R11: 観測済みtipの消失も停止
+
+同一照会のL/Wそれぞれについて、初回読取、pair最終head照合、例外経路の競合判定用再取得、Project照合後のpairなど、すべてのREST headをメモリ上の祖先検証条件として保持する。REST/fetch不一致時は取得予定SHAに加えて、既に取得済みのローカルrefの実SHAも保持する。追加のREST/Git fetchは不要（fetch不一致時だけローカルrev-parse 1回）。以前観測したtipへの復帰や検証済みの古い祖先への後退は即停止し、次に成功扱いするpairは保持したすべてのtipを祖先として含まなければならない。相互に整合した別分岐でも、観測済みtipを欠けばP10_FLOOR_ROLLBACK。比較途中の新しいtipは永続floorとして書き込まない。終端成功・TERMINAL候補は完全検証済みpairのみ。矛盾時は本人確認まで保留し、既存のP9/P11 writer・R8予算・R9/R10の表示は変更しない。全体の観測は分散トランザクションではなく、一度も観測できなかった変更や照会外の両repo/独立floorの同時巻戻しを完全検出する保証はない。
+
+### R8/R9: 有限待機・進捗
+
+- 通常waitは認証取得後240秒、最大8通常観測（待機0/5/10/20/30/45/60/60秒、計230秒、I/Oがあれば回数減少）。resultは60秒、通常1観測。どちらも観測競合のみ追加3回、1/2/4秒バックオフ。予算到達は保留維持。APIはREST 180、Git fetch 24、固定read-only GraphQL 64呼出上限（GraphQL内部再試行なし）。REST 12秒、GraphQL 15秒を残予算で短縮。既存Git fetch/local commandは各45秒上限、処理中のI/OやOS停止の超過は親helper timeout 330秒で停止する。資格情報取得は各20秒上限（promptは親timeout）。P10以外のwriter API/認可は変更しない。
+- helper前の公開照合30秒/3 GET、helper後は対応runを最大30秒/5 GET（resultでは15秒）で確認し、最後に元要求・承認一覧・Secret metadataの45秒/207 GET上限で再照会。したがってP10 1回の照会全体は約435秒＋OS起動終了等の遅延が上限、通常の待機は240秒以内を目標。従来の承認操作・本人入力・TERMINALの別再照会の時間は含まない。runが実行中でも個別処理成功を推測しない。HTTP 429・rate-limitを示す403は即停止し、Retry-Afterより早く自動再試行しない。通常403は権限/取得不能。次回本人の起動で再取得できる。
+- 専用pipeで固定コードだけを伝え、stdoutは単一の最終JSON、stderrは非表示。進捗は経過時間と観測済みの台帳/Project状況のみ。10秒無応答時は親のheartbeat（応答待ち）。任意文字列/内部SHA/metadata/PATを進捗に混ぜない。P10_OBSERVATION_RETRY_LIMIT、P10_WITNESS_PREPARE、P10_LEDGER_INCONSISTENT、P10_FLOOR_ROLLBACK、P10_GIT_FETCH_RECHECK、P10_PRIVATE_ACCESS_UNAVAILABLE、P10_RATE_LIMIT、P10_WAIT_TIMEOUT、P10_HELPER_TIMEOUT等は保留維持。Ctrl+C・再起動で再承認不要、--hold-on-exit維持。
+
+### 性能（合成ローカルGit、外部通信なし）
+
+P11の全履歴検証を再利用。同じhelperで初回はL/W各6 REST＋各1 fetch、head不変時は各4 REST・fetchなし。8通常観測で無変化なら68 REST計・2 fetch、毎回前進なら96 REST計・16 fetch（Project前後の再pair・競合は別途、総上限は上記）。実測は下表。各件数で正常cold/warmおよび取得中のL/W正常前進を注入。表の値は合計REST / fetch / wall ms。Project照会なし（GraphQL 0）。Project照会を設定した場合は固定スキーマ・対象・itemの二重照合＋pairの再確認を追加、上限64 GraphQL。
+
+|確定要求数|正常cold|正常warm|競合cold|競合後warm|
+|---:|---:|---:|---:|---:|
+|0|12 / 2 / 80|8 / 0 / 7|16 / 3 / 116|8 / 0 / 7|
+|10|12 / 2 / 100|8 / 0 / 7|16 / 3 / 116|8 / 0 / 7|
+|100|12 / 2 / 269|8 / 0 / 7|16 / 3 / 227|8 / 0 / 7|
+|500|12 / 2 / 2119|8 / 0 / 9|16 / 3 / 1545|8 / 0 / 9|
+|1000|12 / 2 / 4818|8 / 0 / 10|16 / 3 / 4896|8 / 0 / 11|
+
+再現: `PYTHONPATH=. python tests/bench_project_result_reader.py`。REST数は履歴件数に依存しない一方、coldのローカルGit検証時間は増加する。常時巡回、本番workflow起動は増やさない。
 
 P10のローカルfloorは観測済みの確定したpairの下限であり、保留中のWだけを正のreceiptとして採用しない。両repoと独立floor・ownerの同時侵害、読み取り直後の外部変更、元コメントの観測不可能な編集履歴は完全には検出できない。結果確認のために公開issueへprivate結果を転記しない。実際の連携は本人の独立pilotで確認する。

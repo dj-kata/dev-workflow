@@ -39,8 +39,34 @@ except ImportError:
 
 REPO_ID = 1513457188
 LIMIT = 32768
-WAIT_SECONDS = 120
-WAIT_DELAYS = (0, 5, 10, 20, 30, 30, 30, 30)
+WAIT_SECONDS = 240
+WAIT_DELAYS = (0, 5, 10, 20, 30, 45, 60, 60)
+SINGLE_SECONDS = 60
+MAX_CONFLICT_RETRIES = 3
+HELPER_TIMEOUT = 330
+PROGRESS_CODES = frozenset(("READING", "WAITING", "STARTED", "PREPARE", "RECHECK",
+                            "PROJECT", "OBSERVED", "STOPPED"))
+# P10 only; these limits do not change P9/P11 writer behavior.
+class ReadBudget:
+    LIMITS = {"rest": 180, "fetch": 24, "graphql": 64}
+
+    def __init__(self, seconds, clock=time.monotonic):
+        self.clock = clock
+        self.deadline = clock() + seconds
+        self.counts = dict.fromkeys(self.LIMITS, 0)
+
+    def check(self):
+        require(self.clock() < self.deadline, "P10_WAIT_TIMEOUT")
+
+    def use(self, kind):
+        self.check()
+        require(self.counts[kind] < self.LIMITS[kind], "P10_READ_BUDGET")
+        self.counts[kind] += 1
+
+    def remaining(self, cap):
+        self.check()
+        return max(.001,min(cap, self.deadline - self.clock()))
+
 CODES = frozenset(("unverified","absent","started","previewed","succeeded","failed","stale","abandoned","aborted"))
 IDENTITIES = frozenset(("exact","digest_only","negative_only","none","mismatch"))
 HOLDS = frozenset(("none","orphan","witness_pending","inconsistent","unavailable"))
@@ -274,12 +300,14 @@ def read_credential(config, slot, *, home):
 
 class ReadAPI:
     """Fixed private object reader. No writer API, HTTP methods are hardcoded."""
-    def __init__(self, repository, branch, ident, token, *, opener=None):
+    def __init__(self, repository, branch, ident, token, *, opener=None, budget=None):
         require((repository,branch) in ((l.REPOSITORY,l.BRANCH),(git.WITNESS_REPOSITORY,git.WITNESS_BRANCH)))
         self.repository,self.branch,self.ident=repository,branch,ident
         self._token=token
         self.opener=opener or urllib.request.build_opener(l._NoRedirect())
         self.workspace=None
+        self.budget=budget
+        self.fetch_race_heads=set()
 
     def _get(self, path):
         require(path in ("","/git/ref/heads/"+self.branch))
@@ -288,7 +316,9 @@ class ReadAPI:
                      "X-GitHub-Api-Version":"2022-11-28","User-Agent":"dev-workflow-p10-reader"},
             method="GET")
         try:
-            with self.opener.open(req,timeout=12) as response:
+            if self.budget:
+                self.budget.use("rest")
+            with self.opener.open(req,timeout=self.budget.remaining(12) if self.budget else 12) as response:
                 raw=response.read(l.MAX_RESPONSE+1)
             require(len(raw)<=l.MAX_RESPONSE,"P10_RESPONSE_LIMIT")
             data=_load_json(raw.decode("utf-8",errors="strict"))
@@ -324,8 +354,27 @@ class ReadAPI:
     def reader(self,head):
         if self.workspace is None:
             self.workspace=git.GitHistoryWorkspace(repository=self.repository,branch=self.branch)
-        with self.workspace.reader(self,head) as reader:
-            yield reader
+        if self.budget:
+            self.budget.use("fetch")
+        try:
+            with self.workspace.reader(self,head) as reader:
+                yield reader
+        except l.LedgerError as exc:
+            # A REST/fetch tip mismatch is only a retry candidate. Never
+            # discard the REST-seen commit: later fully validated history
+            # must contain it, or the observation is a rollback/fork.
+            if str(exc) == "LEDGER_FETCH_HEAD_CHANGED":
+                self.fetch_race_heads.add(head)
+                # The fetched local ref is another observed tip. A later
+                # cached REST head must not bypass this fence. Read only the
+                # existing local ref (no extra network request).
+                if self.budget:
+                    self.budget.check()
+                lines=git._local(self.workspace.repo,self.workspace.env,
+                                 ["rev-parse","--verify",git.LOCAL_REF+"^{commit}"]).splitlines()
+                require(len(lines)==1,"P10_REF_INVALID")
+                self.fetch_race_heads.add(l._sha(lines[0].decode("ascii")))
+            raise
 
     def close(self):
         if self.workspace:
@@ -335,9 +384,28 @@ class ReadAPI:
 
 class ReadProjectClient(pa.GraphQLClient):
     """Only the fixed lookup documents, never arbitrary or mutation query."""
+    def __init__(self, token, *, budget=None, **kw):
+        self.budget=budget
+        super().__init__(token, attempts=1, **kw)
+        transport=self._opener
+        owner=self
+        class ReadBound:
+            def open(self, req, timeout):
+                try:
+                    return transport.open(req,timeout=owner.budget.remaining(timeout) if owner.budget else timeout)
+                except urllib.error.HTTPError as exc:
+                    if exc.code==429 or (exc.code==403 and (exc.headers.get("Retry-After") is not None
+                                                         or exc.headers.get("X-RateLimit-Remaining")=="0")):
+                        # Stop rather than sending another call before Retry-After.
+                        raise ReaderError("P10_RATE_LIMIT") from None
+                    raise
+        self._opener=ReadBound()
+
     def call(self,query,variables,*,mutation=False):
         require(not mutation and query in (pa.PROJECT_QUERY,pa.FIELDS_QUERY,pa.CONTENT_QUERY,
                  pa.CONTENT_ITEMS_QUERY,pa.ITEM_QUERY),"P10_PROJECT_MUTATION_FORBIDDEN")
+        if self.budget:
+            self.budget.use("graphql")
         return super().call(query,variables,mutation=False)
 
 
@@ -366,6 +434,10 @@ def project_current(api, pinned_id, env, record):
             return "mismatch"
         return "match" if same else "mismatch"
     except (pa.ProjectError, ReaderError) as exc:
+        if isinstance(exc,ReaderError) and str(exc) in ("P10_READ_BUDGET","P10_WAIT_TIMEOUT"):
+            raise
+        if isinstance(exc,pa.ProjectError) and exc.code=="API_RATE_LIMIT":
+            raise ReaderError("P10_RATE_LIMIT") from None
         if isinstance(exc,pa.ProjectError) and exc.exit_code==4:
             return "mismatch"
         return "unavailable"
@@ -384,25 +456,110 @@ def result(*,binding=None,receipt="unverified",identity="none",hold="unavailable
                 observed_at=timestamp(now()))
 
 
-def observe(book, floor, ident, digest, env, *, project=None,pinned_project=None):
+class ObservedHeadsAPI:
+    """Inquiry-local fence around every head read, including pair's rereads.
+
+    Only the existing immutable history validators can establish ancestry.
+    Observed tips themselves are never accepted as a validated floor.
+    """
+    def __init__(self,api,verified):
+        self._api=api
+        self._verified_snapshot=verified
+        self.observed_heads=set()
+        self._last_head=None
+
+    def head(self):
+        head=l._sha(self._api.head())
+        snapshot=self._verified_snapshot()
+        # A definite previously seen tip reappearing after a different tip,
+        # or an already validated older ancestor, is not a forward race.
+        # Keep the complete set even if the underlying REST view later
+        # oscillates back to a new head.
+        require((head==self._last_head or head not in self.observed_heads)
+                and (snapshot is None or head==snapshot.head or head not in snapshot.ancestry),
+                "P10_FLOOR_ROLLBACK")
+        self.observed_heads.add(head)
+        self._last_head=head
+        return head
+
+    def __getattr__(self,name):
+        # P10 constructs only read-only APIs. Keep their existing local
+        # reader/cache/close behavior; do not wrap or alter writer instances.
+        return getattr(self._api,name)
+
+
+def track_heads(book):
+    # Scope is the owner result helper's single inquiry/book. All its
+    # retries and both sides of the Project lookup share these observations.
+    if not isinstance(book.api,ObservedHeadsAPI):
+        book.api=ObservedHeadsAPI(book.api,lambda:book._verified)
+    if not isinstance(book.witness.api,ObservedHeadsAPI):
+        book.witness.api=ObservedHeadsAPI(book.witness.api,lambda:book.witness._verified)
+
+
+def check_prefixes(book, floor, ls=None, ws=None, *, observation_fences=True):
+    # Even during a mixed observation the independently validated per-repo
+    # prefixes remain rollback fences. Do not reset them to obtain a match.
+    for name, snap, api in (("ledger",ls,book.api),("witness",ws,book.witness.api)):
+        if snap is None:
+            continue
+        require(floor.value[name] in snap.ancestry
+                and getattr(floor.config,name+"_checkpoint") in snap.ancestry,
+                "P10_FLOOR_ROLLBACK")
+        if observation_fences:
+            require((api.observed_heads | getattr(api,"fetch_race_heads",set())) <= snap.ancestry,
+                    "P10_FLOOR_ROLLBACK")
+
+
+def checked_pair(book, floor):
+    track_heads(book)
     try:
         ls,ws=book.pair(allow_pending=True)
-        # Even the diagnostic pending pair must descend from independent
-        # pinned checkpoints; do not trust a new history as original.
-        require(floor.config.ledger_checkpoint in ls.ancestry
-                and floor.config.witness_checkpoint in ws.ancestry
-                and floor.value["ledger"] in ls.ancestry and floor.value["witness"] in ws.ancestry,
-                "P10_FLOOR_ROLLBACK")
+    except l.LedgerError as exc:
+        code=str(exc)
+        ls,ws=book._verified,book.witness._verified
+        # These caches may precede an observed new head. The old validated
+        # floor still applies now; prove all volatile fences only against
+        # the next complete pair, never erase them to make this pass.
+        check_prefixes(book,floor,ls,ws,observation_fences=False)
+        if code=="LEDGER_FETCH_HEAD_CHANGED":
+            # The transport has retained both requested and fetched tips.
+            # A later successful pair must prove both are ancestors.
+            raise ReaderError("P10_OBSERVATION_CHANGED") from None
+        if code in ("WITNESS_HEAD_CHANGED","WITNESS_LEDGER_OPERATION_MISMATCH",
+                    "WITNESS_LEDGER_HISTORY_MISMATCH") and ls is not None and ws is not None:
+            # A stable mismatch is corruption, not transient. Only a new
+            # REST head is a reason to revalidate. The tracking adapters
+            # retain these rereads as well as the pair's own head checks.
+            # Ancestry of BOTH prior validated snapshots is enforced by
+            # the existing readers.
+            lh,wh=book.api.head(),book.witness.api.head()
+            if lh!=ls.head or wh!=ws.head:
+                raise ReaderError("P10_OBSERVATION_CHANGED") from None
+        raise
+    check_prefixes(book,floor,ls,ws)
+    return ls,ws
+
+
+def observe(book, floor, ident, digest, env, *, project=None,pinned_project=None,
+            budget=None,progress=lambda code:None):
+    try:
+        ls,ws=checked_pair(book,floor)
         if ws.pending is not None:
             return result(hold="witness_pending",diagnostic="P10_WITNESS_PREPARE")
-        floor.advance(ls,ws)
         hold="orphan" if set(ls.started)-set(ls.terminal) else "none"
         record=ls.terminal.get(ident) or ls.started.get(ident)
+        def accepted(**kw):
+            # Persist only a fully checked pair, never an intermediate
+            # observation that failed the post-Project L/W recheck.
+            if budget: budget.check()
+            floor.advance(ls,ws)
+            return result(**kw)
         if record is None:
             if w.request_key(ident) in ws.aborted:
-                return result(receipt="aborted",identity="negative_only",hold=hold,
+                return accepted(receipt="aborted",identity="negative_only",hold=hold,
                               diagnostic="P10_ABORT_NEGATIVE_ONLY")
-            return result(receipt="absent",identity="none",hold=hold,
+            return accepted(receipt="absent",identity="none",hold=hold,
                           diagnostic="P10_NO_RECORD_OBSERVED")
         if record.digest != digest:
             return result(identity="mismatch",hold=hold,diagnostic="P10_DIGEST_MISMATCH")
@@ -413,27 +570,37 @@ def observe(book, floor, ident, digest, env, *, project=None,pinned_project=None
                     or record.request_created_at!=timestamp(env.created_at) or record.apply is not q.apply):
                 return result(identity="mismatch",hold=hold,diagnostic="P10_RECORD_MISMATCH")
             identity="exact"
+        project_read=project is not None and env is not None and record.state in ("previewed","succeeded")
+        if project_read:
+            progress("PROJECT")
         project_state=project_current(project,pinned_project,env,record)
-        if project_state in ("match","mismatch"):
-            final_l, final_w=book.pair(allow_pending=True)
+        if project_read or project_state in ("match","mismatch"):
+            final_l, final_w=checked_pair(book,floor)
             if (final_l.head!=ls.head or final_w.head!=ws.head or final_w.pending is not None):
-                return result(hold="inconsistent",diagnostic="P10_LEDGER_INCONSISTENT")
-        return result(binding=receipt_binding(env) if identity=="exact" else None,
+                # Both pairs were validated, including ancestry. Discard
+                # the entire previous Project observation and try anew.
+                raise ReaderError("P10_OBSERVATION_CHANGED")
+        return accepted(binding=receipt_binding(env) if identity=="exact" else None,
                       receipt=record.state,identity=identity,hold=hold,project=project_state,
                       run_id=record.run_id,recovery_run_id=record.recovery_run_id,apply=record.apply,
                       diagnostic="P10_RECEIPT_OBSERVED")
     except ReaderError as exc:
         code=str(exc)
-        return result(hold=("inconsistent" if code in ("P10_FLOOR_ROLLBACK","P10_FLOOR_CHANGED",
-                     "P10_REPOSITORY_MISMATCH","P10_REF_INVALID") else "unavailable"),
-                     diagnostic=code if code in ("P10_RATE_LIMIT","P10_FLOOR_ROLLBACK",
-                        "P10_FLOOR_CHANGED","P10_REPOSITORY_MISMATCH","P10_REF_INVALID")
-                     else "P10_LOOKUP_UNAVAILABLE")
+        inconsistent=("P10_FLOOR_ROLLBACK","P10_FLOOR_CHANGED","P10_REPOSITORY_MISMATCH",
+                      "P10_REF_INVALID","P10_OBSERVATION_CHANGED")
+        known=inconsistent+("P10_RATE_LIMIT","P10_READ_BUDGET","P10_WAIT_TIMEOUT",
+                            "P10_PRIVATE_ACCESS_UNAVAILABLE")
+        return result(hold="inconsistent" if code in inconsistent else "unavailable",
+                      diagnostic=code if code in known else "P10_LOOKUP_UNAVAILABLE")
     except l.LedgerError as exc:
-        unavailable=str(exc) in ("LEDGER_API_FAILED","LEDGER_FETCH_TIMEOUT","LEDGER_FETCH_FAILED",
-                                  "LEDGER_LOCAL_GIT_FAILED")
-        return result(hold="unavailable" if unavailable else "inconsistent",
-                      diagnostic="P10_LOOKUP_UNAVAILABLE" if unavailable else "P10_LEDGER_INCONSISTENT")
+        code=str(exc)
+        if code in ("LEDGER_FETCH_TIMEOUT","LEDGER_FETCH_FAILED","LEDGER_LOCAL_GIT_FAILED"):
+            return result(diagnostic="P10_GIT_FETCH_RECHECK")
+        if code=="LEDGER_API_FAILED":
+            return result(diagnostic="P10_PRIVATE_ACCESS_UNAVAILABLE")
+        if code in ("LEDGER_CHECKPOINT_NOT_REACHED","WITNESS_CHECKPOINT_NOT_REACHED"):
+            return result(hold="inconsistent",diagnostic="P10_FLOOR_ROLLBACK")
+        return result(hold="inconsistent",diagnostic="P10_LEDGER_INCONSISTENT")
     except Exception:
         return result()
 
@@ -452,19 +619,50 @@ def validate_input(value):
     return env
 
 
-def poll(book,floor,request,env,*,project=None,pinned_project=None,clock=time.monotonic,sleep=time.sleep):
-    deadline=clock()+WAIT_SECONDS
+def poll(book,floor,request,env,*,project=None,pinned_project=None,clock=time.monotonic,
+         sleep=time.sleep,budget=None,progress=lambda code:None):
+    deadline=budget.deadline if budget else clock()+(WAIT_SECONDS if request["wait"] else SINGLE_SECONDS)
     last=result()
-    for delay in WAIT_DELAYS if request["wait"] else (0,):
-        if delay:
-            if clock()+delay>=deadline: break
-            sleep(delay)
-        last=observe(book,floor,request["request_id"],request["digest"],env,
-                     project=project,pinned_project=pinned_project)
-        if (last["hold"] in ("inconsistent","unavailable") or last["identity"]=="mismatch"
-                or (last["hold"]!="witness_pending" and last["receipt"] not in ("absent","started"))):
+    delays=iter(WAIT_DELAYS if request["wait"] else (0,))
+    delay=next(delays)
+    conflicts=0
+    while True:
+        if clock()+delay>=deadline:
             break
-        if clock()>=deadline: break
+        if delay:
+            sleep(delay)
+        progress("READING")
+        last=observe(book,floor,request["request_id"],request["digest"],env,
+                     project=project,pinned_project=pinned_project,budget=budget,progress=progress)
+        if clock()>=deadline:
+            return result(diagnostic="P10_WAIT_TIMEOUT")
+        if last["diagnostic"]=="P10_OBSERVATION_CHANGED":
+            conflicts+=1
+            if conflicts>MAX_CONFLICT_RETRIES:
+                return result(hold="inconsistent",diagnostic="P10_OBSERVATION_RETRY_LIMIT")
+            progress("RECHECK")
+            delay=(1,2,4)[conflicts-1]
+            continue
+        if (last["hold"] in ("inconsistent","unavailable") or last["identity"]=="mismatch"):
+            progress("STOPPED")
+            return last
+        if last["hold"]=="witness_pending":
+            progress("PREPARE")
+        elif last["receipt"]=="started":
+            progress("STARTED")
+        elif last["receipt"]=="absent":
+            progress("WAITING")
+        else:
+            progress("OBSERVED")
+            return last
+        delay=next(delays,None)
+        if delay is None:
+            break
+    if last["diagnostic"]=="P10_OBSERVATION_CHANGED":
+        return result(hold="inconsistent",diagnostic="P10_OBSERVATION_RETRY_LIMIT")
+    if request["wait"]:
+        # Keep verified nonterminal evidence distinct from action success.
+        last={**last,"diagnostic":"P10_WAIT_TIMEOUT"}
     return last
 
 
@@ -485,6 +683,15 @@ def floor_lock(directory):
 
 def main():
     book=None
+    fd=None
+    if len(sys.argv)==3 and sys.argv[1]=="--progress-fd" and sys.argv[2].isdecimal():
+        candidate=int(sys.argv[2])
+        if candidate>2:
+            fd=candidate
+    def progress(code):
+        if fd is not None and code in PROGRESS_CODES:
+            try: os.write(fd,(code+"\n").encode("ascii"))
+            except OSError: pass
     try:
         require(os.name=="posix" and sys.platform.startswith("linux"))
         require(not any(os.environ.get(k) for k in ("GH_TOKEN","GITHUB_TOKEN","GITHUB_ACTIONS","CI",
@@ -525,7 +732,18 @@ def main():
                     # Optional read scope cannot obscure a verified Ledger
                     # observation. A missing/invalid token is not read auth.
                     project=None
-            answer=poll(book,floor,request,env,project=project,pinned_project=config.project_id)
+            budget=ReadBudget(WAIT_SECONDS if request["wait"] else SINGLE_SECONDS)
+            la.budget=wa.budget=budget
+            if project is not None:
+                project.client.budget=budget
+            answer=poll(book,floor,request,env,project=project,pinned_project=config.project_id,
+                        budget=budget,progress=progress)
+    except ReaderError as exc:
+        code=str(exc)
+        answer=result(hold="inconsistent" if code in ("P10_FLOOR_INVALID","P10_FLOOR_ROLLBACK","P10_FLOOR_CHANGED") else "unavailable",
+                      diagnostic=code if code in ("P10_FLOOR_INVALID","P10_FLOOR_ROLLBACK","P10_FLOOR_CHANGED",
+                           "P10_RATE_LIMIT","P10_PRIVATE_ACCESS_UNAVAILABLE","P10_WAIT_TIMEOUT","P10_READ_BUDGET")
+                      else "P10_LOOKUP_UNAVAILABLE")
     except (Exception,KeyboardInterrupt):
         answer=result()
     finally:

@@ -21,6 +21,7 @@ from tools import projectctl as ctl
 ROOT=Path(__file__).resolve().parents[1]
 OLD53="5c5048094c519d2feb0a32e2f54439a81c88ff95"
 OLD55="e92ba63923efa628b380f300fef355894fbeb811"
+OLD56="fb57f28edc5b3712b60d44198ad47739aba9ddc4"
 CORE=("tools/projectctl.py","tools/project_request_ingress.py","tools/project_update.py",
       "tools/project_api.py","tools/project_diagnostics.py","tools/project_config.json")
 P12=("tools/projectctl_diagnostics.py","tools/projectctl-shortcut.ps1")
@@ -62,12 +63,13 @@ class IndependentInstall(unittest.TestCase):
         gh=home/".config/dev-workflow-p12-gh";gh.mkdir(parents=True,mode=0o700)
         marker=gh/"synthetic-auth-marker";marker.write_text("synthetic only")
         marker.chmod(0o600)
-        files=CORE+tuple(f for f in P12 if (old==OLD55 or f.endswith(".ps1")))
+        files=CORE+tuple(f for f in P12 if (old in (OLD55,OLD56) or f.endswith(".ps1")))
+        if old==OLD56: files+=P10
         with tarfile.open(fileobj=io.BytesIO(git("archive",old,*files))) as t:
             t.extractall(dest,filter="data")
         for p in dest.rglob("*"):
             p.chmod(0o700 if p.is_dir() else 0o600)
-        if old==OLD55:
+        if old in (OLD55,OLD56):
             sha=dest/"REVIEWED_SHA";sha.write_text(old+"\n");sha.chmod(0o600)
         store=ctl.StateStore(state)
         journal=dict(version=1,intake=[INTAKE,IID],baseline=META,attempted=[],pending=None)
@@ -80,16 +82,27 @@ class IndependentInstall(unittest.TestCase):
         # The CI's synthetic merge commit or reviewed local commit contains all files.
         for f in CORE+P12+P10:
             git("cat-file","-e",f"{new}:{f}")
-        for old in (OLD53,OLD55):
+        for old in (OLD53,OLD55,OLD56):
             with self.subTest(old=old),tempfile.TemporaryDirectory() as tmp:
                 home=Path(tmp)
                 dest,state,marker,store,journal=self.setup_case(home,old)
                 env=dict(HOME=str(home),PATH="/usr/bin:/bin",LC_ALL="C.UTF-8",OLD_SHA=old,NEW_SHA=new)
+                # P10 configuration, independent floor and encrypted credential
+                # placeholders are owner data outside the install directory.
+                read_cfg=home/".config/dev-workflow-p10"
+                read_cfg.mkdir(mode=0o700)
+                markers=[]
+                for name in ("reader.json","floor.json","ledger.dpapi","witness.dpapi","project.dpapi"):
+                    path=read_cfg/name
+                    path.write_bytes(("synthetic-"+name).encode())
+                    path.chmod(0o600)
+                    markers.append((path,path.read_bytes()))
                 snapshot=(store.path.read_bytes(),store.lock_path.stat().st_ino,marker.read_bytes())
                 def upgrade(a,b):
                     return run_pty(["bash","-c",script],{**env,"OLD_SHA":a,"NEW_SHA":b})
                 def preserved():
                     self.assertEqual(snapshot,(store.path.read_bytes(),store.lock_path.stat().st_ino,marker.read_bytes()))
+                    for path,data in markers: self.assertEqual(path.read_bytes(),data)
                 rc,out=upgrade(old,new)
                 self.assertEqual(rc,0,out)
                 self.assertIn("READY",out)

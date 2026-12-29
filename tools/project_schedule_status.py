@@ -561,6 +561,8 @@ def observe_target(api, target, as_of, detail_days):
                 cache[key] = target_job(api, target, run)
             except ObservationError as e:
                 cache[key] = Job("unknown", detail=e.code)
+                # 実際に観測した失敗は候補の再選択で消さない。
+                errors.append(e.code)
         return cache[key]
 
     # 最新runのjob状態を優先。二経路間で同じrun/attemptのjob GETを共有。
@@ -574,14 +576,30 @@ def observe_target(api, target, as_of, detail_days):
     def cached_job(run):
         return cache.get((run.id, run.attempt))
 
+    def selected_success(history):
+        # 選択・探索範囲・未確認判定に同じ候補を使う。完了時刻が
+        # 逆転しても、確認済み対象jobの最新完了時刻を優先する。
+        successful = [(run, cached_job(run)) for run in history.runs
+                      if cached_job(run) is not None and cached_job(run).state == "success"]
+        return max(successful, key=lambda pair: (pair[1].completed, pair[0].key),
+                   default=None)
+
+    def created_second(run):
+        return run.created.replace(microsecond=0)
+
+    def required_prefix(history, selected):
+        # 表示候補より新しいrunをすべて確認する。同じ作成秒は
+        # APIの並び順に頼らず同じ範囲として扱う。
+        if selected is None:
+            return history.runs
+        boundary = created_second(selected[0])
+        return [run for run in history.runs if created_second(run) >= boundary]
+
     def next_candidate(history, *, prefer_success):
         # runの結論は順序付けにだけ使用する。SKIP・failure・cancelled
         # その他のrunを対象job成功の探索から除外しない。
-        for run in history.runs:
-            old = cached_job(run)
-            if old is not None:
-                if old.state == "success":
-                    return None
+        for run in required_prefix(history, selected_success(history)):
+            if cached_job(run) is not None:
                 continue
             if not prefer_success or (run.status == "completed" and run.conclusion == "success"):
                 return run
@@ -596,53 +614,51 @@ def observe_target(api, target, as_of, detail_days):
             if candidate is not None:
                 read_job(candidate, quick=True)
 
-    # 成功が観測されたrunまでのより新しいrunを、結論に関係なく
-    # 作成順に両履歴から交互に検証。既取得のjobを両方で再利用する。
-    # 未確認のSKIP等は既知の非成功と同一に扱わない。
-    while api.calls[target.workflow_id] < search_end:
-        progressed = False
-        for history in histories:
-            candidate = next_candidate(history, prefer_success=False)
-            if candidate is not None:
-                read_job(candidate, quick=True)
-                progressed |= cached_job(candidate) is not None
-        if not progressed:
-            break
+    def fill_prefix():
+        # 最新完了候補が再選択されるたび、確認すべき作成時刻範囲も
+        # 再計算する。両履歴で共有したcacheの結果を使い、上限を守る。
+        while api.calls[target.workflow_id] < search_end:
+            progressed = False
+            for history in histories:
+                candidate = next_candidate(history, prefer_success=False)
+                if candidate is not None:
+                    read_job(candidate, quick=True)
+                    progressed |= cached_job(candidate) is not None
+            if not progressed:
+                break
 
-    def probe_uncertainty(history):
-        uncertain = bool(history.errors)
-        for run in history.runs:
-            job = cached_job(run)
-            if job is None:
-                uncertain = True
-                if api.calls[target.workflow_id] >= search_end:
-                    errors.append("call_limit")
-            elif job.state == "unknown":
-                uncertain = True
-                if job.detail:
-                    errors.append(job.detail)
-            elif job.state == "success":
-                return uncertain
-        return uncertain or not history.complete
+    fill_prefix()
+
+    def probe_uncertainty(history, selected):
+        required = required_prefix(history, selected)
+        missing = any(cached_job(run) is None for run in required)
+        unknown = any(cached_job(run) is not None and cached_job(run).state == "unknown"
+                      for run in required)
+        # 不完全一覧の最古境界と候補が同秒なら未取得の同秒runが
+        # 存在し得る。古いrunの遅延完了は網羅性で別途表す。
+        range_unconfirmed = not history.complete and (
+            selected is None or created_second(history.runs[-1]) == created_second(selected[0]))
+        return bool(history.errors) or missing or unknown or range_unconfirmed
+
+    def missing_at_limit(history):
+        return api.calls[target.workflow_id] >= search_end and any(
+            cached_job(run) is None for run in required_prefix(history, selected_success(history)))
 
     def observed_success(history):
-        uncertain = probe_uncertainty(history)
-        known_jobs = [(run, cached_job(run))
-                      for run in history.runs if cached_job(run) is not None]
-        successful = [(run, job) for run, job in known_jobs if job.state == "success"]
-        # 終了順は起動順と異なり得る。既に確認済みのjobの範囲で
-        # 最も新しい終了時刻を選択。最新run順で未確認があれば別表示。
-        if successful:
-            run, job = max(successful, key=lambda pair: (pair[1].completed, pair[0].key))
+        selected = selected_success(history)
+        uncertain = probe_uncertainty(history, selected)
+        exhaustive = history.complete and all(
+            cached_job(run) is not None and cached_job(run).state != "unknown"
+            for run in history.runs)
+        if selected is not None:
+            run, job = selected
             return dict(run=run.info(), job=job.info(), newer_unconfirmed=uncertain,
-                        exhaustive=(history.complete and len(known_jobs) == len(history.runs)
-                                    and not any(j.state == "unknown" for _, j in known_jobs)))
-        return dict(run=None, job=None, newer_unconfirmed=uncertain, exhaustive=(
-            history.complete and len(known_jobs) == len(history.runs)
-            and not any(j.state == "unknown" for _, j in known_jobs)))
+                        exhaustive=exhaustive)
+        return dict(run=None, job=None, newer_unconfirmed=uncertain, exhaustive=exhaustive)
 
     schedule_success = observed_success(sched)
     any_success = observed_success(anywake)
+    quick_limited = any(missing_at_limit(history) for history in histories)
     for job in (latest_sched_job, latest_any_job):
         if job is not None and job.detail:
             errors.append(job.detail)
@@ -713,6 +729,17 @@ def observe_target(api, target, as_of, detail_days):
             job_statistics_complete=detail.complete and unconfirmed == 0,
             max_observed_interval_seconds=max(intervals, default=None) if detail.complete else None,
         )
+    if detail_days is not None and "history_changed" not in errors:
+        # 矛盾のない詳細取得で同じ簡易run/attemptのjobが増えた場合、
+        # 候補と未確認を再選択する。必要な追加照会は元の探索上限内
+        # に限る。別履歴へ拡張せず、外部エラーは保持する。
+        fill_prefix()
+        schedule_success = observed_success(sched)
+        any_success = observed_success(anywake)
+        result.update(schedule_success=schedule_success, any_success=any_success)
+        quick_limited = any(missing_at_limit(history) for history in histories)
+    if quick_limited:
+        errors.append("call_limit")
     # 詳細取得中の矛盾もすべての最終表示へ反映。別取得時点のrunを
     # 合成して候補を更新せず、既に観測したものは未確定の候補として残す。
     # workflowの公開状態自体は保持するが、観測間隔・最新性は不明。

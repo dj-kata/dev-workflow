@@ -139,9 +139,12 @@ class Races(unittest.TestCase):
             raise l.LedgerError("LEDGER_FETCH_HEAD_CHANGED")
             yield
         api.workspace=Mock(reader=race)
-        with self.assertRaisesRegex(l.LedgerError,"LEDGER_FETCH_HEAD_CHANGED"):
-            with api.reader(ANCHOR): pass
-        self.assertEqual(api.fetch_race_heads,{ANCHOR})
+        fetched="b"*40
+        with patch.object(rd.git,"_local",return_value=fetched.encode()+b"\n") as local:
+            with self.assertRaisesRegex(l.LedgerError,"LEDGER_FETCH_HEAD_CHANGED"):
+                with api.reader(ANCHOR): pass
+        local.assert_called_once()
+        self.assertEqual(api.fetch_race_heads,{ANCHOR,fetched})
 
     def test_both_rollback_and_single_rollback_not_retryable(self):
         for which in ("l","w","both"):

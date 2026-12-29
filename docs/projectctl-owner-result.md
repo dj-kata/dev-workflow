@@ -216,6 +216,10 @@ P12のWindows shortcut（先行R7版）を起動し、APPROVEは今まで通り�
 
 L/Wを原子的には読めない。合成試験では L のstarted読取後、W読取直前にwriterのfinishが完了すると旧版が初回のみ不整合となり、再読取で正常に確定した。実環境の直接原因は未確定。P11のpair検証・全履歴検証は変更しない。整合性エラーのうち、L/Wの比較・最終head変化時は再読取したREST headが観測済みheadから変化した場合のみ競合候補とする。REST headとGit fetch headの不一致は、取得予定だったSHAを保持する。次の試行は既存の検証済みprefix、独立checkpoint/floor、RESTで観測済みの取得予定SHAをすべて祖先として証明し、pair全体を再検証する。stableな不一致、破損、rollback、epoch/repo不一致は再試行で隠さず停止。確定したpairでもProject照会後のpairが変われば、古い照合結果を破棄して最初から再照会する。未解決prepareではterminalもfloor前進も不可。無関係の正当な履歴前進は正常再検証後のみ受理。各試行で成功が成立するまで解除を提案しない。既存TERMINAL前後の証拠比較は維持。
 
+### R11: 観測済みtipの消失も停止
+
+同一照会のL/Wそれぞれについて、初回読取、pair最終head照合、例外経路の競合判定用再取得、Project照合後のpairなど、すべてのREST headをメモリ上の祖先検証条件として保持する。REST/fetch不一致時は取得予定SHAに加えて、既に取得済みのローカルrefの実SHAも保持する。追加のREST/Git fetchは不要（fetch不一致時だけローカルrev-parse 1回）。以前観測したtipへの復帰や検証済みの古い祖先への後退は即停止し、次に成功扱いするpairは保持したすべてのtipを祖先として含まなければならない。相互に整合した別分岐でも、観測済みtipを欠けばP10_FLOOR_ROLLBACK。比較途中の新しいtipは永続floorとして書き込まない。終端成功・TERMINAL候補は完全検証済みpairのみ。矛盾時は本人確認まで保留し、既存のP9/P11 writer・R8予算・R9/R10の表示は変更しない。全体の観測は分散トランザクションではなく、一度も観測できなかった変更や照会外の両repo/独立floorの同時巻戻しを完全検出する保証はない。
+
 ### R8/R9: 有限待機・進捗
 
 - 通常waitは認証取得後240秒、最大8通常観測（待機0/5/10/20/30/45/60/60秒、計230秒、I/Oがあれば回数減少）。resultは60秒、通常1観測。どちらも観測競合のみ追加3回、1/2/4秒バックオフ。予算到達は保留維持。APIはREST 180、Git fetch 24、固定read-only GraphQL 64呼出上限（GraphQL内部再試行なし）。REST 12秒、GraphQL 15秒を残予算で短縮。既存Git fetch/local commandは各45秒上限、処理中のI/OやOS停止の超過は親helper timeout 330秒で停止する。資格情報取得は各20秒上限（promptは親timeout）。P10以外のwriter API/認可は変更しない。

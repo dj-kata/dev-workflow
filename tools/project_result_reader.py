@@ -365,6 +365,15 @@ class ReadAPI:
             # must contain it, or the observation is a rollback/fork.
             if str(exc) == "LEDGER_FETCH_HEAD_CHANGED":
                 self.fetch_race_heads.add(head)
+                # The fetched local ref is another observed tip. A later
+                # cached REST head must not bypass this fence. Read only the
+                # existing local ref (no extra network request).
+                if self.budget:
+                    self.budget.check()
+                lines=git._local(self.workspace.repo,self.workspace.env,
+                                 ["rev-parse","--verify",git.LOCAL_REF+"^{commit}"]).splitlines()
+                require(len(lines)==1,"P10_REF_INVALID")
+                self.fetch_race_heads.add(l._sha(lines[0].decode("ascii")))
             raise
 
     def close(self):
@@ -447,7 +456,48 @@ def result(*,binding=None,receipt="unverified",identity="none",hold="unavailable
                 observed_at=timestamp(now()))
 
 
-def check_prefixes(book, floor, ls=None, ws=None, *, fetch_fences=True):
+class ObservedHeadsAPI:
+    """Inquiry-local fence around every head read, including pair's rereads.
+
+    Only the existing immutable history validators can establish ancestry.
+    Observed tips themselves are never accepted as a validated floor.
+    """
+    def __init__(self,api,verified):
+        self._api=api
+        self._verified_snapshot=verified
+        self.observed_heads=set()
+        self._last_head=None
+
+    def head(self):
+        head=l._sha(self._api.head())
+        snapshot=self._verified_snapshot()
+        # A definite previously seen tip reappearing after a different tip,
+        # or an already validated older ancestor, is not a forward race.
+        # Keep the complete set even if the underlying REST view later
+        # oscillates back to a new head.
+        require((head==self._last_head or head not in self.observed_heads)
+                and (snapshot is None or head==snapshot.head or head not in snapshot.ancestry),
+                "P10_FLOOR_ROLLBACK")
+        self.observed_heads.add(head)
+        self._last_head=head
+        return head
+
+    def __getattr__(self,name):
+        # P10 constructs only read-only APIs. Keep their existing local
+        # reader/cache/close behavior; do not wrap or alter writer instances.
+        return getattr(self._api,name)
+
+
+def track_heads(book):
+    # Scope is the owner result helper's single inquiry/book. All its
+    # retries and both sides of the Project lookup share these observations.
+    if not isinstance(book.api,ObservedHeadsAPI):
+        book.api=ObservedHeadsAPI(book.api,lambda:book._verified)
+    if not isinstance(book.witness.api,ObservedHeadsAPI):
+        book.witness.api=ObservedHeadsAPI(book.witness.api,lambda:book.witness._verified)
+
+
+def check_prefixes(book, floor, ls=None, ws=None, *, observation_fences=True):
     # Even during a mixed observation the independently validated per-repo
     # prefixes remain rollback fences. Do not reset them to obtain a match.
     for name, snap, api in (("ledger",ls,book.api),("witness",ws,book.witness.api)):
@@ -456,27 +506,33 @@ def check_prefixes(book, floor, ls=None, ws=None, *, fetch_fences=True):
         require(floor.value[name] in snap.ancestry
                 and getattr(floor.config,name+"_checkpoint") in snap.ancestry,
                 "P10_FLOOR_ROLLBACK")
-        if fetch_fences:
-            require(getattr(api,"fetch_race_heads",set()) <= snap.ancestry,
+        if observation_fences:
+            require((api.observed_heads | getattr(api,"fetch_race_heads",set())) <= snap.ancestry,
                     "P10_FLOOR_ROLLBACK")
 
 
 def checked_pair(book, floor):
+    track_heads(book)
     try:
         ls,ws=book.pair(allow_pending=True)
     except l.LedgerError as exc:
         code=str(exc)
         ls,ws=book._verified,book.witness._verified
-        check_prefixes(book,floor,ls,ws,fetch_fences=False)
+        # These caches may precede an observed new head. The old validated
+        # floor still applies now; prove all volatile fences only against
+        # the next complete pair, never erase them to make this pass.
+        check_prefixes(book,floor,ls,ws,observation_fences=False)
         if code=="LEDGER_FETCH_HEAD_CHANGED":
-            # The transport has retained the requested immutable head.
-            # A later successful pair must prove that head is an ancestor.
+            # The transport has retained both requested and fetched tips.
+            # A later successful pair must prove both are ancestors.
             raise ReaderError("P10_OBSERVATION_CHANGED") from None
         if code in ("WITNESS_HEAD_CHANGED","WITNESS_LEDGER_OPERATION_MISMATCH",
                     "WITNESS_LEDGER_HISTORY_MISMATCH") and ls is not None and ws is not None:
             # A stable mismatch is corruption, not transient. Only a new
-            # REST head is a reason to revalidate. Ancestry of BOTH prior
-            # validated snapshots is enforced by the existing readers.
+            # REST head is a reason to revalidate. The tracking adapters
+            # retain these rereads as well as the pair's own head checks.
+            # Ancestry of BOTH prior validated snapshots is enforced by
+            # the existing readers.
             lh,wh=book.api.head(),book.witness.api.head()
             if lh!=ls.head or wh!=ws.head:
                 raise ReaderError("P10_OBSERVATION_CHANGED") from None

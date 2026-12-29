@@ -174,3 +174,34 @@ owner管理の暗号化されたバックアップへ保全する。旧実行dir
 アンインストールはCLIを終了し、本人がP13のショートカットと独立実行dirのみ外す。
 state・適用申告記録を不用意に削除しない。不要になった保存データの削除は本人が別途判断する。
 ローカル撤去も既存のremote認可を停止する操作ではない。P12/P10/Secret/Private状態は保全する。
+
+## R11：公開情報の取得診断と一括追加の再試行
+
+一括追加は原子操作のままです。取得済みの行を含め、全targetの確認が
+揃わなければ設定案を変更しません。失敗画面には入力数・重複/既存除外数、
+確認済み（未追加）・取得失敗・未照会の件数、target別の固定診断を表示します。
+repository GETの失敗は代表targetの取得失敗、同repoの次のtargetや制限後の
+GET省略は未照会として明示します。過去の固定コード
+`PUBLIC_TARGET_RECHECK`、`PUBLIC_UNAVAILABLE`、`PUBLIC_BUDGET` 等は維持し、
+新しい内訳（`PUBLIC_TIMEOUT`、`PUBLIC_INTERRUPTED`、`PUBLIC_CONNECTION`、
+`PUBLIC_ACCESS_DENIED`、`PUBLIC_NOT_FOUND`、`PUBLIC_CALL_LIMIT`、
+`PUBLIC_TIME_BUDGET`、repository/content identity、種別、redirect、応答形式・上限等）
+で原因を区別します。404から「削除済み」と断定しません。
+
+通常GETの応答ヘッダーだけを利用し、Limit/Remaining/Reset/Retry-Afterが
+妥当な場合には残量・JST/UTC・再試行までの時間を表示します。
+欠落・不正は不明。残量0はprimary枯渇、正の残量とRetry-Afterを伴う
+403/429はsecondaryの可能性、証拠が不十分な429等は種類不明です。
+403のみではレート制限を確定しません。本文・例外全文・秘密は表示しません。
+診断用のrate_limit GETは行いません。成功応答で残量0を観測しても以降の
+不要GETを抑止し、同一セッション中の妥当なReset/Retry-After前の再試行も
+抑止します。時刻不明の制限時は当該batchを停止し、本人が回復を確認するまで
+操作を控えてください。自動再試行・待機はありません。
+
+メニュー14「直前失敗入力の再試行」は同一実行中に原子的な追加が
+取得/identity確認で失敗した場合だけ利用できます。入力済みの正規URLと
+イベントを表示し、明示 `RETRY` で現在の案・公開情報を再検証します。
+再入力時にも通常の検証を通し、既存イベントを暗黙拡張しません。
+失敗入力をstateに保存しないため、終了・再起動後は再入力してください。
+保存時の再照合が不完全な場合も従来の明示 SAVE_UNVERIFIED による
+未確認ローカル案の保全のみであり、remoteを変更しません。

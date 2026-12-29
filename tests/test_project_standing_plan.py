@@ -1037,6 +1037,196 @@ class R10Communication(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             p.PublicMetadata(opener=opener).observe([A])
 
+class R11StructuredDiagnostics(unittest.TestCase):
+    class HeaderOpener(Opener):
+        def __init__(self, headers_by_path=None):
+            super().__init__()
+            self.headers_by_path = headers_by_path or {}
+        def open(self, req, timeout):
+            result = super().open(req, timeout)
+            path = req.full_url.removeprefix("https://api.github.com/repos/")
+            result.headers = self.headers_by_path.get(path, {})
+            return result
+
+    def api(self, opener):
+        return p.PublicMetadata(opener=opener, now=lambda: NOW)
+
+    def http(self, status, headers=None):
+        return urllib.error.HTTPError("not printed", status, "PRIVATE-RAW", headers or {},
+                                          io.BytesIO(b"PRIVATE-RAW"))
+
+    def test_review_six_links_five_unique_rate_limit(self):
+        keys = [(REPO,25,"issue"), (OTHER,61,"issue"), (OTHER,75,"pr"),
+                (OTHER,92,"issue"), (OTHER,93,"issue"), (OTHER,61,"issue")]
+        op = self.HeaderOpener()
+        op.overrides[REPO] = self.http(403, {"x-ratelimit-limit":"60", "x-ratelimit-remaining":"0",
+                                              "x-ratelimit-reset":str(int((NOW+timedelta(minutes=22)).timestamp()))})
+        api = self.api(op)
+        menu = p.Menu(MemoryStore(), api, read=lambda _:"", write=lambda _:None, now=lambda:NOW)
+        menu.planner.new(END)
+        original = menu.planner.staged(), dict(menu.planner.history), dict(menu.planner.observations)
+        msg = []
+        menu.write = msg.append
+        with self.assertRaises(p.PlanError) as caught:
+            menu.add_targets(keys, ("working",))
+        batch = caught.exception.batch
+        self.assertEqual(str(caught.exception), "PUBLIC_TARGET_RECHECK")
+        self.assertEqual((batch.inputs,len(batch.targets),batch.calls),(6,5,1))
+        self.assertEqual(sum(o.attempted for o in batch.observations),1)
+        self.assertTrue(all(o.code=="PUBLIC_RATE_LIMIT" for o in batch.observations))
+        output="\n".join(msg)
+        for expected in ("入力: 6件","重複・既存除外後: 5件","取得失敗: 1件","未照会: 4件",
+                         "0 / 60","約22分","JST","設定案は変更していません。","PUBLIC_RATE_LIMIT"):
+            self.assertIn(expected,output)
+        self.assertNotIn("PRIVATE-RAW",output)
+        self.assertEqual((menu.planner.staged(),menu.planner.history,menu.planner.observations),original)
+
+    def test_success_response_zero_stops_unattempted_content_and_next_operation(self):
+        reset = NOW+timedelta(minutes=15)
+        now = [NOW]
+        op=self.HeaderOpener({REPO:{"X-RateLimit-Remaining":"0","X-RateLimit-Limit":"60",
+                                    "X-RateLimit-Reset":str(int(reset.timestamp()))}})
+        api=p.PublicMetadata(opener=op,now=lambda:now[0])
+        rows=api.observe([A,B,C])
+        self.assertTrue(all(not r.attempted and r.code=="PUBLIC_RATE_LIMIT" for r in rows.values()))
+        self.assertEqual(api.calls,1)
+        again=api.observe([A])
+        self.assertEqual(api.calls,0)
+        self.assertFalse(again[A].attempted)
+        now[0]=reset
+        op.headers_by_path.clear()
+        self.assertEqual(api.observe([A])[A].identity,identity(A))
+        self.assertEqual(api.calls,2)
+
+    def test_content_zero_confirms_current_then_stops(self):
+        op=self.HeaderOpener({REPO+"/issues/1":{"X-RateLimit-Remaining":"0","X-RateLimit-Limit":"60"}})
+        api=self.api(op)
+        rows=api.observe([A,B,C])
+        self.assertEqual(rows[A].identity,identity(A))
+        self.assertFalse(rows[B].attempted)
+        self.assertFalse(rows[C].attempted)
+        self.assertEqual(api.calls,2)
+
+    def test_rate_unknown_and_secondary_possible(self):
+        for status,h,kind in (
+            (429,{},"limited_unknown"),
+            (403,{"Retry-After":"120","X-RateLimit-Remaining":"12"},"secondary_possible"),
+            (403,{"Retry-After":"invalid"},"limited_unknown"),
+            (403,{"X-RateLimit-Remaining":"0"},"primary"),
+        ):
+            op=self.HeaderOpener(); op.overrides[REPO]=self.http(status,h)
+            api=self.api(op); rows=api.observe([A,C])
+            self.assertEqual(api.rate.kind,kind)
+            self.assertEqual(rows[A].code,"PUBLIC_RATE_LIMIT")
+            self.assertFalse(rows[C].attempted)
+            self.assertEqual(api.calls,1)
+            if kind=="secondary_possible":
+                self.assertIn("約2分","\n".join(p.rate_lines(api.rate,NOW)))
+        h={"X-RateLimit-Limit":"invalid\nPRIVATE","X-RateLimit-Remaining":"-3",
+           "X-RateLimit-Reset":"999999999999","Retry-After":"Thu, 29 Dec 2026 01:05:03 GMT"}
+        info=p.rate_info(h,NOW,429)
+        self.assertIsNone(info.limit);self.assertIsNone(info.remaining);self.assertIsNone(info.reset)
+        self.assertEqual(info.retry_at,NOW+timedelta(minutes=3))
+        self.assertNotIn("PRIVATE","\n".join(p.rate_lines(info,NOW)))
+
+    def test_403_denied_not_rate_limit_and_404_distinct(self):
+        for status,expected in ((403,"PUBLIC_ACCESS_DENIED"),(404,"PUBLIC_NOT_FOUND"),(503,"PUBLIC_HTTP_ERROR")):
+            op=self.HeaderOpener();op.overrides[REPO]=self.http(status)
+            rows=self.api(op).observe([A,B,C])
+            self.assertEqual(rows[A].diagnostic,expected)
+            self.assertTrue(rows[A].attempted)
+            self.assertFalse(rows[B].attempted)
+            self.assertEqual(rows[A].stage,"repository")
+            if status==403:
+                self.assertFalse(rows[C].attempted)
+                self.assertEqual(len(op.calls),1)
+            else:
+                self.assertEqual(rows[C].identity,identity(C))
+
+    def test_timeout_connection_interrupted_response(self):
+        for exc,expected,phase in (
+            (TimeoutError("PRIVATE"),"PUBLIC_TIMEOUT","open"),
+            (urllib.error.URLError(TimeoutError("PRIVATE")),"PUBLIC_TIMEOUT","open"),
+            (OSError("PRIVATE"),"PUBLIC_CONNECTION","open"),
+            (IncompleteRead(b"PRIVATE"),"PUBLIC_INTERRUPTED","body"),
+            (RemoteDisconnected("PRIVATE"),"PUBLIC_INTERRUPTED","open"),
+        ):
+            op=R10Communication.BrokenOpener(phase=phase,error=exc,path=REPO+"/issues/1")
+            rows=self.api(op).observe([A,B])
+            self.assertEqual(rows[A].code,"PUBLIC_UNAVAILABLE")
+            self.assertEqual(rows[A].diagnostic,expected)
+            self.assertEqual(rows[B].identity,identity(B))
+            self.assertNotIn("PRIVATE",p.observation_description(rows[A]))
+
+    def test_shorted_content_length_and_response_limit(self):
+        for length,expected in (("9999","PUBLIC_INTERRUPTED"),(str(p.MAX_RESPONSE+1),"PUBLIC_RESPONSE_LIMIT")):
+            op=self.HeaderOpener({REPO+"/issues/1":{"Content-Length":length}})
+            result=self.api(op).observe([A,B])
+            self.assertEqual(result[A].diagnostic,expected)
+            self.assertEqual(result[B].identity,identity(B))
+        malformed=R10Communication.BrokenOpener(path=REPO+"/issues/1",malformed=True)
+        self.assertEqual(self.api(malformed).observe([A])[A].diagnostic,"PUBLIC_RESPONSE")
+
+    def test_budget_diagnostics_distinct(self):
+        op=self.HeaderOpener()
+        with patch.object(p,"MAX_GETS",1):
+            rows=self.api(op).observe([A,B])
+        self.assertEqual(rows[A].diagnostic,"PUBLIC_CALL_LIMIT")
+        self.assertFalse(rows[A].attempted)
+        times=iter([0,121,122,123])
+        rows=p.PublicMetadata(opener=op,monotonic=lambda:next(times),now=lambda:NOW).observe([A,B])
+        self.assertEqual(rows[A].diagnostic,"PUBLIC_TIME_BUDGET")
+        self.assertFalse(rows[A].attempted)
+
+    def test_repository_content_kind_and_redirect_diagnostics(self):
+        op=self.HeaderOpener();op.overrides[REPO]={"id":501}
+        self.assertEqual(self.api(op).observe([A])[A].diagnostic,"PUBLIC_REPOSITORY_IDENTITY")
+        for field,value,diagnostic in (("number",2,"PUBLIC_CONTENT_IDENTITY"),("pull_request",{},"PUBLIC_KIND")):
+            op=self.HeaderOpener()
+            op.overrides[REPO+"/issues/1"]={"url":f"https://api.github.com/repos/{REPO}/issues/1",
+                "html_url":p.key_url(A),"id":1,"number":1,"updated_at":p.stamp(NOW),"state":"open",
+                "repository_url":f"https://api.github.com/repos/{REPO}",field:value}
+            self.assertEqual(self.api(op).observe([A])[A].diagnostic,diagnostic)
+        op=self.HeaderOpener();op.overrides[REPO]=self.http(301)
+        self.assertEqual(self.api(op).observe([A])[A].diagnostic,"PUBLIC_REDIRECT")
+
+    def test_partial_failure_atomic_and_retry_explicit(self):
+        api=FakeAPI()
+        api.overrides[B]=p.Observation(B,None,code="PUBLIC_UNAVAILABLE",
+                                      diagnostic="PUBLIC_TIMEOUT")
+        menu=p.Menu(MemoryStore(),api,read=lambda _:"",write=lambda _:None,now=lambda:NOW)
+        menu.planner.new(END)
+        old=menu.planner.staged()
+        with self.assertRaises(p.PlanError):
+            menu.add_targets([A,B],("working",))
+        self.assertEqual(menu.planner.staged(),old)
+        self.assertEqual(menu.failed_add,((A,B),("working",)))
+        del api.overrides[B]
+        out=[]; seq=iter(["14","cancel","14","RETRY","0","DISCARD"])
+        menu.read=lambda _: next(seq);menu.write=out.append
+        self.assertEqual(menu.run(),0)
+        self.assertEqual(api.calls,[[A,B],[A,B]])
+        self.assertEqual(set(menu.planner.proposal.items()),{A,B})
+        self.assertIsNone(menu.failed_add)
+        self.assertFalse(menu.store.writes)
+        self.assertIn("再試行候補","\n".join(out))
+
+    def test_identity_fence_structured_and_atomic(self):
+        api=FakeAPI(); planner=p.Planner(p.State(),api,now=lambda:NOW)
+        planner.new(END);planner.add([A],("working",));planner.remove([A])
+        api.overrides[A]=p.Observation(A,(501,888),"other","Open",NOW)
+        before=planner.staged()
+        with self.assertRaisesRegex(p.PlanError,"PUBLIC_IDENTITY") as caught:
+            planner.add([A,B],("review",))
+        self.assertEqual(caught.exception.batch.observations[0].diagnostic,"PUBLIC_CONTENT_IDENTITY")
+        self.assertEqual(planner.staged(),before)
+
+    def test_url_bad_vs_allowlist_and_message_safe(self):
+        for value,expected in (("http://bad","URL_INVALID"),("https://github.com/other/repo/issues/1","URL_NOT_ALLOWED"),
+                               ("https://github.com/dj-kata/dev-workflow/issues/2147483648","URL_INVALID")):
+            with self.assertRaisesRegex(p.PlanError,expected):
+                p.parse_url(value)
+
 
 if __name__ == "__main__":
     unittest.main()

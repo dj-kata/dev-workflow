@@ -9,3 +9,5 @@
 - Project自動更新（利用時）：〈対象・操作、実行ID/結果・反映確認済み／未確認／未反映、残る手動依頼／変更不要。非公開情報は非公開報告のみ〉
 
 検証欄では[根拠と結果](../verification.md)を区別。詳細は[別紙](verification-report.md)へのリンクでもよい。
+
+Projectが関係する場合は[Project更新記録書式](project-update.md)も参照し、本人の非公開報告と公開記録を分ける。

@@ -121,3 +121,7 @@ paths.json の配列の添字（0起算）で old-番号 の原本と導入先�
 
 [独立配置・初期移行・永続保留・本人確認の手順](docs/projectctl-owner-approval.md) を参照。
 既存P9/P11の認可・workerは変更せず、本人によるreview承認後だけ試験する。AIに承認用資格情報を渡さない。
+
+## P17 公開Actionsの稼働状況確認
+
+公開Actionsの稼働状況だけを確認する読取専用CLIは [定期巡回・受付処理の観測手順](docs/project-schedule-status.md) を参照。個別要求の処理結果・Project反映は別確認。

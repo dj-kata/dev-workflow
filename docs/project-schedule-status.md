@@ -30,6 +30,39 @@ py -3.12 tools/project_schedule_status.py --days 7
 C-PR1は独立CLIだけで、P12ショートカットへの組み込み、C-PR3のcron調整、通知、外部scheduler、常駐監視は行いません。
 終了コードは0=観測成功（注意表示があっても0）、1=一部観測不能・上限到達等、2=引数不正、130=中断です。いずれもProjectの処理結果を意味しません。
 
+## 固定版の独立配置更新と切り戻し（WSL）
+
+既存のWindowsショートカットが起動する `~/.local/lib/dev-workflow-p17/tools/project_schedule_status.py` の場所を変えず、本人が独立レビュー・承認した固定SHAの単一ファイルに更新します。Python標準ライブラリのみ（3.11以上、WSL 3.12系）。旧版へ戻すときも下記手順のSHAを既知の承認済み旧版（今回の導入元は `b08c5f4d5af749d170cf10b5f5292b52d511abad`）に替えます。レビュー未承認のDraftをそのまま導入しません。
+
+次の例は既存の公開管理元checkoutを指定し、**40桁の承認済みコミットSHAを明示**してbashで実行します。必要に応じて先にそのcheckoutで `git fetch origin main` を行い、承認済みコミットを取得します。現在の作業ブランチは変更しません。
+
+```bash
+bash <<'BASH'
+set -eu
+repo="$HOME/path/to/dev-workflow"  # 自分の管理元checkoutに置換
+sha='承認済み40桁のコミットSHAに置換'
+dst="$HOME/.local/lib/dev-workflow-p17/tools/project_schedule_status.py"
+rel=tools/project_schedule_status.py
+[[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+test "$(git -C "$repo" rev-parse --verify "$sha^{commit}")" = "$sha"
+test -f "$dst" && test ! -L "$dst"
+test -O "$dst" && test -O "$(dirname "$dst")"
+tmp=$(mktemp "$(dirname "$dst")/.p17-new.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+git -C "$repo" show "$sha:$rel" >"$tmp"
+test "$(git hash-object "$tmp")" = "$(git -C "$repo" rev-parse "$sha:$rel")"
+python3 "$tmp" --help >/dev/null  # ネットワークを使わない構文・引数確認
+backup=$(mktemp "$(dirname "$dst")/.p17-before.XXXXXX")
+cp --preserve=mode "$dst" "$backup"
+chmod --reference="$dst" "$tmp"
+mv -T -- "$tmp" "$dst"  # 同じディレクトリ内で置換
+printf 'installed SHA: %s\nbackup: %s\n' "$sha" "$backup"
+test "$(git hash-object "$dst")" = "$(git -C "$repo" rev-parse "$sha:$rel")"
+BASH
+```
+
+旧ファイルの退避は失敗時に確認するためのもので、通常のrollbackは承認済み旧SHAで同じ操作を行います。更新前後にCLIを終了し、配置先ディレクトリは本人だけが書けることを確認してください。ショートカットを作り直す必要はありません。更新後は通常モードを起動し、必要時だけ詳細モードを実行します。観測上限等による終了コード1は実環境の設定変更・再実行を促す根拠ではありません。
+
 ## 表示の読み方
 
 - 最終定期run生成：最新のscheduleイベント由来runの作成時刻と公開run状態、対象job（P9はprocess、P6はreconcile）の観測状態。
@@ -64,18 +97,20 @@ GitHub公開RESTのGETのみ。固定workflow metadata、runs一覧、特定run/
 | 項目 | 簡易 | 詳細 `--days N` |
 |---|---|---|
 | run検索期間 | 過去30日、scheduleと任意起動の各最新20件 | 簡易に追加して1〜30日のschedule |
-| GET上限 | 1 workflowあたり9、合計18 | 1 workflowあたり25、合計50 |
-| job照合 | 最新run優先・確認できる範囲、同じrun/attemptの結果を共有 | 残予算で対象jobを照合 |
+| GET上限 | 1 workflowあたり13、合計26 | 1 workflowあたり25、合計50（うち成功探索は最大17、残り8以上を詳細履歴・job用に確保） |
+| job照合 | 最新run→有望候補→未確認の新しいrun、同じrun/attemptの結果を共有 | 同じ探索、残予算で対象jobを照合 |
 | 詳細runページ | 取得しない | UTC日次窓、1ページmax100、workflowごと最大12ページ（再取得も含む） |
-| 時間予算 | 120秒 | 240秒 |
+| 時間予算 | 180秒 | 300秒 |
 
-通常は各workflow metadata 1、schedule一覧1、任意一覧1、必要なjob 1〜2の計4〜5GET、双方8〜10GETを目安とします。対象job未確認等がある場合は上限まで増えます。個々の通信timeoutは15秒または残予算の小さい方。全体時間予算は各GET開始前・応答後に確認します（OS/ネットワークの処理による終了遅延はあり得ます）。同一呼出しで自動再試行・待機・dispatchはしません。
+通常は各workflow metadata 1、schedule一覧1、任意一覧1、必要なjob 1〜2の計4〜5GET、双方8〜10GETを目安とします。対象job未確認等がある場合は上限まで増えます。R9では連続SKIP時の探索を改善しました。両履歴の最新runの対象jobを確認した後、run全体のconclusion=successを候補選択のヒントとして各履歴最大2件を交互に照会し、候補までの新しいrunの対象jobも結論に関係なく作成順で交互に確認します。同じrun ID/attemptの照会を共有します。成功・非成功・未確認は実際の対象job応答から判断し、runのSKIP・failure・cancelled等を成功なしと推定しません。成功候補を発見しても、それより新しいrunを全て確認できない場合は `newer_unconfirmed=true`（より新しいrun等が未確認）、部分観測・exit1のままです。最新20件の外にある成功は追加探索せず未観測とします。既存JSONキー・診断コードは維持します。
+
+8件連続SKIPの本人報告相当では、定期・任意一覧・metadata 3GET、定期最新job 1GET、連続SKIPのjob 8GET、直前成功のjob 1GETが必要（P9計13GET）。従来の9GETでは全件証明できません。通常探索上限は9→13（両workflow最大26GET）、詳細は成功探索9→17、詳細全体25/50GETを維持しました。通信が遅い環境でも追加の照合を試みられるよう時間予算を通常120→180秒、詳細240→300秒に変更しました。成功候補だけを取得した場合や異常結論の複数runからなる履歴で追加のjob取得を要する場合も、縮約推論で未確認を消さず停止します。個々の通信timeoutは15秒または残予算の小さい方。全体時間予算は各GET開始前・応答後に確認します（OS/ネットワークの処理による終了遅延はあり得ます）。同一呼出しで自動再試行・待機・dispatchはしません。
 
 詳細統計では、簡易のschedule一覧が過去30日の固定cutoff内で全件取得済み・診断なしの場合に限り、同じ観測集合を指定期間で絞り込みます。この場合はrunを再取得しないので、その後のrun追加や変更は観測しません。同じcutoffのschedule/任意一覧の共通範囲に矛盾を検出した場合は追加読取で矛盾を隠さず、取得済みの部分件数だけを表示します。追加の詳細履歴を取得した場合も両簡易一覧と双方向比較します。同一IDの属性差、完全取得した共通期間からの欠落、または不完全一覧で観測した最古runの作成秒より新しいrunの欠落を検出します。20件目と同じ作成秒で片側が不完全な場合はAPIの秒内順序を仮定せず、欠落と断定しません。詳細期間より古いrunや簡易観測範囲より古い詳細runの追加は矛盾ではありません。この比較のためのGETは追加しません。対象jobは同じrun/attemptを個別確認し、取得できなければ不完全のままです。それ以外の場合は非重複のUTC日付窓を使い、固定cutoff内でAPIが返した観測runを集計します。1000件検索上限、ページ数・呼出数・時間・応答サイズ上限、件数不一致、run ID重複/attempt変化、作成順・窓不一致、ページ移動又は不正Linkの検出時は完全統計を出しません。複数ページ窓では最初のページを再取得し変化を検知します。APIに原子的snapshotの保証はなく、一度も観測できなかった削除・追加等を完全検出する方式ではありません。高頻度の履歴で1〜30日の全jobを確認すると無認証REST枠を超え得るため、初期版は小さい予算を守り、不完全を明示します。run生成自体がなかったか、設定で無効だったか、削除・その他の観測漏れかは公開履歴から断定しません。
 
-429、rate limitを示す403、Retry-Afterのあるエラー、応答残枠0では以後のGETを止め、取得済みの結果を部分表示。Retry-Afterを秒にできる場合は表示し、自動再試行はしません。通常403/404、5xx、timeout・通信失敗、不正JSON/時刻も固定診断で停止または観測不能とします。匿名RESTはIP単位の共有枠（60件/時）なので、詳細統計は繰り返し実行しないでください。別ツール・他者との共有IPで枠を使い切ったり、通信障害が発生しても処理を推測しません。
+「CLI内API呼出上限（GitHub側レート制限とは別）」はこのCLIの予算、対して「GitHub側レート制限等で停止」は外部APIの制限応答等です。429、rate limitを示す403、Retry-Afterのあるエラー、応答残枠0では以後のGETを止め、取得済みの結果を部分表示。Retry-Afterを秒にできる場合は表示し、自動再試行はしません。通常403/404、5xx、timeout・通信失敗、不正JSON/時刻も固定診断で停止または観測不能とします。匿名RESTはIP単位の共有枠（60件/時）なので、詳細統計は繰り返し実行しないでください。別ツール・他者との共有IPで枠を使い切ったり、通信障害が発生しても処理を推測しません。
 
-根拠：[GitHub Actions schedule](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)、[workflow runs](https://docs.github.com/en/rest/actions/workflow-runs)、[REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)。定期起動は高負荷等により遅延・欠落し得ます。生成されないscheduler自身に依存する監視は常時通知を保証できません。
+根拠：[GitHub Actions schedule](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)、[workflow runs](https://docs.github.com/en/rest/actions/workflow-runs)、[workflow jobs](https://docs.github.com/en/rest/actions/workflow-jobs)、[job条件](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions)、[job依存関係](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-jobs)、[REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)。定期起動は高負荷等により遅延・欠落し得ます。生成されないscheduler自身に依存する監視は常時通知を保証できません。
 
 ## 観測が不十分な場合
 

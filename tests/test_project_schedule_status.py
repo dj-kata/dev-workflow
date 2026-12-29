@@ -852,6 +852,188 @@ class ScheduleStatusTests(unittest.TestCase):
             self.assertIsNone(t["schedule_success"]["job"])
             self.assertIn("call_limit", t["diagnostics"])
 
+    def r9_fixture(self, target=P9, skips=8):
+        """本人の観測と同様に定期5件、任意起動成功2件、連続SKIP。"""
+        fake = Fake()
+        for t, newest, states in (
+            (P9, 52436770283, ("success", "success", "skipped", "success", "skipped")),
+            (P6, 62436770283, ("success", "success", "success", "success", "skipped")),
+        ):
+            for index, conclusion in enumerate(states):
+                raw = run(t, newest-index, created=at(hours=4+index*7),
+                          conclusion=conclusion)
+                fake.add(t, raw, job(raw, t, conclusion=conclusion))
+        offset = 10000000000 if target == P6 else 0
+        recent, previous = 52447276016 + offset, 52446579122 + offset
+        for ident, minutes in ((recent, 90), (previous, 100)):
+            raw = run(target, ident, event="workflow_dispatch", created=at(minutes=minutes))
+            fake.add(target, raw, job(raw, target))
+        for index in range(skips):
+            raw = run(target, 52474730879+offset-index,
+                      event="issue_comment" if target == P9 else "workflow_dispatch",
+                      created=at(minutes=index+1), conclusion="skipped")
+            fake.add(target, raw, job(raw, target, conclusion="skipped"))
+        return fake, recent, previous
+
+    def test_r9_owner_eight_skipped_normal_detail_and_cli(self):
+        for days, expected in ((None, 17), (7, 25)):
+            with self.subTest(days=days):
+                fake, recent, _ = self.r9_fixture()
+                report = fake.report(days)
+                info = report["targets"][0]
+                self.assertEqual(report["api_calls"], expected)
+                self.assertFalse(report["partial"])
+                self.assertEqual(info["schedule_success"]["run"]["run_id"], 52436770283)
+                self.assertEqual(info["any_run"]["run_id"], 52474730879)
+                self.assertEqual(info["any_job"]["state"], "skipped")
+                self.assertEqual(info["any_success"]["run"]["run_id"], recent)
+                self.assertFalse(info["any_success"]["newer_unconfirmed"])
+                self.assertEqual(info["diagnostics"], [])
+                if days:
+                    self.assertEqual(info["statistics"]["target_job_success_observed"], 3)
+                    self.assertEqual(info["statistics"]["target_job_unknown"], 0)
+                    self.assertTrue(info["statistics"]["job_statistics_complete"])
+                # 対象jobはrun結論ではなく明示GET。最新・候補・より新しい8件。
+                jobs = [request.full_url for request, _ in fake.requests if "/jobs?" in request.full_url]
+                for ident in range(52474730879-7, 52474730879+1):
+                    self.assertEqual(sum(f"/runs/{ident}/" in url for url in jobs), 1)
+                self.assertEqual(sum(f"/runs/{recent}/" in url for url in jobs), 1)
+                self.assertLess(next(i for i, url in enumerate(jobs) if f"/runs/{recent}/" in url),
+                                next(i for i, url in enumerate(jobs) if "/runs/52474730878/" in url))
+                for as_json in (False, True):
+                    args = (["--days", str(days)] if days else []) + (["--json"] if as_json else [])
+                    with patch.object(s, "observe", return_value=report), patch("sys.stdout", new_callable=StringIO) as out:
+                        self.assertEqual(s.main(args), 0)
+                        if as_json:
+                            self.assertEqual(json.loads(out.getvalue())["targets"][0]["any_success"]["run"]["run_id"], recent)
+                        else:
+                            self.assertIn(f"run {recent}", out.getvalue())
+                            self.assertNotIn("API呼出上限", out.getvalue())
+
+    def test_r9_skip_lengths_both_targets_and_modes(self):
+        for target in s.TARGETS:
+            for days in (None, 7):
+                for skips in (0, 1, 5, 8, 10, 19, 20, 25):
+                    with self.subTest(target=target.name, days=days, skips=skips):
+                        fake, recent, _ = self.r9_fixture(target, skips)
+                        report = fake.report(days)
+                        info = report["targets"][s.TARGETS.index(target)]
+                        all_limit = s.DETAIL_CALLS if days else s.QUICK_CALLS
+                        self.assertLessEqual(info["api_calls"], all_limit)
+                        self.assertLessEqual(report["api_calls"], 2*all_limit)
+                        if skips < s.QUICK_ROWS:
+                            self.assertEqual(info["any_success"]["run"]["run_id"], recent)
+                        else:
+                            self.assertIsNone(info["any_success"]["run"])
+                        proven = skips <= (12 if days else 8)
+                        self.assertEqual(info["any_success"]["newer_unconfirmed"], not proven)
+                        self.assertEqual(report["partial"], not proven)
+                        if not proven:
+                            self.assertIn("call_limit", info["diagnostics"])
+                            # 履歴範囲外の候補を推測していない。
+                            self.assertFalse(info["any_success"]["exhaustive"])
+
+    def test_r9_success_hint_requires_attempt_job_success(self):
+        for missing in ("skipped", "failure", "unknown", "attempt_mismatch"):
+            with self.subTest(missing=missing):
+                f, recent, previous = self.r9_fixture(skips=5)
+                raw = next(r for r in f.rows[P9.workflow_id] if r["id"] == recent)
+                if missing == "unknown":
+                    f.jobs[(recent, 1)] = []
+                elif missing == "attempt_mismatch":
+                    f.jobs[(recent, 1)] = [dict(job(raw), run_attempt=2)]
+                else:
+                    f.jobs[(recent, 1)] = [job(raw, conclusion=missing)]
+                r = f.report()
+                t = r["targets"][0]
+                self.assertEqual(t["any_success"]["run"]["run_id"], previous)
+                self.assertEqual(t["any_success"]["newer_unconfirmed"], missing in ("unknown", "attempt_mismatch"))
+                self.assertEqual(r["partial"], missing in ("unknown", "attempt_mismatch"))
+
+    def test_r9_never_infer_skip_failure_cancelled_target_job(self):
+        for conclusion in ("skipped", "failure", "cancelled"):
+            with self.subTest(conclusion=conclusion):
+                f, recent, _ = self.r9_fixture(skips=5)
+                # run全体は非成功だが、最新でない2番目の対象jobは成功。
+                raw = next(r for r in f.rows[P9.workflow_id] if r["id"] == 52474730878)
+                raw["conclusion"] = conclusion
+                f.jobs[(raw["id"], 1)] = [job(raw)]
+                r = f.report()
+                t = r["targets"][0]
+                self.assertEqual(t["any_success"]["run"]["run_id"], raw["id"])
+                self.assertFalse(t["any_success"]["newer_unconfirmed"])
+                self.assertFalse(r["partial"])
+
+    def test_r9_queued_in_progress_latest_verified(self):
+        for status in ("queued", "in_progress"):
+            with self.subTest(status=status):
+                f, recent, _ = self.r9_fixture(skips=1)
+                raw = next(r for r in f.rows[P9.workflow_id] if r["id"] == 52474730879)
+                raw.update(status=status, conclusion=None)
+                f.jobs[(raw["id"], 1)] = [job(raw, status=status, conclusion=None)]
+                r = f.report()
+                self.assertFalse(r["partial"])
+                self.assertEqual(r["targets"][0]["any_job"]["state"], status)
+                self.assertEqual(r["targets"][0]["any_success"]["run"]["run_id"], recent)
+
+    def test_r9_shared_candidate_fetched_once_per_attempt(self):
+        f = Fake()
+        old = run(ident=99, created=at(hours=3), attempt=2)
+        f.add(P9, old, job(old))
+        for i in range(8):
+            r = run(ident=200+i, created=at(minutes=i+1), conclusion="skipped")
+            f.add(P9, r, job(r, conclusion="skipped"))
+        info = f.report()["targets"][0]
+        self.assertEqual(info["schedule_success"]["run"]["run_attempt"], 2)
+        self.assertEqual(info["any_success"]["run"]["run_id"], 99)
+        self.assertFalse(info["any_success"]["newer_unconfirmed"])
+        self.assertEqual(sum("/runs/99/attempts/2/jobs" in request.full_url
+                             for request, _ in f.requests), 1)
+
+    def test_r9_403_429_and_network_failure_not_hidden_by_candidate_success(self):
+        for reason, diagnostic in ((403, "http_403"), (429, "rate_limit"), (None, "network_error")):
+            with self.subTest(reason=reason):
+                f, recent, _ = self.r9_fixture(skips=5)
+                path = f"{s.PREFIX}/actions/runs/52474730878/attempts/1/jobs"
+                calls = 0
+                def override(url, seen_path, q, count):
+                    nonlocal calls
+                    if seen_path == path:
+                        calls += 1
+                        if reason is None:
+                            raise URLError("secret")
+                        raise HTTPError(url, reason, "secret", {}, BytesIO(b"private"))
+                f.override = override
+                r = f.report()
+                t = r["targets"][0]
+                self.assertEqual(t["any_success"]["run"]["run_id"], recent)
+                self.assertTrue(t["any_success"]["newer_unconfirmed"])
+                self.assertTrue(r["partial"])
+                self.assertIn(diagnostic, t["diagnostics"])
+                self.assertEqual(calls, 1)
+                rendered = s.render(r)
+                self.assertNotIn("secret", rendered)
+                if reason == 429:
+                    self.assertIn("GitHub側レート制限", rendered)
+                    self.assertNotIn("CLI内API呼出上限", rendered)
+                    self.assertEqual(r["targets"][1]["api_calls"], 0)
+
+    def test_r9_budget_diagnostics_partial_json(self):
+        for days in (None, 7):
+            f, recent, _ = self.r9_fixture(skips=19)
+            r = f.report(days)
+            self.assertTrue(r["partial"])
+            self.assertTrue(r["targets"][0]["any_success"]["newer_unconfirmed"])
+            self.assertEqual(r["targets"][0]["any_success"]["run"]["run_id"], recent)
+            self.assertIn("CLI内API呼出上限", s.render(r))
+            self.assertIn("より新しいrun等が未確認", s.render(r))
+            for as_json in (False, True):
+                args = (["--days", str(days)] if days else []) + (["--json"] if as_json else [])
+                with patch.object(s, "observe", return_value=r), patch("sys.stdout", new_callable=StringIO) as out:
+                    self.assertEqual(s.main(args), 1)
+                    if as_json:
+                        self.assertTrue(json.loads(out.getvalue())["targets"][0]["any_success"]["newer_unconfirmed"])
+
     def test_cli_json_and_exit_code(self):
         for detail in (None, 1):
             fake = self.normal()

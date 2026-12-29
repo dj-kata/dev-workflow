@@ -330,13 +330,16 @@ class ScheduleInstall(unittest.TestCase):
             for args in ([], ["--days", "7"], ["--json"], ["--days", "7", "--json"]):
                 with self.subTest(args=args):
                     fixture = ScheduleStatusTests().normal()
-                    def observe(*, days):
+                    def observe(*, days, progress=None):
                         api = installed.PublicAPI(detail=days is not None, opener=fixture,
-                                                  utcnow=lambda: NOW, clock=lambda: 0)
+                                                  utcnow=lambda: NOW, clock=lambda: 0, progress=progress)
                         return original_observe(days=days, api=api, now=NOW)
                     with patch.object(installed, "observe", side_effect=observe), \
-                            patch("sys.stdout", new_callable=StringIO) as out:
+                            patch("sys.stdout", new_callable=StringIO) as out, \
+                            patch("sys.stderr", new_callable=StringIO) as err:
                         self.assertEqual(installed.main(args), 0)
+                    self.assertIn("観測終了", err.getvalue())
+                    self.assertNotIn("観測終了", out.getvalue())
                     if "--json" in args:
                         report = json.loads(out.getvalue())
                         self.assertFalse(report["partial"])

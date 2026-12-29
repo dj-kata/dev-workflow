@@ -12,6 +12,10 @@ from tools import project_standing_plan as p
 from test_project_standing_plan import FakeAPI, NOW, raw
 
 ROOT = Path(__file__).resolve().parents[1]
+REVIEWED_P13 = "43e401b8df10cf351e83e697158e74fe86ad0ff2"
+REVIEWED_P17 = "423e6ed7d40aa8fab0d0567b8ef0947b309ab77c"
+MERGED_BASE = "c72eb61ee51433dfaeebf51cfba9e3b5c28d0c8f"
+REVIEWED_PR72 = "55e9abf819f0363f90a8385136842778607b35f3"
 FILES = (
     "tools/project_standing_plan.py", "tools/project-standing-plan-shortcut.ps1",
     "tools/project_config.json", "tools/project_api.py", "tools/project_update.py",
@@ -270,3 +274,93 @@ class R13Install(unittest.TestCase):
         self.dest.symlink_to(moved, target_is_directory=True)
         self.assertNotEqual(self.run_script("update").returncode, 0)
         self.verify(moved, self.old)
+
+    def _git_version(self, sha):
+        def git(*args):
+            return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
+        self.assertEqual(git("rev-parse", "--verify", sha + "^{commit}"), sha)
+        return sha, git("rev-parse", sha + "^{tree}")
+
+    def _independent_runtime(self):
+        # Preserve original P13 shortcut flags; test P17's documented isolated
+        # invocation alongside P13 at the historical (different) version.
+        hostile = self.home / "hostile"
+        env = dict(self.env, PYTHONPATH=str(hostile), PYTHONUSERBASE=str(hostile))
+        for cmd, args, input_text in (
+                (["-E", "-s", "-B", str(self.dest / FILES[0])], ["status"], None),
+                (["-E", "-s", "-B", str(self.dest / FILES[0])],
+                 ["--hold-on-exit", "menu"], "0\n"),
+                (["-I", "-B", str(self.p17)], ["--days", "7", "--help"], None)):
+            result = subprocess.run(
+                ["/usr/bin/python3", *cmd, *args], cwd=hostile,
+                env=env, text=True, input=input_text, capture_output=True, timeout=10)
+            self.assert_ok(result)
+        self.assertEqual(self.p17.read_bytes(), self.p17_bytes)
+        self.assertEqual(self.p17.stat().st_ino, self.p17_inode)
+        self.assertEqual((self.p17.parent.parent / "REVIEWED_SHA").read_bytes(),
+                         (REVIEWED_P17 + "\n").encode())
+
+    def _reviewed_r4_transition(self, sha):
+        self.repo = ROOT
+        self.old, self.oldtree = self._git_version(sha)
+        self.new, self.newtree = self._git_version(
+            subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,
+                                    text=True).strip())
+        if self.old == self.new:
+            self.skipTest("R4 upgrade requires a newer committed HEAD")
+        self.backup = self.dest.with_name(self.dest.name + ".previous-" + self.old)
+        hostile = self.home / "hostile"
+        hostile.mkdir()
+        # Both cwd (standalone invocation) and environment search path must
+        # be ignored. P13 installer uses stdin, where -I protects cwd imports.
+        for directory in (hostile, self.home):
+            for module in ("json", "pathlib", "project_api", "project_api_budget",
+                           "project_public_budget", "project_public_budget_core", "api_budget"):
+                (directory / (module + ".py")).write_text(
+                    'raise RuntimeError("unexpected external import")', encoding="utf-8")
+        self.env.update(PYTHONPATH=str(hostile), PYTHONUSERBASE=str(hostile))
+        self.p17 = self.home / ".local/lib/dev-workflow-p17/tools/project_schedule_status.py"
+        self.p17.parent.mkdir(parents=True, mode=0o700)
+        self.p17_bytes = subprocess.check_output(
+            ["git", "show", REVIEWED_P17 + ":tools/project_schedule_status.py"], cwd=ROOT)
+        self.p17.write_bytes(self.p17_bytes)
+        self.p17.chmod(0o600)
+        self.p17.parent.parent.chmod(0o700)
+        marker = self.p17.parent.parent / "REVIEWED_SHA"
+        marker.write_bytes((REVIEWED_P17 + "\n").encode())
+        marker.chmod(0o600)
+        self.p17_inode = self.p17.stat().st_ino
+        self.install_old()
+        with p.LocalStore(self.state) as store:
+            planner = p.Planner(store.load(), FakeAPI(), now=lambda: NOW)
+            planner.import_policy(raw(), owner_applied=True)
+            store.save(replace(planner.state, draft=planner.proposal))
+        before = self.snapshot()
+        self._independent_runtime()
+        self.assertEqual(self.snapshot(), before)
+        self.assert_ok(self.run_script("update"))
+        self.verify(self.dest, self.new)
+        self.verify(self.backup, self.old)
+        self._independent_runtime()
+        self.assertEqual(self.snapshot(), before)
+        self.assert_ok(self.run_script("rollback", old=(self.new, self.newtree),
+                                       new=(self.old, self.oldtree)))
+        self.verify(self.dest, self.old)
+        self.verify(self.backup, self.old)
+        self._independent_runtime()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_r4_reviewed_pr68_to_head_and_rollback_mixed_versions(self):
+        self.assertEqual(self._git_version(REVIEWED_P13)[1],
+                         "0530d3f10ade4f7bf5e18aade5c862b8e32a6750")
+        self._reviewed_r4_transition(REVIEWED_P13)
+
+    def test_r4_merged_main_to_head_and_rollback_mixed_versions(self):
+        self.assertEqual(self._git_version(MERGED_BASE)[1],
+                         "723a30e17d85278de5d5b2dad4a18b5163b6ac1c")
+        self._reviewed_r4_transition(MERGED_BASE)
+
+    def test_r7_reviewed_pr72_to_head_and_rollback_mixed_versions(self):
+        self.assertEqual(self._git_version(REVIEWED_PR72)[1],
+                         "2c5358b82eab342e4dbb1c4e41aa853b17e1341e")
+        self._reviewed_r4_transition(REVIEWED_PR72)

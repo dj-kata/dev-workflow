@@ -63,7 +63,8 @@ GitHub Projects 自動更新管理（A1a・ローカル案のみ）
 9. 既知policy明示import    10. 新規空案
 11. 未保存変更破棄    12. ローカル案破棄
 13. 本人適用記録表示    14. 直前失敗入力の再試行
-15. 安全上の注意・ヘルプ    0. 終了
+15. 安全上の注意・ヘルプ    16. 前回観測一覧（API使用なし）
+0. 終了
 ```
 
 - 初回は remote 状態を確認できないため「既知policyなし」「本人適用記録なし」と表示する。
@@ -80,6 +81,9 @@ GitHub Projects 自動更新管理（A1a・ローカル案のみ）
   `https://github.com/dj-kata/dev-workflow/issues/1`、`https://github.com/dj-kata/sdvx_helper/pull/2`。
   同一targetの重複はまとめ、既存イベントは保持する。同じ番号でも別repoなら別対象。
   IssueとPRの同repo同番号の混同は拒否する。
+- 16は同一セッション内の前回の公開観測をAPI呼出しなしで表示する。追加成功直後に
+  一覧を開く場合にも16を使用できる。観測時刻・経過・取得不能・期限切れを区別し、
+  現在の公開情報や認可の証拠とは見なさない。1は従来どおり公開情報をfresh再取得する。
 - 1でrepo別の対象/型/番号・許可event、identity一致した公開タイトルとOpen／Closed／Merged、
   公開revisionを表示する。取得不能やidentity変更は理由コードを示し、旧対象に新identityを
   自動で結び直さない。既知・適用申告・保存案間の数値identityとrepo IDの矛盾を拒否し、
@@ -200,6 +204,38 @@ GET省略は未照会として明示します。過去の固定コード
 保存時の再照合が不完全な場合も従来の明示 SAVE_UNVERIFIED による
 未確認ローカル案の保全のみであり、remoteを変更しません。
 
+## P19 PR1：表示キャッシュとAPI予算（方式A）
+
+初回・再起動直後に以前の公開観測は引き継ぎません。16の表示専用キャッシュは
+セッション内だけで管理し、期限は10分です。未取得・期限切れ・時計矛盾・取得失敗は
+最新情報が確認できていないと表示します。行ごとの最終観測時刻を表示するため、
+異なる取得時点の値を一つの現在snapshotと解釈しないでください。追加・再取得失敗の後に
+以前の観測が残っていても、それは今回の成功を意味しません。
+取得元のidentity/visibilityの矛盾も新しい成功として取り込みません。
+
+追加、既知policy import、一覧1、整理6、変更案の保存前照合8等の認可に関係する確認は
+必ず今回のfresh GETによる観測です。16の表示だけで完了・整理候補を確定したり、
+残量不足により今回のGETが0件の操作を成功と扱ったりしません。
+`SAVE_UNVERIFIED` は従来の未確認ローカル案保全のみであり、認可・適用の証明ではありません。
+
+操作前に必要なGET数の見積り、今回のGET試行数・内部上限、
+匿名API残量、リセット予定（UTC/JST）を表示します。通常GETの応答ヘッダーのみ使用し、
+5分以内の妥当な観測を見積りに利用します。古い値・時計矛盾・残量不明は現在値とみなさず、
+残量枯渇/Retry-Afterによる停止を早めません。匿名残量5件の余裕は見積り目安で、
+共有枠の予約ではありません。不足時は不要なGETを抑制し、期限経過後等の再取得は
+本人の明示操作によります。認証へfallbackしません。
+進捗表示、固定診断のために追加GETは行いません。
+UTCとJSTの両方で表示可能な時刻のみを予算情報に採用します。範囲外の時刻は固定診断・残量不明とし、
+UTCで有効な停止期限は表示不能でも内部のserver fenceとして維持します。
+他のヘッダーが不正でも、有効な残量0・Retry-Afterによる停止を解除しません。
+
+合成比較（5対象、2repo、重複URL1件、P17の8連続SKIP条件）は、
+追加・明示再一覧・保存の各7GET＋P17簡易17/詳細25＝63GET。
+追加直後の再一覧を16にした場合だけ7GETを削減して56GET、
+さらにP17詳細が簡易内容も含むため同目的の二重起動を避ければ39GETです。
+後者の17GETは操作の重複回避であり通信のキャッシュ削減ではありません。
+同じすべてのfresh操作の必要数63GETを変えず、GitHubの実残量によっては完遂できません。
+
 ## R12：期限と日常操作
 
 通常の新規案は **10→プリセット3（7日間）→SET、2→複数URL貼付＋空行→イベント選択、7→8→SAVE**。
@@ -220,12 +256,27 @@ GET省略は未照会として明示します。過去の固定コード
 既存のP13ウィンドウをすべて閉じ、未保存変更の処置を完了する。検査・置換中は
 ショートカットやCLIを新たに起動しない。管理元の公開checkoutを準備し、そのrepo内で
 下記を **zshからそのままbash heredocとして実行** する。先頭6項目だけ変更する。
-現在の本人環境 b08c5f4/27bb9b31… を旧版の例にしている。NEW_SHA/NEW_TREEは
+P19 PR1の旧版として#68の本人承認済み固定版を例にしている。実際の旧版の照合には、
+以下のうち本人の導入済み・承認済みの組を使用する。NEW_SHA/NEW_TREEは
 独立レビュー・本人承認により別途確認した完全40桁を指定する（短縮SHA、main、HEAD不可）。
 REPOには承認済みcommitを持つローカルrepoの絶対パスを指定する（任意のcwdから実行可能）。
 checkoutに未取得のcommitは先に公開repoから取得する。読み取り専用の既存checkoutでも、
 一時bare repoでもよい。手順自身はbranch/checkoutを変更せず、networkや追加認証は不要。
 記録単独では真正性を保証しない。
+
+| 確認済みの候補 | コミットSHA | tree SHA |
+|---|---|---|
+| #68 独立レビュー版 | `43e401b8df10cf351e83e697158e74fe86ad0ff2` | `0530d3f10ade4f7bf5e18aade5c862b8e32a6750` |
+| #67/#68 マージ後の統合版 | `c72eb61ee51433dfaeebf51cfba9e3b5c28d0c8f` | `723a30e17d85278de5d5b2dad4a18b5163b6ac1c` |
+
+P19 PR1ではP17と共有する予算・時刻・ヘッダー検証コードを開発時の同一生成範囲として
+両CLIへ組み込み、回帰試験で一致を確認する。実行時に新たな共通helperをimportする方式より、
+P13の既存11ファイル・P17の単一ファイル、固定パス、既存起動引数、別版の独立配置、
+旧版切り戻しを小さな変更で維持できる。既存P13の実行引数 `-E -s -B` は変えない。
+インストーラ本体の標準入力コードだけは `-I -B` で起動し、cwdやPYTHONPATHを隔離する。
+既存の検証済みディレクトリからのみ明示的に旧LocalStoreを読み込み、
+実行時の新helper不足や版不一致を生じない構成とする。未知・欠落・改変ファイルは
+従来の固定SHA照合で停止し、別の場所から読み込むfallbackはない。
 
 - 初回：MODE=install、OLD_SHA/OLD_TREEは使用しない。
   既存配置も専用stateディレクトリも存在しない場合だけ初回処理する。
@@ -234,7 +285,7 @@ checkoutに未取得のcommitは先に公開repoから取得する。読み取�
 - rollback：MODE=rollback、OLD_*に現在の新版、NEW_*に戻す承認済み旧版を指定。
   置換前に保存した同一SHAのbackupを全照合し、同じ方式で新しい旧版stageを生成する。
   バージョン遡行が状態schemaと安全性の面で許容されることを本人が先に判断する。
-  このR13とb08c5f4間のstate schema v1は変更なし。
+  R13とP19 PR1間のstate schema v1は変更なし。
 - 同じSHAへの再実行：現在版を全照合して正常終了する（既存の正しいmarkerが必要）。
   更新・rollback・初回とも同名backupを上書きしない。
 
@@ -250,11 +301,11 @@ set -euo pipefail
 umask 077
 MODE=update
 REPO="$HOME/path/to/reviewed/dev-workflow"
-OLD_SHA=b08c5f4d5af749d170cf10b5f5292b52d511abad
-OLD_TREE=27bb9b31b258fc5438a8e011fb4d14aba6873cb0
+OLD_SHA=43e401b8df10cf351e83e697158e74fe86ad0ff2
+OLD_TREE=0530d3f10ade4f7bf5e18aade5c862b8e32a6750
 NEW_SHA=REPLACE_WITH_REVIEWED_FULL_SHA
 NEW_TREE=REPLACE_WITH_REVIEWED_FULL_TREE
-/usr/bin/python3 -E -s -B - "$MODE" "$REPO" "$OLD_SHA" "$OLD_TREE" "$NEW_SHA" "$NEW_TREE" <<'PYUPDATE' || exit $?
+/usr/bin/python3 -I -B - "$MODE" "$REPO" "$OLD_SHA" "$OLD_TREE" "$NEW_SHA" "$NEW_TREE" <<'PYUPDATE' || exit $?
 import io, os, re, stat, subprocess, sys, tarfile, tempfile
 from pathlib import Path
 

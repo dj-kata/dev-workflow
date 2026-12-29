@@ -1289,5 +1289,187 @@ class ScheduleStatusTests(unittest.TestCase):
             self.assertEqual(exc.exception.code, 2)
 
 
+    @staticmethod
+    def quota_headers(remaining):
+        return {"X-RateLimit-Limit": "60",
+                "X-RateLimit-Remaining": str(remaining),
+                "X-RateLimit-Reset": str(int((NOW + timedelta(minutes=10)).timestamp())),
+                "X-RateLimit-Resource": "core"}
+
+    def quota_fake(self, fake, *, initial, missing_at=None, clock=None):
+        """既存のfixtureを拡張。追加GETなし、応答の通常headerのみを観測。"""
+        original = fake.open
+        def opened(req, timeout):
+            response = original(req, timeout)
+            n = len(fake.requests)
+            if n != missing_at:
+                response.headers.update(self.quota_headers(max(0, initial - n)))
+            if clock is not None:
+                clock[0] += 3
+            return response
+        fake.open = opened
+
+    def test_p19_r6_low_remaining_and_final_zero_are_not_partial(self):
+        for initial in (13, 12, 8):
+            for days in (None, 7):
+                with self.subTest(initial=initial, days=days):
+                    fake = self.normal()
+                    self.quota_fake(fake, initial=initial)
+                    result = fake.report(days)
+                    self.assertEqual(result["api_calls"], 8)
+                    self.assertFalse(result["partial"])
+                    self.assertEqual(result["api_budget"]["remaining"], initial - 8)
+                    self.assertEqual(result["api_budget"]["attempts"], 8)
+                    self.assertEqual(result["api_budget"]["warning"], "low")
+                    self.assertEqual(result["api_budget"]["limit_total"],
+                                     50 if days is not None else 26)
+                    self.assertTrue(all(not t["diagnostics"] for t in result["targets"]))
+                    self.assertIn("予算警告", s.render(result))
+                    self.assertIn("リセット予定", s.render(result))
+                    self.assertIn("通常表示相当", s.render(result))
+                    with patch.object(s, "observe", return_value=result), patch(
+                            "sys.stdout", new_callable=StringIO) as out:
+                        self.assertEqual(s.main(["--json"]), 0)
+                        data = json.loads(out.getvalue())
+                        self.assertEqual(data["api_budget"]["remaining"], initial - 8)
+                        self.assertTrue("rate_observation" in data)
+                        self.assertFalse(data["partial"])
+
+    def test_p19_r6_missing_remaining_does_not_change_result(self):
+        fake = self.normal()
+        result = fake.report()
+        self.assertFalse(result["partial"])
+        self.assertEqual(result["api_calls"], 8)
+        self.assertIsNone(result["api_budget"]["remaining"])
+        self.assertIn("残量 不明", s.render(result))
+
+    def test_p19_r6_latest_quota_missing_or_invalid_not_previous_success(self):
+        for invalid in (False, True):
+            with self.subTest(invalid=invalid):
+                fake = self.normal()
+                self.quota_fake(fake, initial=60, missing_at=8)
+                orig = fake.open
+                def opened(req, timeout):
+                    response = orig(req, timeout)
+                    if len(fake.requests) == 8 and invalid:
+                        response.headers.update({
+                            "X-RateLimit-Limit": "secret",
+                            "X-RateLimit-Resource": "secret-other",
+                            "Retry-After": "private-secret",
+                        })
+                    return response
+                fake.open = opened
+                result = fake.report()
+                self.assertEqual(result["api_calls"], 8)
+                self.assertFalse(result["partial"])
+                self.assertIsNone(result["api_budget"]["remaining"])
+                quota = result["rate_observation"]
+                self.assertEqual(quota["diagnostic"], "QUOTA_HEADER_INVALID" if invalid else "QUOTA_UNKNOWN")
+                self.assertEqual(quota["previous"]["remaining"], 53)
+                rendered = s.render(result)
+                self.assertIn("残量 不明", rendered)
+                self.assertIn("以前の正常観測: 残量 53/60", rendered)
+                self.assertIn("現在値ではありません", rendered)
+                self.assertNotIn("secret", rendered + json.dumps(result))
+
+    def test_p19_r6_zero_before_required_get_stops_as_partial(self):
+        fake = self.normal()
+        self.quota_fake(fake, initial=1)
+        result = fake.report()
+        self.assertTrue(result["partial"])
+        self.assertEqual(result["api_calls"], 1)
+        self.assertEqual(result["api_budget"]["attempts"], 1)
+        self.assertIn("rate_limit", result["targets"][0]["diagnostics"])
+        self.assertFalse(result["targets"][0]["schedule_history_complete"])
+        self.assertEqual(result["targets"][1]["api_calls"], 0)
+        with patch.object(s, "observe", return_value=result), patch(
+                "sys.stdout", new_callable=StringIO) as out:
+            self.assertEqual(s.main(["--json"]), 1)
+            self.assertTrue(json.loads(out.getvalue())["partial"])
+
+    def test_p19_r6_candidate_success_remains_unconfirmed_on_quota_stop(self):
+        for days in (None, 7):
+            with self.subTest(days=days):
+                fake, recent, _ = self.r9_fixture()
+                original = fake.open
+                def opened(req, timeout):
+                    response = original(req, timeout)
+                    # 最新成功候補を先に直接照会しても、より新しい8件の
+                    # 一部が未確認なら最新結果を確定してはならない。
+                    if f"/runs/{recent}/" in req.full_url:
+                        response.headers.update(self.quota_headers(0))
+                    else:
+                        response.headers.update(self.quota_headers(50))
+                    return response
+                fake.open = opened
+                result = fake.report(days)
+                info = result["targets"][0]
+                self.assertTrue(result["partial"])
+                self.assertEqual(info["any_success"]["run"]["run_id"], recent)
+                self.assertTrue(info["any_success"]["newer_unconfirmed"])
+                self.assertIn("rate_limit", info["diagnostics"])
+                self.assertEqual(result["targets"][1]["api_calls"], 0)
+                self.assertEqual(self.fetched(fake, recent), 1)
+
+    def test_p19_r6_progress_json_and_get_counts(self):
+        for days, expected in ((None, 17), (7, 25)):
+            with self.subTest(days=days):
+                fake, _, _ = self.r9_fixture()
+                monotonic = [0]
+                self.quota_fake(fake, initial=60, clock=monotonic)
+                args = ["--json"] + (["--days", str(days)] if days else [])
+                cls_original = s.PublicAPI
+                def factory(*, detail=False, progress=None):
+                    return cls_original(detail=detail, opener=fake, utcnow=lambda: NOW + timedelta(seconds=monotonic[0]),
+                                        clock=lambda: monotonic[0], progress=progress)
+                with patch.object(s, "PublicAPI", side_effect=factory), patch(
+                        "sys.stdout", new_callable=StringIO) as out, patch(
+                        "sys.stderr", new_callable=StringIO) as err, patch.object(
+                        s, "datetime", wraps=datetime) as dt:
+                    # Freeze cutoff to fixture NOW while UTC header observation advances.
+                    dt.now.return_value = NOW
+                    self.assertEqual(s.main(args), 0)
+                report = json.loads(out.getvalue())
+                self.assertEqual(report["api_calls"], expected)
+                self.assertEqual(len(fake.requests), expected)
+                self.assertEqual(report["api_budget"]["remaining"], 60 - expected)
+                self.assertIn("観測中:", err.getvalue())
+                self.assertIn("観測終了:", err.getvalue())
+                self.assertNotIn("観測中:", out.getvalue())
+                # 初回と終了以外の進捗は5秒未満で連続しない。
+                progress = err.getvalue().splitlines()
+                elapsed = [int(x.split("（", 1)[1].split("秒", 1)[0])
+                           for x in progress[:-1]]
+                self.assertTrue(all(b - a >= 5 for a, b in zip(elapsed, elapsed[1:])))
+
+    def test_p19_r6_interrupt_stays_130_no_json_or_further_get(self):
+        fake = self.normal()
+        def fail(*_):
+            raise KeyboardInterrupt
+        fake.override = fail
+        cls_original = s.PublicAPI
+        def factory(*, detail=False, progress=None):
+            return cls_original(detail=detail, opener=fake, utcnow=lambda: NOW,
+                                clock=lambda: 0, progress=progress)
+        with patch.object(s, "PublicAPI", side_effect=factory), patch(
+                "sys.stdout", new_callable=StringIO) as out, patch(
+                "sys.stderr", new_callable=StringIO) as err:
+            self.assertEqual(s.main(["--json"]), 130)
+        self.assertEqual(out.getvalue(), "")
+        self.assertIn("中断", err.getvalue())
+        self.assertEqual(len(fake.requests), 1)
+
+    def test_p19_r6_r10_failure_counts_and_quota_warning_independent(self):
+        for days, expected in ((None, 17), (7, 26)):
+            with self.subTest(days=days):
+                fake, _, _ = self.r10_fixture(error=403)
+                self.quota_fake(fake, initial=60)
+                result = fake.report(days)
+                self.assertEqual(result["api_calls"], expected)
+                self.assertTrue(result["partial"])
+                self.assertIn("http_403", result["targets"][0]["diagnostics"])
+                self.assertNotIn("secret", s.render(result) + json.dumps(result))
+
+
 if __name__ == "__main__":
     unittest.main()

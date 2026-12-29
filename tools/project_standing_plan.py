@@ -8,7 +8,9 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead, RemoteDisconnected
+from email.utils import parsedate_to_datetime
+import math
 import json
 import os
 from pathlib import Path
@@ -60,7 +62,13 @@ EVENT_WARNING = (
 
 
 class PlanError(Exception):
-    """Fixed local diagnostic, never echo raw input/API/OS errors."""
+    """Fixed local diagnostic; structured details never contain raw input/API/OS errors."""
+
+    def __init__(self, code, *, diagnostic=None, attempted=True, batch=None):
+        super().__init__(code)
+        self.diagnostic = diagnostic or code
+        self.attempted = attempted
+        self.batch = batch
 
 
 def need(condition, code="PLAN_INVALID"):
@@ -83,8 +91,54 @@ def parse_time(value):
         raise PlanError("TIME_INVALID") from None
 
 
+def parse_jst(value):
+    try:
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}(?::[0-9]{2})?", value):
+            raise ValueError
+        fmt = "%Y-%m-%d %H:%M:%S" if len(value) == 19 else "%Y-%m-%d %H:%M"
+        return datetime.strptime(value, fmt).replace(tzinfo=JST).astimezone(UTC)
+    except (ValueError, TypeError, OverflowError):
+        raise PlanError("TIME_INVALID") from None
+
+
+def local_time(value):
+    try:
+        return f"{value.astimezone(JST).isoformat(sep=' ',timespec='seconds')} JST / {stamp(value)} UTC"
+    except (ValueError, OverflowError):
+        raise PlanError("TIME_INVALID") from None
+
+
+def interval_text(delta):
+    seconds = max(0, int(delta.total_seconds()))
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, sec = divmod(rest, 60)
+    if sec or delta.microseconds:
+        tail = f"{sec}秒" if not delta.microseconds else f"{sec}.{delta.microseconds:06d}秒"
+    else:
+        tail = ""
+    return ("".join(part for part in (f"{days}日" if days else "", f"{hours}時間" if hours else "",
+                                      f"{minutes}分" if minutes else "", tail) if part) or "0秒")
+
+
+def remaining_label(delta):
+    if delta <= timedelta(0):
+        return "期限切れ"
+    minutes = int(delta.total_seconds()//60)
+    if not minutes:
+        return "残り1分未満"
+    days, rem = divmod(minutes, 1440)
+    hours, mins = divmod(rem, 60)
+    text = (f"{days}日{hours}時間" if days else
+            f"{hours}時間{mins}分" if hours else f"{mins}分")
+    return f"残り約{text}"
+
+
 def dual(value):
-    return f"{stamp(value)} / {value.astimezone(JST).isoformat(timespec='seconds')} JST"
+    try:
+        return f"{stamp(value)} / {value.astimezone(JST).isoformat(timespec='seconds')} JST"
+    except (ValueError, OverflowError):
+        return f"{stamp(value)} / JST表示不能"
 
 
 def boundary(now):
@@ -139,7 +193,8 @@ def parse_url(raw):
     need(match is not None, "URL_INVALID")
     repo, path, number = match.groups()
     key = repo, int(number), "issue" if path == "issues" else "pr"
-    need(key_valid(key), "URL_NOT_ALLOWED")
+    need(repo in load_config().repositories, "URL_NOT_ALLOWED")
+    need(0 < key[1] <= 2**31-1, "URL_INVALID")
     return key
 
 
@@ -171,6 +226,9 @@ class Observation:
     state: str = "取得不能"
     revision: datetime | None = None
     code: str = "OK"
+    diagnostic: str | None = None
+    attempted: bool = True
+    stage: str = "content"
 
     @property
     def completed(self):
@@ -182,26 +240,104 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class PublicMetadata:
-    """Bounded anonymous HTTPS GET, fixed allowlist, no gh/env auth discovery.
+@dataclass(frozen=True)
+class RateInfo:
+    limit: int | None = None
+    remaining: int | None = None
+    reset: datetime | None = None
+    retry_at: datetime | None = None
+    kind: str = "unknown"
 
-    One repository GET per repository + one issue/PR GET per unique target.
-    No retries; failed observations are unknown, never a cue to delete.
-    """
-    def __init__(self, *, opener=None, monotonic=time.monotonic):
-        # Empty proxy mapping: no ambient proxies/netrc/auth discovery.
+
+def header_value(headers, name):
+    if headers is None:
+        return None
+    # HTTPMessage is case-insensitive and can contain duplicate values;
+    # duplicate/invalid values are unknown, never raw display data.
+    try:
+        values = headers.get_all(name) if hasattr(headers, "get_all") else [
+            v for k, v in headers.items() if isinstance(k, str) and k.lower() == name.lower()]
+        value = values[0] if values and len(values) == 1 else None
+        return value if isinstance(value, str) and len(value) <= 128 else None
+    except (AttributeError, ValueError, TypeError):
+        return None
+
+
+def header_int(raw):
+    return int(raw) if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,12}", raw) else None
+
+
+def rate_info(headers, now, status=None):
+    limit = header_int(header_value(headers, "X-RateLimit-Limit"))
+    remaining = header_int(header_value(headers, "X-RateLimit-Remaining"))
+    if limit is not None and remaining is not None and remaining > limit:
+        remaining = None
+    reset = retry_at = None
+    epoch = header_int(header_value(headers, "X-RateLimit-Reset"))
+    if epoch is not None:
+        try:
+            reset = datetime.fromtimestamp(epoch, UTC)
+        except (OverflowError, OSError, ValueError):
+            pass
+    retry = header_value(headers, "Retry-After")
+    seconds = header_int(retry)
+    try:
+        if seconds is not None:
+            retry_at = now + timedelta(seconds=seconds)
+        elif retry is not None:
+            parsed = parsedate_to_datetime(retry)
+            if parsed.tzinfo is not None:
+                retry_at = parsed.astimezone(UTC)
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    # A 429 without a usable header does not establish which limit was hit.
+    # A Retry-After with positive primary balance suggests secondary limiting,
+    # but the response body is deliberately not consulted.
+    kind = ("primary" if remaining == 0 else
+            "secondary_possible" if status in (403, 429) and retry_at is not None and remaining is not None and remaining > 0 else
+            "limited_unknown" if status == 429 or status == 403 and retry is not None else
+            "unknown")
+    return RateInfo(limit, remaining, reset, retry_at, kind)
+
+
+def public_error(code, diagnostic=None, *, attempted=True):
+    return PlanError(code, diagnostic=diagnostic, attempted=attempted)
+
+
+class PublicMetadata:
+    """Anonymous, bounded fixed-path GET; no extra quota lookup or retry."""
+    def __init__(self, *, opener=None, monotonic=time.monotonic, now=clock):
         self.opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-        self.monotonic = monotonic
+        self.monotonic, self.now = monotonic, now
         self.calls = 0
         self.deadline = 0.0
+        self.rate = RateInfo()
+        self.block_until = None
+        self.batch_rate_block = False
+
+    def observe_headers(self, headers, status):
+        self.rate = rate_info(headers, self.now(), status)
+        if self.rate.remaining == 0 or self.rate.kind in ("secondary_possible", "limited_unknown"):
+            self.batch_rate_block = True
+            applicable = []
+            if self.rate.remaining == 0 and self.rate.reset is not None:
+                applicable.append(self.rate.reset)
+            if self.rate.retry_at is not None:
+                applicable.append(self.rate.retry_at)
+            if applicable:
+                self.block_until = max(applicable + ([self.block_until] if self.block_until else []))
 
     def get(self, path):
         need(any(path == f"/repos/{repo}" or re.fullmatch(
             re.escape(f"/repos/{repo}") + r"/(?:issues|pulls)/[1-9][0-9]{0,9}", path)
             for repo in load_config().repositories), "PUBLIC_PATH")
-        need(self.calls < MAX_GETS, "PUBLIC_BUDGET")
+        if self.batch_rate_block or self.block_until is not None and self.now() < self.block_until:
+            raise public_error("PUBLIC_RATE_LIMIT", attempted=False)
+        if self.calls >= MAX_GETS:
+            raise public_error("PUBLIC_BUDGET", "PUBLIC_CALL_LIMIT", attempted=False)
         remaining = self.deadline - self.monotonic()
-        need(remaining > 0, "PUBLIC_BUDGET")
+        if remaining <= 0:
+            raise public_error("PUBLIC_BUDGET", "PUBLIC_TIME_BUDGET", attempted=False)
         url = "https://api.github.com" + path
         req = urllib.request.Request(url, method="GET", headers={
             "Accept": "application/vnd.github+json",
@@ -209,53 +345,93 @@ class PublicMetadata:
             "X-GitHub-Api-Version": "2022-11-28",
         })
         self.calls += 1
+        phase = "open"
         try:
             with self.opener.open(req, timeout=min(API_TIMEOUT, remaining)) as response:
-                need(response.status == 200 and response.geturl() == url, "PUBLIC_IDENTITY")
+                self.observe_headers(getattr(response, "headers", None), response.status)
+                if response.geturl() != url or 300 <= response.status < 400:
+                    raise public_error("PUBLIC_IDENTITY", "PUBLIC_REDIRECT")
+                if response.status != 200:
+                    raise public_error("PUBLIC_IDENTITY", "PUBLIC_RESPONSE")
+                phase = "body"
+                declared = header_int(header_value(getattr(response, "headers", None), "Content-Length"))
+                if declared is not None and declared > MAX_RESPONSE:
+                    raise public_error("PUBLIC_RESPONSE_LIMIT")
                 raw = response.read(MAX_RESPONSE + 1)
-                need(len(raw) <= MAX_RESPONSE, "PUBLIC_RESPONSE_LIMIT")
-                need(self.monotonic() <= self.deadline, "PUBLIC_BUDGET")
-                obj = exact_json(raw.decode("utf-8"))
+                if declared is not None and len(raw) < declared:
+                    raise public_error("PUBLIC_UNAVAILABLE", "PUBLIC_INTERRUPTED")
+                if declared is not None and len(raw) > declared:
+                    raise public_error("PUBLIC_RESPONSE")
+                if len(raw) > MAX_RESPONSE:
+                    raise public_error("PUBLIC_RESPONSE_LIMIT")
+                if self.monotonic() > self.deadline:
+                    raise public_error("PUBLIC_BUDGET", "PUBLIC_TIME_BUDGET")
+                try:
+                    obj = exact_json(raw.decode("utf-8"))
+                except PlanError as exc:
+                    raise public_error(str(exc), "PUBLIC_RESPONSE") from None
+                except UnicodeError:
+                    raise public_error("PUBLIC_UNAVAILABLE", "PUBLIC_RESPONSE") from None
                 need(type(obj) is dict, "PUBLIC_RESPONSE")
                 return obj
         except urllib.error.HTTPError as exc:
             code = exc.code
-            limited = code == 429 or code == 403 and exc.headers is not None and (
-                exc.headers.get("X-RateLimit-Remaining") == "0" or
-                exc.headers.get("Retry-After") is not None)
+            self.observe_headers(exc.headers, code)
+            limited = code == 429 or code == 403 and self.rate.kind != "unknown"
             try:
                 exc.close()
             except (OSError, HTTPException):
-                # Retain the already observed HTTP classification even if
-                # releasing the error response also encounters a disconnect.
                 pass
-            raise PlanError("PUBLIC_RATE_LIMIT" if limited else
-                            "PUBLIC_REDIRECT" if 300 <= code < 400 else
-                            "PUBLIC_UNAVAILABLE") from None
-        except (OSError, HTTPException, ValueError, UnicodeError):
-            # urllib may propagate http.client errors directly during open,
-            # header processing, body reads or closing a response. No retry.
-            raise PlanError("PUBLIC_UNAVAILABLE") from None
+            if limited:
+                raise public_error("PUBLIC_RATE_LIMIT") from None
+            if 300 <= code < 400:
+                raise public_error("PUBLIC_REDIRECT") from None
+            diagnostic = ("PUBLIC_ACCESS_DENIED" if code in (401, 403) else
+                          "PUBLIC_NOT_FOUND" if code in (404, 410) else "PUBLIC_HTTP_ERROR")
+            raise public_error("PUBLIC_UNAVAILABLE", diagnostic) from None
+        except (IncompleteRead, RemoteDisconnected):
+            raise public_error("PUBLIC_UNAVAILABLE", "PUBLIC_INTERRUPTED") from None
+        except TimeoutError:
+            raise public_error("PUBLIC_UNAVAILABLE", "PUBLIC_TIMEOUT") from None
+        except urllib.error.URLError as exc:
+            diagnostic = ("PUBLIC_TIMEOUT" if isinstance(exc.reason, TimeoutError) else
+                          "PUBLIC_INTERRUPTED" if phase == "body" and isinstance(exc.reason, OSError) else
+                          "PUBLIC_CONNECTION")
+            raise public_error("PUBLIC_UNAVAILABLE", diagnostic) from None
+        except (OSError, HTTPException):
+            diagnostic = "PUBLIC_INTERRUPTED" if phase == "body" else "PUBLIC_CONNECTION"
+            raise public_error("PUBLIC_UNAVAILABLE", diagnostic) from None
+        except (ValueError, UnicodeError):
+            raise public_error("PUBLIC_UNAVAILABLE", "PUBLIC_RESPONSE") from None
 
     def repository(self, repo):
         need(repo in load_config().repositories, "URL_NOT_ALLOWED")
         r = self.get(f"/repos/{repo}")
-        need(r.get("full_name") == repo and r.get("html_url") == f"https://github.com/{repo}" and
-             r.get("private") is False and r.get("visibility") == "public" and ident_number(r.get("id")),
-             "PUBLIC_IDENTITY")
+        if not (r.get("full_name") == repo and r.get("html_url") == f"https://github.com/{repo}" and
+                r.get("private") is False and r.get("visibility") == "public" and ident_number(r.get("id"))):
+            raise public_error("PUBLIC_IDENTITY", "PUBLIC_REPOSITORY_IDENTITY")
         return r["id"]
 
     def content(self, key, repo_id):
         repo, num, kind = key
         path = f"/repos/{repo}/{'issues' if kind == 'issue' else 'pulls'}/{num}"
         r = self.get(path)
-        need(r.get("html_url") == key_url(key) and r.get("url") == "https://api.github.com"+path
-             and type(r.get("number")) is int and r["number"] == num
-             and ident_number(r.get("id")) and r.get("state") in ("open", "closed"), "PUBLIC_IDENTITY")
+        # For an issue URL the presence of pull_request is a direct type
+        # mismatch, before comparing the pull URL to the expected issue URL.
+        if kind == "issue" and "pull_request" in r:
+            raise public_error("PUBLIC_KIND")
+        if not (r.get("html_url") == key_url(key) and r.get("url") == "https://api.github.com"+path
+                and type(r.get("number")) is int and r["number"] == num and ident_number(r.get("id"))):
+            raise public_error("PUBLIC_IDENTITY", "PUBLIC_CONTENT_IDENTITY")
+        try:
+            revision = parse_time(r.get("updated_at"))
+            need(r.get("state") in ("open", "closed"), "PUBLIC_RESPONSE")
+        except PlanError as exc:
+            raise public_error(str(exc), "PUBLIC_RESPONSE") from None
         repo_url = f"https://api.github.com/repos/{repo}"
-        revision = parse_time(r.get("updated_at"))
         if kind == "issue":
-            need("pull_request" not in r and r.get("repository_url") == repo_url, "PUBLIC_KIND")
+            if r.get("repository_url") != repo_url:
+                raise public_error("PUBLIC_KIND", "PUBLIC_REPOSITORY_IDENTITY")
             if r["state"] == "open":
                 state = "Open"
             elif r.get("state_reason") == "completed":
@@ -267,17 +443,21 @@ class PublicMetadata:
         else:
             base = r.get("base")
             base_repo = base.get("repo") if type(base) is dict else None
-            need(type(base_repo) is dict and base_repo.get("full_name") == repo and
-                 type(base_repo.get("id")) is int and base_repo["id"] == repo_id and
-                 base_repo.get("private") is False and type(r.get("merged")) is bool and
+            need(type(base_repo) is dict and type(r.get("merged")) is bool and
                  "merged_at" in r, "PUBLIC_KIND")
-            if r["merged"]:
-                need(r["state"] == "closed", "PUBLIC_IDENTITY")
-                parse_time(r.get("merged_at"))
-                state = "Merged"
-            else:
-                need(r.get("merged_at") is None, "PUBLIC_IDENTITY")
-                state = "Open" if r["state"] == "open" else "Closed / 未マージ"
+            if not (base_repo.get("full_name") == repo and type(base_repo.get("id")) is int and
+                    base_repo["id"] == repo_id and base_repo.get("private") is False):
+                raise public_error("PUBLIC_KIND", "PUBLIC_REPOSITORY_IDENTITY")
+            try:
+                if r["merged"]:
+                    need(r["state"] == "closed", "PUBLIC_IDENTITY")
+                    parse_time(r.get("merged_at"))
+                    state = "Merged"
+                else:
+                    need(r.get("merged_at") is None, "PUBLIC_IDENTITY")
+                    state = "Open" if r["state"] == "open" else "Closed / 未マージ"
+            except PlanError as exc:
+                raise public_error(str(exc), "PUBLIC_RESPONSE") from None
         return Observation(key, (repo_id, r["id"]), safe_title(r.get("title")), state, revision)
 
     def observe(self, keys):
@@ -285,28 +465,54 @@ class PublicMetadata:
         need(len(keys) <= MAX_ITEMS and all(key_valid(k) for k in keys), "TARGET_LIMIT")
         self.calls = 0
         self.deadline = self.monotonic() + API_BUDGET
+        self.batch_rate_block = False
+        # Preserve quota data only while a server-indicated retry fence is
+        # still relevant. Explicit later operations may recheck after it.
+        if self.block_until is None or self.now() >= self.block_until:
+            self.rate = RateInfo()
+            self.block_until = None
         repos = {}
         blocked = None
         result = {}
         for key in keys:
             repo = key[0]
+            stage = "repository" if repo not in repos or isinstance(repos[repo], PlanError) else "content"
             try:
                 if blocked:
-                    raise PlanError(blocked)
+                    raise public_error(str(blocked), blocked.diagnostic, attempted=False)
                 if repo not in repos:
                     try:
                         repos[repo] = self.repository(repo)
                     except PlanError as exc:
-                        repos[repo] = str(exc)
-                if isinstance(repos[repo], str):
-                    raise PlanError(repos[repo])
+                        repos[repo] = exc
+                        raise
+                if isinstance(repos[repo], PlanError):
+                    previous = repos[repo]
+                    raise public_error(str(previous), previous.diagnostic, attempted=False)
+                stage = "content"
                 result[key] = self.content(key, repos[repo])
             except PlanError as exc:
                 code = str(exc)
-                if code in ("PUBLIC_RATE_LIMIT", "PUBLIC_BUDGET"):
-                    blocked = code
-                result[key] = Observation(key, None, code=code)
+                if code in ("PUBLIC_RATE_LIMIT", "PUBLIC_BUDGET") or exc.diagnostic == "PUBLIC_ACCESS_DENIED":
+                    blocked = exc
+                result[key] = Observation(key, None, code=code, diagnostic=exc.diagnostic,
+                                          attempted=exc.attempted, stage=stage)
         return result
+
+
+@dataclass(frozen=True)
+class BatchFailure:
+    inputs: int
+    targets: tuple
+    observations: tuple
+    rate: RateInfo
+    calls: int | None
+
+
+def batch_error(api, keys, fresh, observations):
+    return PlanError("PUBLIC_TARGET_RECHECK", batch=BatchFailure(
+        len(keys), tuple(fresh), tuple(observations[k] for k in fresh),
+        getattr(api, "rate", RateInfo()), getattr(api, "calls", None) if isinstance(api, PublicMetadata) else None))
 
 
 @dataclass(frozen=True)
@@ -597,9 +803,43 @@ class Planner:
         need(self.proposal is not None, "NEW_OR_IMPORT")
         return self.proposal
 
+    def preview_expiry(self, *, new=False, expires_at=None, duration=None):
+        """Freeze one future boundary for choice, display and exact 30d."""
+        if new:
+            need(self.state.known is None and self.proposal is None, "IMPORT_OR_DISCARD_FIRST")
+            start = boundary(self.now())
+        else:
+            old = self.require_draft()
+            start = max(old.policy.not_before, self.known_start() or old.policy.not_before,
+                        boundary(self.now()))
+        need((expires_at is None) != (duration is None), "TIME_INVALID")
+        try:
+            end = start + duration if duration is not None else expires_at
+            need(timedelta(0) < end-start <= timedelta(days=30), "WINDOW_INVALID")
+        except (TypeError, OverflowError, ValueError):
+            raise PlanError("TIME_INVALID") from None
+        # Validate both UTC and JST representability before displaying.
+        local_time(start)
+        local_time(end)
+        return start, end
+
+    def set_expiry_window(self, window, *, new=False):
+        start, end = window
+        need(start > self.now(), "BOUNDARY_EXPIRED")
+        need(timedelta(0) < end-start <= timedelta(days=30), "WINDOW_INVALID")
+        if new:
+            need(self.state.known is None and self.proposal is None, "IMPORT_OR_DISCARD_FIRST")
+            self.proposal = validate(Proposal(StandingPolicy(start, end, ())))
+        else:
+            old = self.require_draft()
+            need(start >= max(old.policy.not_before, self.known_start() or old.policy.not_before),
+                 "BOUNDARY_BEFORE_KNOWN")
+            plan = validate(Proposal(StandingPolicy(start, end, old.policy.items), old.identities))
+            self.remember(plan)
+            self.proposal = plan
+
     def new(self, expiry):
-        need(self.state.known is None and self.proposal is None, "IMPORT_OR_DISCARD_FIRST")
-        self.proposal = validate(Proposal(StandingPolicy(boundary(self.now()), expiry, ())))
+        self.set_expiry_window(self.preview_expiry(new=True, expires_at=expiry), new=True)
 
     def import_policy(self, raw, owner_applied=False):
         policy = policy_parse(raw)
@@ -676,20 +916,34 @@ class Planner:
         validate(Proposal(StandingPolicy(start, until, tuple(sorted(preview.items()))),
                           tuple(sorted(ids.items()))))
         observations = self.api.observe(fresh)
-        need(all(obs.identity is not None for obs in observations.values()), "PUBLIC_TARGET_RECHECK")
+        checked = {}
         for key in fresh:
-            obs = observations[key]
-            # Removed-and-readded known target is not automatically rebound
-            # to replacement content. Require explicit removal of historical
-            # record / separate review rather than silently migrating scope.
-            need(self.history.get(key, obs.identity) == obs.identity and
-                 self.repo_history.get(key[0], obs.identity[0]) == obs.identity[0],
-                 "PUBLIC_IDENTITY")
-            for rec in (self.state.known, self.state.last_applied):
-                if rec and key in rec.proposal.items():
-                    need(rec.proposal.ids().get(key) == obs.identity, "PUBLIC_IDENTITY")
-            items[key] = frozenset(events)
-            ids[key] = obs.identity
+            obs = observations.get(key, Observation(key, None, code="PUBLIC_UNAVAILABLE",
+                                                   attempted=False, diagnostic="PUBLIC_RESPONSE"))
+            if obs.identity is not None:
+                diagnostic = None
+                if self.repo_history.get(key[0], obs.identity[0]) != obs.identity[0]:
+                    diagnostic = "PUBLIC_REPOSITORY_IDENTITY"
+                elif self.history.get(key, obs.identity) != obs.identity or obs.identity in ids.values():
+                    diagnostic = "PUBLIC_CONTENT_IDENTITY"
+                elif any(rec and key in rec.proposal.items() and
+                         rec.proposal.ids().get(key) != obs.identity
+                         for rec in (self.state.known, self.state.last_applied)):
+                    diagnostic = "PUBLIC_CONTENT_IDENTITY"
+                if diagnostic:
+                    obs = replace(obs, identity=None, code="PUBLIC_IDENTITY", diagnostic=diagnostic)
+                else:
+                    items[key] = frozenset(events)
+                    ids[key] = obs.identity
+            checked[key] = obs
+        # Retain legacy exception code for identity fences when all requests
+        # completed, but attach per-target structured diagnostics in every
+        # failed batch. No draft, history, or observations are mutated.
+        if any(obs.identity is None for obs in checked.values()):
+            exc = batch_error(self.api, keys, fresh, checked)
+            if all(obs.identity is not None or obs.code == "PUBLIC_IDENTITY" for obs in checked.values()):
+                raise PlanError("PUBLIC_IDENTITY", batch=exc.batch)
+            raise exc
         self.change(items, ids)
         self.observations.update(observations)
         return len(fresh), len(keys)-len(fresh)
@@ -714,7 +968,8 @@ class Planner:
 
     def expiry(self, expires_at):
         old = self.require_draft()
-        return self.change(old.items(), old.ids(), expires_at, rebase=True)
+        self.set_expiry_window(self.preview_expiry(expires_at=expires_at))
+        return self.proposal != old
 
     def discard(self, saved):
         self.state = saved
@@ -799,9 +1054,63 @@ ERRORS = {
     "BOUNDARY_EXPIRED": "開始境界が過ぎています。期限と未来境界を明示的に見直してください。",
     "BOUNDARY_BEFORE_KNOWN": "既知policyより開始時刻が前倒しされています。期限変更で再設定するか案を破棄してください。",
     "WINDOW_INVALID": "開始境界より後、かつ開始から最大30日以内の期限が必要です。期限を明示的に見直してください。",
-    "PUBLIC_UNAVAILABLE": "通信が完了しませんでした。未確認として扱い、ローカル案は保持します。",
+    "PUBLIC_UNAVAILABLE": "公開情報を確認できませんでした。未確認として扱います。",
+    "PUBLIC_RATE_LIMIT": "GitHub公開APIの利用制限を観測しました。",
+    "PUBLIC_ACCESS_DENIED": "アクセス拒否（403等）。レート制限かどうかも未確認です。",
+    "PUBLIC_NOT_FOUND": "対象を取得できませんでした（404等）。不存在・非公開化・移管は断定しません。",
+    "PUBLIC_HTTP_ERROR": "HTTP要求失敗。詳細本文は表示しません。",
+    "PUBLIC_CONNECTION": "通信に失敗しました。",
+    "PUBLIC_INTERRUPTED": "HTTP応答途中で切断されました。",
+    "PUBLIC_TIMEOUT": "通信タイムアウト。",
+    "PUBLIC_CALL_LIMIT": "CLI内部のAPI呼出上限に達しました。",
+    "PUBLIC_TIME_BUDGET": "CLI内部の時間予算を超過しました。",
+    "PUBLIC_REPOSITORY_IDENTITY": "公開repository identityが一致しません。",
+    "PUBLIC_CONTENT_IDENTITY": "公開Issue/PR identityが一致しません。",
+    "PUBLIC_KIND": "Issue/PR種別が一致しません。",
+    "PUBLIC_REDIRECT": "リダイレクトを拒否しました。",
+    "PUBLIC_RESPONSE": "公開レスポンス形式が不正です。",
+    "PUBLIC_RESPONSE_LIMIT": "公開レスポンスの取得上限を超えました。",
+    "PUBLIC_IDENTITY": "公開identityが一致しません。",
+    "PUBLIC_BUDGET": "CLI内部予算を超過しました。",
+    "URL_INVALID": "URL形式が不正です。正規のHTTPS Issue/PR URLを指定してください。",
+    "URL_NOT_ALLOWED": "指定repositoryはallowlist対象外です。",
+    "TIME_INVALID": "日時形式または実在する日付を確認してください。JST: YYYY-MM-DD HH:MM、UTC: YYYY-MM-DDTHH:MM:SSZ。",
+    "SELECTION_INVALID": "表示された番号を選択してください。",
+    "EVENT_INVALID": "表示された許可イベントを選択してください。",
+    "INPUT_LIMIT": "入力件数またはサイズの上限を超えています。",
     "POLICY_INVALID": "現行v1条件に不適合（1〜100件・16KiB・最大30日・共通期限・許可イベント）。入力/設定案を確認してください。",
 }
+
+
+def observation_description(obs):
+    diagnostic = obs.diagnostic or obs.code
+    legacy = f"（{obs.code}）" if diagnostic != obs.code else ""
+    return (f"{'取得失敗' if obs.attempted else '未照会'} / "
+            f"{'repository' if obs.stage == 'repository' else 'Issue/PR'} / "
+            f"{diagnostic}{legacy}: {ERRORS.get(diagnostic, '未確認')}")
+
+
+def rate_lines(info, now):
+    kind = {"primary": "primary残量枯渇", "secondary_possible": "secondary制限の可能性（確定不可）",
+            "limited_unknown": "制限の種類は不明", "unknown": "制限の種類は不明"}
+    def display_time(value):
+        try:
+            return f"{value.astimezone(JST).isoformat(timespec='seconds')} JST / {stamp(value)}"
+        except (ValueError, OverflowError):
+            return "不明"
+    lines = [kind[info.kind],
+             f"API残量（最終観測）: {info.remaining if info.remaining is not None else '不明'} / {info.limit if info.limit is not None else '不明'}",
+             f"リセット予定: {display_time(info.reset) if info.reset is not None else '不明'}",
+             f"Retry-After: {display_time(info.retry_at) if info.retry_at is not None else '不明'}"]
+    gates = ([info.reset] if info.remaining == 0 and info.reset is not None else [])
+    if info.retry_at is not None:
+        gates.append(info.retry_at)
+    if gates:
+        minutes = math.ceil(max(0, (max(gates)-now).total_seconds())/60)
+        lines.append(f"再試行まで: 約{minutes}分（観測ヘッダーによる目安）")
+    else:
+        lines.append("再試行まで: 不明")
+    return lines
 
 
 class Menu:
@@ -809,6 +1118,7 @@ class Menu:
         self.store, self.read, self.write = store, read, write
         self.saved = store.load()
         self.planner = Planner(self.saved, api, now=now)
+        self.failed_add = None
 
     def say(self, message):
         self.write(message)
@@ -822,13 +1132,138 @@ class Menu:
         self.say(prompt + "：空行で確定、CANCELで取消")
         lines = []
         while True:
-            line = self.ask("> ")
+            line = self.ask("")
             if line == "CANCEL":
                 return None
             if not line:
                 return "\n".join(lines)
             lines.append(line)
             need(len(lines) <= limit and len("\n".join(lines).encode("utf-8")) <= byte_limit, "INPUT_LIMIT")
+
+    def describe_batch(self, batch):
+        self.say("【対象一括追加】追加を完了できませんでした。")
+        self.say(f"入力: {batch.inputs}件 / 重複・既存除外後: {len(batch.targets)}件")
+        rows = batch.observations
+        confirmed = sum(obs.identity is not None for obs in rows)
+        failed = sum(obs.identity is None and obs.attempted for obs in rows)
+        skipped = len(rows)-confirmed-failed
+        self.say(f"確認済み: {confirmed}件 / 取得失敗: {failed}件 / 未照会: {skipped}件")
+        for obs in rows:
+            result = "確認済み（未追加）" if obs.identity is not None else observation_description(obs)
+            self.say(f"{key_url(obs.key)}: {result}")
+        if any(obs.code == "PUBLIC_RATE_LIMIT" for obs in rows):
+            for line in rate_lines(batch.rate, self.planner.now()):
+                self.say(line)
+        if batch.calls is not None:
+            self.say(f"今回GET: {batch.calls}回")
+        self.say("設定案は変更していません。リセット・原因解消後に明示操作で再試行できます。")
+
+    def add_targets(self, keys, events):
+        try:
+            added, dup = self.planner.add(keys, events)
+        except PlanError as exc:
+            if exc.batch is not None:
+                self.failed_add = tuple(keys), tuple(events)
+                self.describe_batch(exc.batch)
+            raise
+        self.failed_add = None
+        self.say(f"追加 {added}件、重複維持 {dup}件（既存イベントを変更しません）")
+        self.say(f"現在の設定案: {len(self.planner.proposal.items())}件。"
+                 + ("ローカル追加完了・GitHub未反映。" if added else "変更なし。"))
+        rate = getattr(self.planner.api, "rate", RateInfo())
+        if added and rate.remaining == 0:
+            self.say("公開GETの残量0を観測しました。次の確認を控えてください。")
+            for line in rate_lines(rate, self.planner.now()):
+                self.say(line)
+
+    def describe_public_failure(self, obs):
+        if obs is not None and obs.identity is None:
+            return observation_description(obs)
+        return None
+
+    def overview(self):
+        p = self.planner
+        self.say("━━━━━━━━━━━━━━━━━━━━━━\nGitHub Projects 自動更新管理\n（A1a・ローカル案のみ）")
+        if p.proposal is None:
+            self.say("対象: 設定案なし / 期限: なし")
+        else:
+            policy = p.proposal.policy
+            now = p.now()
+            self.say(f"対象: {len(p.proposal.items())}件 / {len({k[0] for k in p.proposal.items()})}リポジトリ")
+            try:
+                remaining = remaining_label(policy.expires_at-now)
+                jst = policy.expires_at.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S JST")
+                self.say(f"期限: {jst}（{remaining}）")
+            except (ValueError, OverflowError):
+                self.say("期限: JST表示不能（日時を見直してください）")
+            if policy.not_before > now:
+                self.say("開始待ち（未来の共通開始境界）")
+            if p.known_start() is not None and policy.not_before < p.known_start():
+                self.say("開始時刻の前倒し案：保存不可、期限を再設定または案を破棄")
+        status = "未保存" if p.staged() != self.saved else ("保存済みローカル" if p.proposal else "未設定")
+        self.say(f"状態: {status}・GitHub未反映（remote未確認）")
+        self.say("━━━━━━━━━━━━━━━━━━━━━━")
+
+    def choose_expiry(self, *, new=False):
+        p = self.planner
+        if new:
+            need(p.state.known is None and p.proposal is None, "IMPORT_OR_DISCARD_FIRST")
+        else:
+            p.require_draft()
+        self.say("有効期限を選択してください（Enter/0で取消）。\n"
+                 "1. 24時間    2. 3日間\n"
+                 "3. 7日間（おすすめ）    4. 14日間\n"
+                 "5. 30日間    6. 日時指定（JST）\n"
+                 "7. 日時指定（UTC）    0. キャンセル")
+        raw = self.ask("選択（従来の厳密UTC直接入力も可）: ")
+        if not raw or raw == "0":
+            self.say("期限を変更しませんでした（取消）。")
+            return
+        if raw in ("1","2","3","4","5"):
+            duration = timedelta(days=(1,3,7,14,30)[int(raw)-1])
+            window = p.preview_expiry(new=new, duration=duration)
+        else:
+            if raw == "6":
+                text = self.ask("JST (YYYY-MM-DD HH:MM、空欄取消): ")
+                if not text:
+                    self.say("期限を変更しませんでした（取消）。")
+                    return
+                expires = parse_jst(text)
+            elif raw == "7":
+                text = self.ask("UTC (YYYY-MM-DDTHH:MM:SSZ、空欄取消): ")
+                if not text:
+                    self.say("期限を変更しませんでした（取消）。")
+                    return
+                expires = parse_time(text)
+            else:
+                expires = parse_time(raw)
+            window = p.preview_expiry(new=new, expires_at=expires)
+        start, end = window
+        old = p.proposal
+        self.say("【ローカル期限案】")
+        self.say(f"開始: {local_time(start)}")
+        self.say(f"期限: {local_time(end)}")
+        self.say(f"有効期間: {interval_text(end-start)}（開始境界から）")
+        if old:
+            previous = old.policy.expires_at
+            delta = end-previous
+            label = "期限延長" if delta > timedelta(0) else "期限短縮" if delta < timedelta(0) else "期限維持・開始境界再確認"
+            self.say(f"{label}: {local_time(previous)} → {local_time(end)}")
+            self.say(f"開始境界: {local_time(old.policy.not_before)} → {local_time(start)}")
+            self.say(BOUNDARY_WARNING)
+        else:
+            self.say("未来の共通開始境界。実適用は行いません（remote未確認）。")
+        if self.ask("ローカル案の日時を確認 SET（その他は取消）: ") != "SET":
+            self.say("期限を変更しませんでした（取消）。")
+            return
+        # Use exact previewed boundary, do not re-read the clock to advance
+        # start or recalculate the 30-day expiration. Reject expired preview.
+        p.set_expiry_window(window,new=new)
+        self.say("設定案を作成しました。" if new else
+                 "期限変更案を作成しました。" if old != p.proposal else "変更なし。")
+        self.say(f"対象: {len(p.proposal.items())}件 / 開始: {local_time(start)}")
+        self.say(f"期限: {local_time(end)} / 有効期間: {interval_text(end-start)}")
+        self.say("状態: ローカル案・GitHub未反映（remote未確認）")
 
     def status(self):
         p = self.planner
@@ -867,7 +1302,7 @@ class Menu:
             for key in keys:
                 check = obs_code(plan, p.observations.get(key), key)
                 if check != "OK":
-                    self.say(f"確認不能（整理候補にしない） {key_url(key)}: {check}")
+                    self.say(f"確認不能（整理候補にしない） {key_url(key)}: {self.describe_public_failure(p.observations.get(key)) or check}")
             keys = [k for k in keys if obs_code(plan, p.observations.get(k), k) == "OK"
                     and p.observations[k].completed]
         last_repo = None
@@ -878,10 +1313,13 @@ class Menu:
             obs = p.observations.get(key)
             check = obs_code(plan, obs, key)
             # No raw API title/status unless identity matches.
-            details = f"{obs.state} / {obs.title} / 更新 {stamp(obs.revision)}" if check == "OK" else check
+            details = f"{obs.state} / {obs.title} / 更新 {stamp(obs.revision)}" if check == "OK" else self.describe_public_failure(obs) or check
             candidate = " / 整理候補（Project Doneの証拠ではない）" if check == "OK" and obs.completed else ""
             self.say(f"{index}. {key_url(key)} [{labeled(plan.items()[key])}]"
                          f" {details}{candidate}")
+        if refresh and any(obs.code == "PUBLIC_RATE_LIMIT" for obs in p.observations.values()):
+            for line in rate_lines(getattr(p.api, "rate", RateInfo()), p.now()):
+                self.say(line)
         if cleanup:
             self.say("整理候補だけを表示しました。自動削除はしません。明示選択した対象のみローカル案から削除できます。")
         return keys
@@ -918,6 +1356,7 @@ class Menu:
             self.say(line)
         self.say(BOUNDARY_WARNING)
         self.say(SCOPE_WARNING)
+        self.say("差分確認完了。設定案・GitHubは変更していません。")
 
     def save(self):
         self.diff()
@@ -928,8 +1367,10 @@ class Menu:
         proposal = p.require_draft()
         if p.state.known and proposal.policy.expires_at > p.state.known.proposal.policy.expires_at:
             if self.ask("既存全対象を含む期限延長案です。確認 EXTEND: ") != "EXTEND":
+                self.say("保存を取り消しました。")
                 return
         if self.ask("ローカル保存のみ。確認 SAVE（その他は取消）: ") != "SAVE":
+            self.say("保存を取り消しました。")
             return
         try:
             p.validate_saving()
@@ -944,63 +1385,93 @@ class Menu:
             for key in sorted(proposal.items()):
                 code = obs_code(proposal, p.observations.get(key), key)
                 if code != "OK":
-                    self.say(f"{key_url(key)}: {code}")
+                    self.say(f"{key_url(key)}: {self.describe_public_failure(p.observations.get(key)) or code}")
+            if any(obs.code == "PUBLIC_RATE_LIMIT" for obs in p.observations.values()):
+                for line in rate_lines(getattr(p.api, "rate", RateInfo()), p.now()):
+                    self.say(line)
             if self.ask("未確認のローカル案としてのみ保存 SAVE_UNVERIFIED: ") != "SAVE_UNVERIFIED":
+                self.say("保存を取り消しました。")
                 return
             need(proposal.policy.not_before > p.now(), "BOUNDARY_EXPIRED")
         self.store.save(p.staged())
         self.saved = p.staged()
-        self.say("ローカル案を保存しました。remote未確認・未変更。Secret反映ではありません。")
+        self.say(f"ローカル案を保存しました。対象: {len(p.proposal.items())}件。remote未確認・未変更。Secret反映ではありません。")
 
     def run(self):
-        self.status()
+        self.say("設定案の管理のみ。Secret実値・GitHubの反映状況は確認できません。")
         while True:
+            p = self.planner
+            before = p.staged()
             try:
-                self.say("\nGitHub Projects 自動更新管理 (A1a・ローカル案のみ)\n"
-                         "1. 対象一覧（公開再確認）  2. 対象一括追加  3. 対象一括削除\n"
-                         "4. 許可イベント変更  5. 有効期限変更案  6. 完了済み整理候補\n"
-                         "7. 差分確認  8. 設定案保存  9. 既知policy明示import\n"
-                         "10. 新規空案  11. 未保存変更破棄  12. ローカル案破棄\n"
-                         "13. 本人適用記録表示  0. 終了")
+                self.overview()
+                self.say("1. 対象一覧（公開再確認）    2. 対象一括追加\n"
+                         "3. 対象一括削除    4. 許可イベント変更\n"
+                         "5. 有効期限変更案    6. 完了済み整理候補\n"
+                         "7. 差分確認    8. 設定案保存\n"
+                         "9. 既知policy明示import    10. 新規空案\n"
+                         "11. 未保存変更破棄    12. ローカル案破棄\n"
+                         "13. 本人適用記録表示    14. 直前失敗入力の再試行\n"
+                         "15. 安全上の注意・ヘルプ    0. 終了")
                 action = self.ask("選択: ")
-                p = self.planner
                 if action == "0":
                     if p.staged() != self.saved and self.ask("未保存の変更があります。破棄して終了 DISCARD: ") != "DISCARD":
+                        self.say("終了を取り消しました。")
                         continue
+                    self.failed_add = None
                     return 0
                 if action == "1":
                     self.status()
                     self.list(refresh=True)
                 elif action == "2":
                     p.require_draft()
+                    self.failed_add = None
                     raw = self.multiline("Issue/PR URLを一括貼付", MAX_ITEMS, MAX_POLICY_BYTES)
-                    if raw:
-                        keys = [parse_url(line) for line in raw.splitlines()]
-                        events = self.choose_events()
-                        if events:
-                            added, dup = p.add(keys, events)
-                            self.say(f"追加 {added}件、重複維持 {dup}件（既存イベントを変更しません）")
+                    if not raw:
+                        self.say("追加を取り消しました。")
+                        continue
+                    keys = [parse_url(line) for line in raw.splitlines()]
+                    events = self.choose_events()
+                    if events:
+                        self.add_targets(keys, events)
+                    else:
+                        self.say("追加を取り消しました。")
+                elif action == "14":
+                    if self.failed_add is None:
+                        self.say("このセッションに再試行できる失敗入力はありません。")
+                    else:
+                        keys, events = self.failed_add
+                        self.say("再試行候補（未保存・公開情報を再取得）:")
+                        for key in sorted(set(keys)):
+                            self.say(f"{key_url(key)}: {labeled(events)}")
+                        if self.ask("再検証する RETRY（その他は取消）: ") == "RETRY":
+                            self.add_targets(keys, events)
+                        else:
+                            self.say("再試行を取り消しました。")
                 elif action in ("3", "4", "6"):
                     keys = self.list(refresh=action == "6", cleanup=action == "6")
                     selected = self.choose_keys(keys)
-                    if selected:
-                        if action == "4":
-                            events = self.choose_events()
-                            if events:
-                                p.select_events(selected, events)
+                    if not selected:
+                        self.say("変更を取り消しました。")
+                        continue
+                    if action == "4":
+                        events = self.choose_events()
+                        if events:
+                            prior = p.require_draft().items()
+                            count = sum(prior[k] != frozenset(events) for k in selected)
+                            p.select_events(selected, events)
+                            self.say(f"許可イベント変更: {count}件 / 現在の設定案: {len(prior)}件。"
+                                     + ("ローカル案に反映しました。" if count else "変更なし。"))
                         else:
-                            self.say("削除候補: " + " ".join(key_url(k) for k in selected))
-                            if self.ask("ローカル案から削除 REMOVE: ") == "REMOVE":
-                                p.remove(selected)
+                            self.say("イベント変更を取り消しました。")
+                    else:
+                        self.say("削除候補: " + " ".join(key_url(k) for k in selected))
+                        if self.ask("ローカル案から削除 REMOVE: ") == "REMOVE":
+                            p.remove(selected)
+                            self.say(f"ローカル案から削除: {len(selected)}件 / 残り: {len(p.proposal.items())}件。")
+                        else:
+                            self.say("削除を取り消しました。")
                 elif action in ("5", "10"):
-                    raw = self.ask("共通期限 UTC (YYYY-MM-DDTHH:MM:SSZ、空欄取消): ")
-                    if raw:
-                        expiry = parse_time(raw)
-                        if action == "5":
-                            p.expiry(expiry)
-                        else:
-                            p.new(expiry)
-                        self.say(BOUNDARY_WARNING)
+                    self.choose_expiry(new=action == "10")
                 elif action == "7":
                     self.diff()
                 elif action == "8":
@@ -1008,6 +1479,7 @@ class Menu:
                 elif action == "9":
                     raw = self.multiline("本人保全済みの既知v1 policy（remote読戻し不可）を貼付", 1000, MAX_POLICY_BYTES)
                     if not raw:
+                        self.say("読込を取り消しました。")
                         continue
                     policy = policy_parse(raw)
                     for line in diff_lines(p.state.known.proposal if p.state.known else None, Proposal(policy)):
@@ -1017,17 +1489,40 @@ class Menu:
                     choice = self.ask("確認（IMPORT / APPLIED / 取消）: ")
                     if choice in ("IMPORT", "APPLIED"):
                         p.import_policy(raw, owner_applied=choice == "APPLIED")
-                        self.say("読込済み（未保存）。remote実値の確認ではありません。")
+                        self.say(f"読込済み（未保存）。対象: {len(p.proposal.items())}件。remote実値の確認ではありません。")
+                        for key in p.proposal.items():
+                            obs = p.observations.get(key)
+                            check = obs_code(p.proposal, obs, key)
+                            if check != "OK":
+                                self.say(f"{key_url(key)}: {self.describe_public_failure(obs) or check}")
+                        if any(obs.code == "PUBLIC_RATE_LIMIT" for obs in p.observations.values()):
+                            for line in rate_lines(getattr(p.api, "rate", RateInfo()), p.now()):
+                                self.say(line)
+                    else:
+                        self.say("読込を取り消しました。")
                 elif action == "11":
-                    if self.ask("未保存変更のみ破棄 DISCARD: ") == "DISCARD":
+                    if p.staged() == self.saved:
+                        self.say("未保存の変更なし。")
+                    elif self.ask("未保存変更のみ破棄 DISCARD: ") == "DISCARD":
                         p.discard(self.saved)
+                        self.failed_add = None
+                        self.say(f"未保存変更を破棄しました。対象: {len(p.proposal.items()) if p.proposal else 0}件。")
+                    else:
+                        self.say("破棄を取り消しました。")
                 elif action == "12":
-                    if self.ask("保存済みローカル案を破棄（既知・本人申告記録は保持） DISCARD: ") == "DISCARD":
+                    if self.saved.draft is None:
+                        self.say("保存済みローカル案なし。変更なし。")
+                    elif self.ask("保存済みローカル案を破棄（既知・本人申告記録は保持） DISCARD: ") == "DISCARD":
                         # Explicit durable discard, no remote effect.
                         next_state = replace(self.saved, draft=None)
+                        count = len(self.saved.draft.items())
                         self.store.save(next_state)
                         self.saved = next_state
                         p.discard(next_state)
+                        self.failed_add = None
+                        self.say(f"保存済みローカル案（{count}件）を破棄しました。既知・本人申告記録は保持しました。")
+                    else:
+                        self.say("破棄を取り消しました。")
                 elif action == "13":
                     rec = p.state.last_applied
                     if rec is None:
@@ -1036,13 +1531,22 @@ class Menu:
                         self.say(f"本人申告のみ {dual(rec.noted_at)}（remote実値ではありません）")
                         for line in diff_lines(None, rec.proposal):
                             self.say(line)
+                elif action == "15":
+                    self.status()
+                    self.say(BOUNDARY_WARNING)
+                    self.say(EVENT_WARNING)
+                    self.say("有効期限の起算点は未来の共通開始境界。既存開始より前倒しせず、30日以内です。"
+                             "Secret実値の照会・実適用・停止操作は行いません。")
                 else:
                     self.say("選択肢を確認してください。")
             except PlanError as exc:
                 self.say(f"停止: {exc} / {ERRORS.get(str(exc), '入力または確認条件を見直してください。')}")
                 if str(exc).startswith("STATE_"):
                     return 1
+                if p.staged() == before:
+                    self.say("設定案は維持しました。GitHubは未変更です。")
             except (EOFError, KeyboardInterrupt, UnicodeError):
+                self.failed_add = None
                 self.say("中断：未保存変更は反映しません。remote未変更。")
                 return 1
 

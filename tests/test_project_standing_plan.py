@@ -470,7 +470,7 @@ class MenuTest(unittest.TestCase):
 
     def test_menu_batch_save(self):
         code, msg, store, api = self.invoke([
-            "10", p.stamp(END), "2", p.key_url(A), p.key_url(C), p.key_url(A), "", "1",
+            "10", p.stamp(END), "SET", "2", p.key_url(A), p.key_url(C), p.key_url(A), "", "1",
             "7", "8", "SAVE", "0"])
         self.assertEqual(code, 0)
         self.assertEqual(len(store.writes), 1)
@@ -479,7 +479,7 @@ class MenuTest(unittest.TestCase):
         self.assertIn("remote未確認・未変更", msg)
 
     def test_menu_cancel_and_no_implicit_event_expansion(self):
-        code, msg, store, api = self.invoke(["10", p.stamp(END), "2", p.key_url(A), "", "", "11", "DISCARD", "0"])
+        code, msg, store, api = self.invoke(["10", p.stamp(END), "SET", "2", p.key_url(A), "", "", "11", "DISCARD", "0"])
         self.assertEqual(code, 0)
         self.assertFalse(store.writes)
         self.assertFalse(api.calls)
@@ -495,7 +495,7 @@ class MenuTest(unittest.TestCase):
         plan = p.Planner(p.State(), FakeAPI(), now=lambda: NOW)
         plan.import_policy(raw())
         store = MemoryStore(plan.staged())
-        _, msg, store, _ = self.invoke(["5", p.stamp(NOW+timedelta(days=2)), "8", "cancel", "0", "DISCARD"], store)
+        _, msg, store, _ = self.invoke(["5", p.stamp(NOW+timedelta(days=2)), "SET", "8", "cancel", "0", "DISCARD"], store)
         self.assertEqual(store.writes, [])
         self.assertIn("期限延長", msg)
 
@@ -515,7 +515,7 @@ class MenuTest(unittest.TestCase):
         store = MemoryStore(plan.staged())
         fake = FakeAPI()
         fake.overrides[A] = p.Observation(A, None, code="PUBLIC_RATE_LIMIT")
-        _, msg, store, _ = self.invoke(["5", p.stamp(NOW+timedelta(days=2)), "8", "EXTEND", "SAVE",
+        _, msg, store, _ = self.invoke(["5", p.stamp(NOW+timedelta(days=2)), "SET", "8", "EXTEND", "SAVE",
                                        "SAVE_UNVERIFIED", "0"], store, fake)
         self.assertEqual(len(store.writes), 1)
         self.assertIn("公開確認不完全", msg)
@@ -528,7 +528,7 @@ class MenuTest(unittest.TestCase):
         store = MemoryStore(plan.staged())
         fake = FakeAPI()
         fake.overrides[A] = p.Observation(A, None, code="PUBLIC_RATE_LIMIT")
-        _, msg, store, _ = self.invoke(["6", "1", "5", p.stamp(NOW+timedelta(days=2)), "8", "EXTEND", "SAVE",
+        _, msg, store, _ = self.invoke(["6", "1", "5", p.stamp(NOW+timedelta(days=2)), "SET", "8", "EXTEND", "SAVE",
                                        "cancel", "0", "DISCARD"], store, fake)
         self.assertFalse(store.writes)
         self.assertIn("確認不能（整理候補にしない）", msg)
@@ -883,10 +883,10 @@ class R9StartBoundary(unittest.TestCase):
         state=q.staged()
         store=MemoryStore(state)
         until=END+timedelta(days=1)
-        _,msg,store,_=MenuTest().invoke(["5",p.stamp(until),"8","cancel","11","DISCARD","0"],store)
+        _,msg,store,_=MenuTest().invoke(["5",p.stamp(until),"SET","8","cancel","11","DISCARD","0"],store)
         self.assertFalse(store.writes)
         self.assertIn("期限延長",msg)
-        _,msg,store,_=MenuTest().invoke(["5",p.stamp(until),"8","EXTEND","SAVE","0"],store)
+        _,msg,store,_=MenuTest().invoke(["5",p.stamp(until),"SET","8","EXTEND","SAVE","0"],store)
         self.assertIn(p.dual(self.FUTURE),msg)
         self.assertEqual(store.state.draft.policy.not_before,self.FUTURE)
         self.assertEqual(store.state.last_applied,state.last_applied)
@@ -1036,6 +1036,377 @@ class R10Communication(unittest.TestCase):
         opener=self.BrokenOpener(phase="open",error=RuntimeError("programming error"),path=REPO)
         with self.assertRaises(RuntimeError):
             p.PublicMetadata(opener=opener).observe([A])
+
+class R11StructuredDiagnostics(unittest.TestCase):
+    class HeaderOpener(Opener):
+        def __init__(self, headers_by_path=None):
+            super().__init__()
+            self.headers_by_path = headers_by_path or {}
+        def open(self, req, timeout):
+            result = super().open(req, timeout)
+            path = req.full_url.removeprefix("https://api.github.com/repos/")
+            result.headers = self.headers_by_path.get(path, {})
+            return result
+
+    def api(self, opener):
+        return p.PublicMetadata(opener=opener, now=lambda: NOW)
+
+    def http(self, status, headers=None):
+        return urllib.error.HTTPError("not printed", status, "PRIVATE-RAW", headers or {},
+                                          io.BytesIO(b"PRIVATE-RAW"))
+
+    def test_review_six_links_five_unique_rate_limit(self):
+        keys = [(REPO,25,"issue"), (OTHER,61,"issue"), (OTHER,75,"pr"),
+                (OTHER,92,"issue"), (OTHER,93,"issue"), (OTHER,61,"issue")]
+        op = self.HeaderOpener()
+        op.overrides[REPO] = self.http(403, {"x-ratelimit-limit":"60", "x-ratelimit-remaining":"0",
+                                              "x-ratelimit-reset":str(int((NOW+timedelta(minutes=22)).timestamp()))})
+        api = self.api(op)
+        menu = p.Menu(MemoryStore(), api, read=lambda _:"", write=lambda _:None, now=lambda:NOW)
+        menu.planner.new(END)
+        original = menu.planner.staged(), dict(menu.planner.history), dict(menu.planner.observations)
+        msg = []
+        menu.write = msg.append
+        with self.assertRaises(p.PlanError) as caught:
+            menu.add_targets(keys, ("working",))
+        batch = caught.exception.batch
+        self.assertEqual(str(caught.exception), "PUBLIC_TARGET_RECHECK")
+        self.assertEqual((batch.inputs,len(batch.targets),batch.calls),(6,5,1))
+        self.assertEqual(sum(o.attempted for o in batch.observations),1)
+        self.assertTrue(all(o.code=="PUBLIC_RATE_LIMIT" for o in batch.observations))
+        output="\n".join(msg)
+        for expected in ("入力: 6件","重複・既存除外後: 5件","取得失敗: 1件","未照会: 4件",
+                         "0 / 60","約22分","JST","設定案は変更していません。","PUBLIC_RATE_LIMIT"):
+            self.assertIn(expected,output)
+        self.assertNotIn("PRIVATE-RAW",output)
+        self.assertEqual((menu.planner.staged(),menu.planner.history,menu.planner.observations),original)
+
+    def test_success_response_zero_stops_unattempted_content_and_next_operation(self):
+        reset = NOW+timedelta(minutes=15)
+        now = [NOW]
+        op=self.HeaderOpener({REPO:{"X-RateLimit-Remaining":"0","X-RateLimit-Limit":"60",
+                                    "X-RateLimit-Reset":str(int(reset.timestamp()))}})
+        api=p.PublicMetadata(opener=op,now=lambda:now[0])
+        rows=api.observe([A,B,C])
+        self.assertTrue(all(not r.attempted and r.code=="PUBLIC_RATE_LIMIT" for r in rows.values()))
+        self.assertEqual(api.calls,1)
+        again=api.observe([A])
+        self.assertEqual(api.calls,0)
+        self.assertFalse(again[A].attempted)
+        now[0]=reset
+        op.headers_by_path.clear()
+        self.assertEqual(api.observe([A])[A].identity,identity(A))
+        self.assertEqual(api.calls,2)
+
+    def test_content_zero_confirms_current_then_stops(self):
+        op=self.HeaderOpener({REPO+"/issues/1":{"X-RateLimit-Remaining":"0","X-RateLimit-Limit":"60"}})
+        api=self.api(op)
+        rows=api.observe([A,B,C])
+        self.assertEqual(rows[A].identity,identity(A))
+        self.assertFalse(rows[B].attempted)
+        self.assertFalse(rows[C].attempted)
+        self.assertEqual(api.calls,2)
+
+    def test_rate_unknown_and_secondary_possible(self):
+        for status,h,kind in (
+            (429,{},"limited_unknown"),
+            (403,{"Retry-After":"120","X-RateLimit-Remaining":"12"},"secondary_possible"),
+            (403,{"Retry-After":"invalid"},"limited_unknown"),
+            (403,{"X-RateLimit-Remaining":"0"},"primary"),
+        ):
+            op=self.HeaderOpener(); op.overrides[REPO]=self.http(status,h)
+            api=self.api(op); rows=api.observe([A,C])
+            self.assertEqual(api.rate.kind,kind)
+            self.assertEqual(rows[A].code,"PUBLIC_RATE_LIMIT")
+            self.assertFalse(rows[C].attempted)
+            self.assertEqual(api.calls,1)
+            if kind=="secondary_possible":
+                self.assertIn("約2分","\n".join(p.rate_lines(api.rate,NOW)))
+        h={"X-RateLimit-Limit":"invalid\nPRIVATE","X-RateLimit-Remaining":"-3",
+           "X-RateLimit-Reset":"999999999999","Retry-After":"Thu, 29 Dec 2026 01:05:03 GMT"}
+        info=p.rate_info(h,NOW,429)
+        self.assertIsNone(info.limit);self.assertIsNone(info.remaining);self.assertIsNone(info.reset)
+        self.assertEqual(info.retry_at,NOW+timedelta(minutes=3))
+        self.assertNotIn("PRIVATE","\n".join(p.rate_lines(info,NOW)))
+
+    def test_403_denied_not_rate_limit_and_404_distinct(self):
+        for status,expected in ((403,"PUBLIC_ACCESS_DENIED"),(404,"PUBLIC_NOT_FOUND"),(503,"PUBLIC_HTTP_ERROR")):
+            op=self.HeaderOpener();op.overrides[REPO]=self.http(status)
+            rows=self.api(op).observe([A,B,C])
+            self.assertEqual(rows[A].diagnostic,expected)
+            self.assertTrue(rows[A].attempted)
+            self.assertFalse(rows[B].attempted)
+            self.assertEqual(rows[A].stage,"repository")
+            if status==403:
+                self.assertFalse(rows[C].attempted)
+                self.assertEqual(len(op.calls),1)
+            else:
+                self.assertEqual(rows[C].identity,identity(C))
+
+    def test_timeout_connection_interrupted_response(self):
+        for exc,expected,phase in (
+            (TimeoutError("PRIVATE"),"PUBLIC_TIMEOUT","open"),
+            (urllib.error.URLError(TimeoutError("PRIVATE")),"PUBLIC_TIMEOUT","open"),
+            (OSError("PRIVATE"),"PUBLIC_CONNECTION","open"),
+            (IncompleteRead(b"PRIVATE"),"PUBLIC_INTERRUPTED","body"),
+            (RemoteDisconnected("PRIVATE"),"PUBLIC_INTERRUPTED","open"),
+        ):
+            op=R10Communication.BrokenOpener(phase=phase,error=exc,path=REPO+"/issues/1")
+            rows=self.api(op).observe([A,B])
+            self.assertEqual(rows[A].code,"PUBLIC_UNAVAILABLE")
+            self.assertEqual(rows[A].diagnostic,expected)
+            self.assertEqual(rows[B].identity,identity(B))
+            self.assertNotIn("PRIVATE",p.observation_description(rows[A]))
+
+    def test_shorted_content_length_and_response_limit(self):
+        for length,expected in (("9999","PUBLIC_INTERRUPTED"),(str(p.MAX_RESPONSE+1),"PUBLIC_RESPONSE_LIMIT")):
+            op=self.HeaderOpener({REPO+"/issues/1":{"Content-Length":length}})
+            result=self.api(op).observe([A,B])
+            self.assertEqual(result[A].diagnostic,expected)
+            self.assertEqual(result[B].identity,identity(B))
+        malformed=R10Communication.BrokenOpener(path=REPO+"/issues/1",malformed=True)
+        self.assertEqual(self.api(malformed).observe([A])[A].diagnostic,"PUBLIC_RESPONSE")
+
+    def test_budget_diagnostics_distinct(self):
+        op=self.HeaderOpener()
+        with patch.object(p,"MAX_GETS",1):
+            rows=self.api(op).observe([A,B])
+        self.assertEqual(rows[A].diagnostic,"PUBLIC_CALL_LIMIT")
+        self.assertFalse(rows[A].attempted)
+        times=iter([0,121,122,123])
+        rows=p.PublicMetadata(opener=op,monotonic=lambda:next(times),now=lambda:NOW).observe([A,B])
+        self.assertEqual(rows[A].diagnostic,"PUBLIC_TIME_BUDGET")
+        self.assertFalse(rows[A].attempted)
+
+    def test_repository_content_kind_and_redirect_diagnostics(self):
+        op=self.HeaderOpener();op.overrides[REPO]={"id":501}
+        self.assertEqual(self.api(op).observe([A])[A].diagnostic,"PUBLIC_REPOSITORY_IDENTITY")
+        for field,value,diagnostic in (("number",2,"PUBLIC_CONTENT_IDENTITY"),("pull_request",{},"PUBLIC_KIND")):
+            op=self.HeaderOpener()
+            op.overrides[REPO+"/issues/1"]={"url":f"https://api.github.com/repos/{REPO}/issues/1",
+                "html_url":p.key_url(A),"id":1,"number":1,"updated_at":p.stamp(NOW),"state":"open",
+                "repository_url":f"https://api.github.com/repos/{REPO}",field:value}
+            self.assertEqual(self.api(op).observe([A])[A].diagnostic,diagnostic)
+        op=self.HeaderOpener();op.overrides[REPO]=self.http(301)
+        self.assertEqual(self.api(op).observe([A])[A].diagnostic,"PUBLIC_REDIRECT")
+
+    def test_partial_failure_atomic_and_retry_explicit(self):
+        api=FakeAPI()
+        api.overrides[B]=p.Observation(B,None,code="PUBLIC_UNAVAILABLE",
+                                      diagnostic="PUBLIC_TIMEOUT")
+        menu=p.Menu(MemoryStore(),api,read=lambda _:"",write=lambda _:None,now=lambda:NOW)
+        menu.planner.new(END)
+        old=menu.planner.staged()
+        with self.assertRaises(p.PlanError):
+            menu.add_targets([A,B],("working",))
+        self.assertEqual(menu.planner.staged(),old)
+        self.assertEqual(menu.failed_add,((A,B),("working",)))
+        del api.overrides[B]
+        out=[]; seq=iter(["14","cancel","14","RETRY","0","DISCARD"])
+        menu.read=lambda _: next(seq);menu.write=out.append
+        self.assertEqual(menu.run(),0)
+        self.assertEqual(api.calls,[[A,B],[A,B]])
+        self.assertEqual(set(menu.planner.proposal.items()),{A,B})
+        self.assertIsNone(menu.failed_add)
+        self.assertFalse(menu.store.writes)
+        self.assertIn("再試行候補","\n".join(out))
+
+    def test_identity_fence_structured_and_atomic(self):
+        api=FakeAPI(); planner=p.Planner(p.State(),api,now=lambda:NOW)
+        planner.new(END);planner.add([A],("working",));planner.remove([A])
+        api.overrides[A]=p.Observation(A,(501,888),"other","Open",NOW)
+        before=planner.staged()
+        with self.assertRaisesRegex(p.PlanError,"PUBLIC_IDENTITY") as caught:
+            planner.add([A,B],("review",))
+        self.assertEqual(caught.exception.batch.observations[0].diagnostic,"PUBLIC_CONTENT_IDENTITY")
+        self.assertEqual(planner.staged(),before)
+
+    def test_url_bad_vs_allowlist_and_message_safe(self):
+        for value,expected in (("http://bad","URL_INVALID"),("https://github.com/other/repo/issues/1","URL_NOT_ALLOWED"),
+                               ("https://github.com/dj-kata/dev-workflow/issues/2147483648","URL_INVALID")):
+            with self.assertRaisesRegex(p.PlanError,expected):
+                p.parse_url(value)
+
+class R12ExpiryAndMenu(unittest.TestCase):
+    def menu(self, values, state=p.State(), now=lambda:NOW):
+        output=[]; store=MemoryStore(state); api=FakeAPI(); prompts=[]
+        seq=iter(values)
+        def read(prompt):
+            prompts.append(prompt)
+            return next(seq)
+        menu=p.Menu(store,api,read=read,write=output.append,now=now)
+        return menu, output, prompts, store, api
+
+    def test_all_presets_new_and_edit_exact_duration(self):
+        for index,days in enumerate((1,3,7,14,30),1):
+            with self.subTest(days=days):
+                menu,out,_,store,api=self.menu([str(index),"SET"])
+                menu.choose_expiry(new=True)
+                w=menu.planner.proposal.policy
+                self.assertEqual(w.not_before,p.boundary(NOW))
+                self.assertEqual(w.expires_at-w.not_before,timedelta(days=days))
+                self.assertFalse(api.calls)
+                self.assertFalse(store.writes)
+                self.assertIn("設定案を作成しました","\n".join(out))
+                future=NOW+timedelta(hours=8)
+                planner=p.Planner(p.State(),FakeAPI(),now=lambda:NOW)
+                planner.import_policy(raw((A,),start=future,end=future+timedelta(days=2)),True)
+                menu,out,_,store,api=self.menu([str(index),"SET"],planner.staged())
+                menu.choose_expiry()
+                w=menu.planner.proposal.policy
+                self.assertEqual(w.not_before,future)
+                self.assertEqual(w.expires_at-w.not_before,timedelta(days=days))
+                self.assertEqual(w.items,planner.proposal.policy.items)
+                self.assertIn("期限短縮" if days==1 else "期限延長","\n".join(out))
+                self.assertFalse(api.calls)
+                self.assertFalse(store.writes)
+
+    def test_microsecond_clock_advance_30_days(self):
+        ns=[NOW+timedelta(microseconds=999999)]
+        menu,out,_,_,_=self.menu(["5","SET"],now=lambda:ns[0])
+        original=menu.read
+        def read(prompt):
+            value=original(prompt)
+            if value=="SET":
+                ns[0]+=timedelta(seconds=2,microseconds=2)
+            return value
+        menu.read=read
+        menu.choose_expiry(new=True)
+        w=menu.planner.proposal.policy
+        self.assertEqual(w.not_before,NOW+timedelta(minutes=5,seconds=1))
+        self.assertEqual(w.expires_at-w.not_before,timedelta(days=30))
+        # Subsequent ordinary edit may delay start, must never extend end.
+        menu.planner.add([A],("working",))
+        self.assertEqual(menu.planner.proposal.policy.expires_at,w.expires_at)
+        self.assertGreaterEqual(menu.planner.proposal.policy.not_before,w.not_before)
+
+    def test_jst_utc_exact_dates_and_year_leap_boundaries(self):
+        self.assertEqual(p.parse_jst("2027-01-05 18:00"),p.parse_time("2027-01-05T09:00:00Z"))
+        self.assertEqual(p.parse_jst("2027-01-01 00:00"),p.parse_time("2026-12-31T15:00:00Z"))
+        self.assertEqual(p.parse_jst("2028-02-29 00:00:02"),p.parse_time("2028-02-28T15:00:02Z"))
+        for bad in ("2027-02-29 18:00","2027-01-05 24:00","2027-04-31 01:00",
+                    "2027-1-5 18:00","2027-01-05T18:00","2027-01-05 18:00 JST",
+                    "0001-01-01 00:00"):
+            with self.subTest(bad=bad),self.assertRaisesRegex(p.PlanError,"TIME_INVALID"):
+                p.parse_jst(bad)
+        for values in (["6","2027-01-05 18:00","SET"],["7","2027-01-05T09:00:00Z","SET"],
+                       ["2027-01-05T09:00:00Z","SET"]):
+            menu,out,_,store,api=self.menu(values)
+            menu.choose_expiry(new=True)
+            self.assertEqual(menu.planner.proposal.policy.expires_at,p.parse_time("2027-01-05T09:00:00Z"))
+            output="\n".join(out)
+            self.assertIn("2027-01-05 18:00:00",output)
+            self.assertIn("2027-01-05T09:00:00Z",output)
+            self.assertFalse(store.writes)
+            self.assertFalse(api.calls)
+
+    def test_before_start_beyond_thirty_days_refused_before_mutation(self):
+        start=p.boundary(NOW)
+        for end in (start-timedelta(seconds=1),start,start+timedelta(days=30,microseconds=1)):
+            menu,out,_,store,api=self.menu(["7",p.stamp(end)])
+            with self.assertRaisesRegex(p.PlanError,"WINDOW_INVALID"):
+                menu.choose_expiry(new=True)
+            self.assertIsNone(menu.planner.proposal)
+            self.assertFalse(store.writes)
+            self.assertFalse(api.calls)
+
+    def test_enter_or_cancel_no_mutation(self):
+        for values in ([""],["0"],["3",""],["6",""],["7",""],["7",p.stamp(END),"cancel"]):
+            menu,out,_,store,api=self.menu(values)
+            menu.choose_expiry(new=True)
+            self.assertIsNone(menu.planner.proposal)
+            self.assertIn("取消","\n".join(out))
+            self.assertFalse(store.writes)
+            self.assertFalse(api.calls)
+
+    def test_expired_preview_refused_without_silent_rebase(self):
+        ns=[NOW]
+        menu,out,_,_,_=self.menu(["5","SET"],now=lambda:ns[0])
+        original=menu.read
+        def read(prompt):
+            value=original(prompt)
+            if value=="SET":
+                ns[0]+=timedelta(minutes=6)
+            return value
+        menu.read=read
+        with self.assertRaisesRegex(p.PlanError,"BOUNDARY_EXPIRED"):
+            menu.choose_expiry(new=True)
+        self.assertIsNone(menu.planner.proposal)
+
+    def test_expired_saved_and_rebase_future(self):
+        planner=p.Planner(p.State(),FakeAPI(),now=lambda:NOW)
+        planner.import_policy(raw((A,),end=NOW-timedelta(seconds=1)),True)
+        menu,out,_,_,api=self.menu(["1","SET"],planner.staged())
+        menu.choose_expiry()
+        self.assertEqual(menu.planner.proposal.policy.not_before,p.boundary(NOW))
+        self.assertEqual(menu.planner.proposal.policy.expires_at-p.boundary(NOW),timedelta(days=1))
+        self.assertEqual(menu.planner.proposal.items(),planner.proposal.items())
+        self.assertFalse(api.calls)
+
+    def test_overview_local_only_feedback_and_no_repeated_prompt(self):
+        menu,out,prompts,store,api=self.menu(["10","3","SET","2",p.key_url(A),p.key_url(C),"","1",
+                                                   "7","8","SAVE","0"])
+        self.assertEqual(menu.run(),0)
+        output="\n".join(out)
+        self.assertIn("対象: 2件 / 2リポジトリ",output)
+        self.assertIn("残り約7日0時間",output)
+        self.assertNotIn("残り 7日",output)
+        self.assertIn("未保存・GitHub未反映",output)
+        self.assertIn("保存済みローカル・GitHub未反映",output)
+        self.assertIn("差分確認完了",output)
+        self.assertIn("ローカル案を保存しました",output)
+        self.assertNotIn("> ",prompts)
+        self.assertEqual(api.calls,[[A,C],[A,C]])  # only add AND save, no overview GET
+        self.assertEqual(len(store.writes),1)
+        self.assertEqual(store.state.draft.policy.expires_at-p.boundary(NOW),timedelta(days=7))
+
+    def test_change_delete_discard_feedback(self):
+        planner=p.Planner(p.State(),FakeAPI(),now=lambda:NOW);planner.import_policy(raw((A,B,C)),True)
+        planner.select_events([A],("review",))
+        saved=planner.staged()
+        menu,out,_,store,api=self.menu(["4","1","2","4","1","2","3","2","REMOVE",
+                                           "11","DISCARD","12","DISCARD","15","0"],saved)
+        self.assertEqual(menu.run(),0)
+        output="\n".join(out)
+        self.assertIn("許可イベント変更: 1件",output)
+        self.assertIn("許可イベント変更: 0件",output)
+        self.assertIn("ローカル案から削除: 1件",output)
+        self.assertIn("未保存変更を破棄しました",output)
+        self.assertIn("保存済みローカル案",output)
+        self.assertIn("Secret実値",output)
+        self.assertEqual(store.state.known,saved.known)
+        self.assertEqual(store.state.last_applied,saved.last_applied)
+        self.assertIsNone(store.state.draft)
+        self.assertFalse(api.calls)
+
+    def test_multiline_cancel_eof_interrupt(self):
+        for read_values in ([p.key_url(A),"CANCEL"],[p.key_url(A),""]):
+            menu,out,prompts,_,_=self.menu(read_values)
+            value=menu.multiline("URL",100,1000)
+            self.assertEqual(value,None if read_values[-1]=="CANCEL" else p.key_url(A))
+            self.assertNotIn("> ",prompts)
+        for exc in (EOFError(),KeyboardInterrupt()):
+            menu,out,_,store,api=self.menu(["10","1","SET","2",p.key_url(A)])
+            original=menu.read
+            def read(prompt):
+                try:
+                    return original(prompt)
+                except StopIteration:
+                    raise exc
+            menu.read=read
+            self.assertEqual(menu.run(),1)
+            self.assertFalse(store.writes)
+            self.assertFalse(api.calls)
+
+    def test_extension_set_and_save_confirmation(self):
+        planner=p.Planner(p.State(),FakeAPI(),now=lambda:NOW);planner.import_policy(raw((A,)),True)
+        state=planner.staged()
+        menu,out,_,store,api=self.menu(["5","5","SET","8","cancel","0","DISCARD"],state)
+        self.assertEqual(menu.run(),0)
+        self.assertFalse(store.writes)
+        self.assertFalse(api.calls)
+        self.assertIn("期限延長","\n".join(out))
+        self.assertEqual(store.state,state)
 
 
 if __name__ == "__main__":

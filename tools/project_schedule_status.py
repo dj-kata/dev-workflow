@@ -366,6 +366,30 @@ def list_page(api, target, start, end, schedule_only, page, size):
     return runs, count, next_page
 
 
+def run_state_unknown(run):
+    return (run.event == "unknown" or run.status == "unknown"
+            or run.status == "completed" and run.conclusion == "unknown")
+
+
+def cross_history_changed(sched, anywake):
+    """同じcutoff内で双方の共通範囲に入るschedule runを照合。
+
+    作成時刻が同じ境界runはAPIの秒内順序不明のため、片側が完全
+    でない限り欠落と断定しない。
+    """
+    def missing(run, history, by_id):
+        if run.id in by_id:
+            return by_id[run.id] != run
+        return (history.complete or
+                bool(history.runs and run.created > history.runs[-1].created))
+
+    all_by_id = {run.id: run for run in anywake.runs}
+    schedule_by_id = {run.id: run for run in sched.runs}
+    return (any(missing(run, anywake, all_by_id) for run in sched.runs)
+            or any(missing(run, sched, schedule_by_id) for run in anywake.runs
+                   if run.event == "schedule"))
+
+
 def quick_history(api, target, start, end, schedule_only):
     result = History()
     try:
@@ -373,6 +397,8 @@ def quick_history(api, target, start, end, schedule_only):
             api, target, start, end, schedule_only, 1, QUICK_ROWS)
         result.runs = sorted(runs, key=lambda r: r.key, reverse=True)
         result.complete = not more and count == len(runs)
+        if any(run_state_unknown(r) for r in runs):
+            result.errors.append("run_state_unknown")
         if (more and count <= len(runs)) or (not more and count != len(runs)):
             result.errors.append("history_incomplete")
     except ObservationError as e:
@@ -441,6 +467,8 @@ def detailed_history(api, target, start, end):
     except ObservationError as e:
         result.errors.append(e.code)
     result.runs = sorted(seen.values(), key=lambda r: r.key, reverse=True)
+    if any(run_state_unknown(r) for r in result.runs):
+        result.errors.append("run_state_unknown")
     return result
 
 
@@ -573,8 +601,7 @@ def observe_target(api, target, as_of, detail_days):
         if job is not None and job.detail:
             errors.append(job.detail)
     # 異なるリスト取得中のattempt/状態変化も隠さない。
-    overlap = {r.id: r for r in anywake.runs}
-    if any(overlap.get(r.id, r) != r for r in sched.runs):
+    if cross_history_changed(sched, anywake):
         errors.append("history_changed")
         schedule_success["newer_unconfirmed"] = True
         any_success["newer_unconfirmed"] = True
@@ -682,6 +709,7 @@ DIAGNOSTICS = {
     "invalid_endpoint": "許可外取得先を拒否", "workflow_identity": "workflow不一致",
     "workflow_state_unknown": "workflow状態不明",
     "run_identity": "run対象不一致", "job_identity": "job/attempt不一致",
+    "run_state_unknown": "run状態または起動種別が未確認",
     "target_job_unconfirmed": "対象job未確認", "jobs_incomplete": "job一覧不完全",
     "history_changed": "取得中の履歴変化を検出",
     "history_incomplete": "履歴取得不完全",

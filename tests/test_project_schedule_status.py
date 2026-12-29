@@ -416,6 +416,47 @@ class ScheduleStatusTests(unittest.TestCase):
         self.assertEqual(t["gap_state"], "unknown")
         self.assertTrue(t["schedule_success"]["newer_unconfirmed"])
 
+    def test_cross_list_missing_in_complete_coverage(self):
+        for missing in ("any", "schedule"):
+            with self.subTest(missing=missing):
+                fake = self.normal()
+                def override(url, path, q, count):
+                    if path == s.workflow_path(P9) + "/runs":
+                        selected = ("schedule" if "event" in q else "any")
+                        if selected == missing:
+                            return Response(url, dict(total_count=0, workflow_runs=[]))
+                fake.override = override
+                t = fake.report()["targets"][0]
+                self.assertIn("history_changed", t["diagnostics"])
+                self.assertEqual(t["gap_state"], "unknown")
+                self.assertTrue(t["schedule_success"]["newer_unconfirmed"])
+                self.assertTrue(t["any_success"]["newer_unconfirmed"])
+
+    def test_cross_list_missing_inside_partial_coverage(self):
+        # 最新20件に収まるはずのschedule runが別一覧に欠落。
+        sched = s.History([s.Run(1, 1, "schedule", at(minutes=5), "completed", "success")])
+        anywake = s.History([s.Run(2, 1, "issue_comment", at(minutes=10), "completed", "success")])
+        self.assertTrue(s.cross_history_changed(sched, anywake))
+        # 古いschedule runは最新20件の外でも矛盾ではない。
+        old = s.History([s.Run(1, 1, "schedule", at(minutes=20), "completed", "success")])
+        self.assertFalse(s.cross_history_changed(old, anywake))
+        # 秒内の並び順が不明な境界も、完全一覧でない限り判定しない。
+        same = s.History([s.Run(1, 1, "schedule", at(minutes=10), "completed", "success")])
+        self.assertFalse(s.cross_history_changed(same, anywake))
+
+    def test_unknown_run_state_even_with_job_success_is_partial(self):
+        for status, conclusion in (("other", "success"), ("completed", "other")):
+            with self.subTest(status=status, conclusion=conclusion):
+                fake = Fake()
+                raw = run(status=status, conclusion=conclusion)
+                fake.add(P9, raw, job(raw))
+                report = fake.report()
+                t = report["targets"][0]
+                self.assertTrue(report["partial"])
+                self.assertIn("run_state_unknown", t["diagnostics"])
+                self.assertTrue(t["schedule_success"]["newer_unconfirmed"])
+                self.assertEqual(t["gap_state"], "unknown")
+
     def test_foreign_run_rejected(self):
         fake = Fake()
         raw = run()

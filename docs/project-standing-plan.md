@@ -14,32 +14,10 @@ Windows native Python でローカル保存する構成は非対応。
 別WSLユーザーだけでは、同じWindows管理者から任意のWSLユーザーで実行できる場合には隔離にならない。
 CLIは同一OS主体やrootを防御する署名認証ではない。
 
-owner専用WSLの reviewed repository checkout から bash で実行する。以下は本人実施用の例で、
-このPRでは実環境へのインストールを行わない。完全SHAを本人確認してから指定する。
-
-```bash
-set -euo pipefail
-umask 077
-: "${REVIEWED_SHA:?独立レビュー済みの完全SHAを設定}"
-test "$(git rev-parse --verify "$REVIEWED_SHA^{commit}")" = "$REVIEWED_SHA"
-dest="$HOME/.local/lib/dev-workflow-p13-plan"
-test ! -e "$dest" && test ! -L "$dest"
-install -d -m 700 "$HOME/.local/lib"
-stage=$(mktemp -d "$HOME/.local/lib/.p13-install.XXXXXX")
-git archive -o "$stage/reviewed.tar" "$REVIEWED_SHA" \
-  tools/project_standing_plan.py tools/project-standing-plan-shortcut.ps1 \
-  tools/project_config.json tools/project_api.py tools/project_update.py \
-  tools/project_diagnostics.py tools/project_request_ingress.py \
-  tools/project_request_worker.py tools/project_request_ledger.py \
-  tools/project_request_git.py tools/project_request_witness.py
-tar -x -f "$stage/reviewed.tar" -C "$stage"
-rm "$stage/reviewed.tar"
-mv -T "$stage" "$dest"
-usr="$dest/tools/project_standing_plan.py"
-/usr/bin/python3 -E -s -B "$usr" --help
-/usr/bin/python3 -E -s -B "$usr" status
-/usr/bin/python3 -E -s -B "$usr" menu
-```
+owner専用WSLの reviewed repository checkout から、末尾の「固定SHA導入・更新・rollback」の
+一括手順を使う。初回は `MODE=install`、本人が独立レビュー済みの完全SHA/treeを指定する。
+11ファイルと版記録 `REVIEWED_SHA` を一緒に配置し、固定パスで起動検査する。
+このPRでは実環境へのインストールは行わない。
 
 現行 `StandingPolicy.parse` と event/allowlist/timestamp の検証を再利用するため
 上記の管理元モジュールを独立配置に含める。それらの worker/ledger 実行関数には到達しない。
@@ -237,72 +215,256 @@ GET省略は未照会として明示します。過去の固定コード
 空行・CANCEL・EOF・Ctrl+Cの扱いは維持。全操作後に日本語の結果・対象件数を表示し、
 エラーによる原子操作失敗は案を保持した旨を明示する。GitHub実反映とはしない。
 
-## 既存版 b08c5f4 からの固定SHA更新・rollback（本人のみ）
+## 固定SHA導入・更新・rollback（本人のみ、R13）
 
-既存のP13ウィンドウを閉じ、未保存案の処置を完了してから本人のWSL bashで実行する。
-以下は旧版の11ファイルが本人の既存独立配置と厳密に一致する場合だけ進む。
-管理元checkoutは読み取るだけ。P13の実行dirだけを差し替え、`state.json` と `owner.lock` は
-移動・削除・初期化・置換しない。P10/P12、DPAPI、reader、journal、floor、認可設定には触れない。
-state schema v1は変更していない。本人管理のバックアップは別途保全し、破損時の自動復旧はしない。
+既存のP13ウィンドウをすべて閉じ、未保存変更の処置を完了する。検査・置換中は
+ショートカットやCLIを新たに起動しない。管理元の公開checkoutを準備し、そのrepo内で
+下記を **zshからそのままbash heredocとして実行** する。先頭6項目だけ変更する。
+現在の本人環境 b08c5f4/27bb9b31… を旧版の例にしている。NEW_SHA/NEW_TREEは
+独立レビュー・本人承認により別途確認した完全40桁を指定する（短縮SHA、main、HEAD不可）。
+REPOには承認済みcommitを持つローカルrepoの絶対パスを指定する（任意のcwdから実行可能）。
+checkoutに未取得のcommitは先に公開repoから取得する。読み取り専用の既存checkoutでも、
+一時bare repoでもよい。手順自身はbranch/checkoutを変更せず、networkや追加認証は不要。
+記録単独では真正性を保証しない。
+
+- 初回：MODE=install、OLD_SHA/OLD_TREEは使用しない。
+  既存配置も専用stateディレクトリも存在しない場合だけ初回処理する。
+- 更新：MODE=update、OLD_*は実際の承認済み旧版、NEW_*は承認済み新版。
+  旧版の版記録あり・なし両方に対応し、全11ファイルの内容は常に照合する。
+- rollback：MODE=rollback、OLD_*に現在の新版、NEW_*に戻す承認済み旧版を指定。
+  置換前に保存した同一SHAのbackupを全照合し、同じ方式で新しい旧版stageを生成する。
+  バージョン遡行が状態schemaと安全性の面で許容されることを本人が先に判断する。
+  このR13とb08c5f4間のstate schema v1は変更なし。
+- 同じSHAへの再実行：現在版を全照合して正常終了する（既存の正しいmarkerが必要）。
+  更新・rollback・初回とも同名backupを上書きしない。
+
+既存の実行ディレクトリ・ファイルが本人所有、0700/0600、通常ファイル（単一リンク）で
+あることを要求する。未知ファイル（`__pycache__` を含む）や内容差分、壊れたmarker、
+symlink、hardlink、不正owner/permissionは停止理由であり、除外や一括chmodで回避しない。
+確認用の旧SHA/archiveに対し、markerが存在する場合だけ完全SHA＋末尾LFを正確に要求する。
+旧版の従来手順によりmarkerがない場合も11ファイルの照合は省略しない。
 
 ```bash
+bash <<'P13_INSTALL'
 set -euo pipefail
 umask 077
+MODE=update
+REPO="$HOME/path/to/reviewed/dev-workflow"
 OLD_SHA=b08c5f4d5af749d170cf10b5f5292b52d511abad
 OLD_TREE=27bb9b31b258fc5438a8e011fb4d14aba6873cb0
-: "${REVIEWED_SHA:?独立レビュー後に選んだ新完全SHA}"
-: "${REVIEWED_TREE:?レビューで照合した新完全tree SHA}"
-for pair in "$OLD_SHA:$OLD_TREE" "$REVIEWED_SHA:$REVIEWED_TREE"; do
-    sha=${pair%:*}; tree=${pair#*:}
-    test "$(git rev-parse --verify "$sha^{commit}")" = "$sha"
-    test "$(git rev-parse "$sha^{tree}")" = "$tree"
-done
-dest="$HOME/.local/lib/dev-workflow-p13-plan"
-backup="$dest.previous-$OLD_SHA"
-state="$HOME/.local/state/dev-workflow-p13-plan"
-test -d "$dest" && test ! -L "$dest"
-test ! -e "$backup" && test ! -L "$backup"
-test -d "$state" && test ! -L "$state"
-test -f "$state/owner.lock" && test ! -L "$state/owner.lock"
-oldcheck=$(mktemp -d "$HOME/.local/lib/.p13-old.XXXXXX")
-stage=$(mktemp -d "$HOME/.local/lib/.p13-stage.XXXXXX")
-files=(tools/project_standing_plan.py tools/project-standing-plan-shortcut.ps1
-       tools/project_config.json tools/project_api.py tools/project_update.py
-       tools/project_diagnostics.py tools/project_request_ingress.py
-       tools/project_request_worker.py tools/project_request_ledger.py
-       tools/project_request_git.py tools/project_request_witness.py)
-git archive "$OLD_SHA" "${files[@]}" | tar -xf - -C "$oldcheck"
-git archive "$REVIEWED_SHA" "${files[@]}" | tar -xf - -C "$stage"
-# Quit rather than replace an unverifiable/locally modified installation.
-diff -qr --no-dereference "$oldcheck" "$dest"
-/usr/bin/python3 -E -s -B - "$dest" "$stage" "$backup" "$state" <<'PYUPDATE'
-import os, sys
+NEW_SHA=REPLACE_WITH_REVIEWED_FULL_SHA
+NEW_TREE=REPLACE_WITH_REVIEWED_FULL_TREE
+/usr/bin/python3 -E -s -B - "$MODE" "$REPO" "$OLD_SHA" "$OLD_TREE" "$NEW_SHA" "$NEW_TREE" <<'PYUPDATE' || exit $?
+import io, os, re, stat, subprocess, sys, tarfile, tempfile
 from pathlib import Path
-dest, stage, backup, state = map(Path, sys.argv[1:])
-sys.path.insert(0, str(dest / "tools"))
-from project_standing_plan import LocalStore
-with LocalStore(state) as store:
-    store.load()  # validate existing bytes, no state write
-    if backup.exists() or backup.is_symlink():
-        raise RuntimeError("backup exists")
-    os.rename(dest, backup)
+
+mode, repo, old, oldtree, new, newtree = sys.argv[1:]
+files = (
+    "tools/project_standing_plan.py", "tools/project-standing-plan-shortcut.ps1",
+    "tools/project_config.json", "tools/project_api.py", "tools/project_update.py",
+    "tools/project_diagnostics.py", "tools/project_request_ingress.py",
+    "tools/project_request_worker.py", "tools/project_request_ledger.py",
+    "tools/project_request_git.py", "tools/project_request_witness.py",
+)
+home = Path.home()
+lib = home / ".local/lib"
+dest = lib / "dev-workflow-p13-plan"
+state = home / ".local/state/dev-workflow-p13-plan"
+
+def require(ok, label):
+    if not ok:
+        raise RuntimeError(label)
+
+def exists(path):
+    return os.path.lexists(path)
+
+def check_dir(path, *, exact=True):
+    info = path.lstat()
+    bits = stat.S_IMODE(info.st_mode)
+    require(stat.S_ISDIR(info.st_mode), "DIRECTORY_UNSAFE")
+    if exact:
+        require(info.st_uid == os.getuid() and bits == 0o700, "DIRECTORY_PERMISSIONS")
+    else:
+        require(info.st_uid in (0, os.getuid()) and
+                (not bits & 0o022 or info.st_uid == 0 and bits & stat.S_ISVTX),
+                "ANCESTOR_PERMISSIONS")
+
+def check_file(path):
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+            stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1,
+            "FILE_UNSAFE_OR_PERMISSIONS")
+
+def parents(path, *, create=False):
+    require(path.is_absolute() and ".." not in path.parts, "PATH_UNSAFE")
+    for part in reversed((path, *path.parents)):
+        if create and not exists(part):
+            part.mkdir(mode=0o700)
+        check_dir(part, exact=False)
+
+def git(*args):
+    return subprocess.check_output(["git", "-C", repo, *args], stdin=subprocess.DEVNULL)
+
+def pinned(sha, tree):
+    for value in (sha, tree):
+        require(re.fullmatch(r"[0-9a-f]{40}", value), "FULL_SHA_REQUIRED")
+    require(git("rev-parse", "--verify", sha + "^{commit}").strip() == sha.encode(),
+            "COMMIT_MISMATCH")
+    require(git("rev-parse", sha + "^{tree}").strip() == tree.encode(),
+            "TREE_MISMATCH")
+
+def archive(sha):
+    # Do not extract arbitrary member paths or links. Materialize only the
+    # exact reviewed distribution from git archive into private stages.
+    result = {}
+    with tarfile.open(fileobj=io.BytesIO(git("archive", sha, *files)), mode="r:") as tar:
+        for member in tar:
+            if member.name == "tools" and member.isdir():
+                continue
+            require(member.name in files and member.isfile() and member.name not in result,
+                    "ARCHIVE_UNSAFE")
+            result[member.name] = tar.extractfile(member).read()
+    require(set(result) == set(files), "ARCHIVE_INCOMPLETE")
+    return result
+
+def verify(path, content, sha, *, legacy=False):
+    check_dir(path)
+    check_dir(path / "tools")
+    root_expected = {"tools", "REVIEWED_SHA"}
+    entries = {entry.name for entry in path.iterdir()}
+    require(entries == root_expected or legacy and entries == {"tools"}, "UNKNOWN_FILE")
+    require({entry.name for entry in (path / "tools").iterdir()} ==
+            {Path(name).name for name in files}, "UNKNOWN_FILE")
+    for name, expected in content.items():
+        f = path / name
+        check_file(f)
+        require(f.read_bytes() == expected, "REVIEWED_FILE_MISMATCH")
+    if "REVIEWED_SHA" in entries:
+        marker = path / "REVIEWED_SHA"
+        check_file(marker)
+        require(marker.read_bytes() == (sha + "\n").encode("ascii"), "MARKER_MISMATCH")
+
+def stage_for(content, sha):
+    stage = Path(tempfile.mkdtemp(prefix=".p13-stage.", dir=lib))
+    (stage / "tools").mkdir(mode=0o700)
+    for name, data in content.items():
+        (stage / name).write_bytes(data)
+    (stage / "REVIEWED_SHA").write_bytes((sha + "\n").encode("ascii"))
+    verify(stage, content, sha)
+    return stage
+
+def sync_lib():
+    fd = os.open(lib, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+require(mode in ("install", "update", "rollback", "recover"), "MODE_INVALID")
+pinned(new, newtree)
+newcontent = archive(new)
+parents(lib, create=(mode == "install"))
+if mode == "install":
+    require(not exists(dest) and not exists(state), "EXISTING_INSTALL_OR_STATE")
+    stage = stage_for(newcontent, new)
+    os.rename(stage, dest)
+    sync_lib()
+    verify(dest, newcontent, new)
+elif mode == "recover":
+    # A missing active directory after interruption. Keep the verified backup.
+    require(not exists(dest), "ACTIVE_DIRECTORY_EXISTS")
+    recovery = lib / ("dev-workflow-p13-plan.previous-" + new)
+    verify(recovery, newcontent, new, legacy=True)
+    parents(state)
+    check_dir(state)
+    check_file(state / "owner.lock")
+    lock_before = (state / "owner.lock").stat()
+    sys.path.insert(0, str(recovery / "tools"))
+    from project_standing_plan import LocalStore
+    with LocalStore(state) as store:
+        store.load()
+        store.check_lock()
+        lock_after = os.fstat(store.lock)
+        require((lock_before.st_dev, lock_before.st_ino) ==
+                (lock_after.st_dev, lock_after.st_ino), "LOCK_CHANGED")
+        require(not exists(dest), "ACTIVE_DIRECTORY_EXISTS")
+        verify(recovery, newcontent, new, legacy=True)
+        stage = stage_for(newcontent, new)
+        store.check_lock()
         os.rename(stage, dest)
-    except OSError:
-        if not dest.exists() and not dest.is_symlink():
-            os.rename(backup, dest)
-        raise
+        sync_lib()
+        verify(dest, newcontent, new)
+else:
+    pinned(old, oldtree)
+    oldcontent = archive(old)
+    parents(state)
+    check_dir(state)
+    check_file(state / "owner.lock")
+    lock_before = (state / "owner.lock").stat()
+    verify(dest, oldcontent, old, legacy=(old != new))
+    backup = lib / ("dev-workflow-p13-plan.previous-" + old)
+    if mode == "rollback" and old != new:
+        verify(lib / ("dev-workflow-p13-plan.previous-" + new),
+               newcontent, new, legacy=True)
+    # Only import the already matched owner-controlled old executable.
+    sys.path.insert(0, str(dest / "tools"))
+    from project_standing_plan import LocalStore
+    with LocalStore(state) as store:
+        store.load()  # validates old state without any save
+        store.check_lock()
+        lock_after = os.fstat(store.lock)
+        require((lock_before.st_dev, lock_before.st_ino) ==
+                (lock_after.st_dev, lock_after.st_ino), "LOCK_CHANGED")
+        verify(dest, oldcontent, old, legacy=(old != new))
+        if old != new:
+            require(not exists(backup), "BACKUP_EXISTS")
+            stage = stage_for(newcontent, new)
+            store.check_lock()
+            try:
+                os.rename(dest, backup)
+                sync_lib()
+                os.rename(stage, dest)
+                verify(dest, newcontent, new)
+                sync_lib()
+            except BaseException:
+                # Keep both old and staged trees, never touch state.
+                if exists(backup):
+                    if exists(dest) and not exists(stage):
+                        os.rename(dest, stage)
+                    if not exists(dest):
+                        os.rename(backup, dest)
+                        sync_lib()
+                raise
+        else:
+            verify(dest, newcontent, new)
+# Verify again from the fixed path; no menu/save until independent status passes.
+verify(dest, newcontent, new)
+print("P13 VERIFIED_SHA=" + new)
 PYUPDATE
-/usr/bin/python3 -E -s -B "$dest/tools/project_standing_plan.py" --help
-/usr/bin/python3 -E -s -B "$dest/tools/project_standing_plan.py" status
-# oldcheck/backup are retained; remove only after the owner's confirmation.
+usr="$HOME/.local/lib/dev-workflow-p13-plan/tools/project_standing_plan.py"
+/usr/bin/python3 -E -s -B "$usr" --help || exit $?
+/usr/bin/python3 -E -s -B "$usr" status || exit $?
+P13_INSTALL
 ```
 
-旧CLIが稼働中、権限・lock・stateが不正、旧実行版のファイルに差分あり、
-SHA/tree不一致、backup同名などの場合は停止する。エラー時に別端末から無理に更新しない。
-rename途中の強制停止でdestが存在しない場合は、本人が保全済みbackupの完全SHA/内容を再照合し、
-稼働中でないことを同じ `LocalStore` lockで確認してからbackupをdestへ戻す。状態は触らない。
-単純な切戻しは上記手順で OLD_SHA/OLD_TREE を現在の新版へ、REVIEWED_SHA/REVIEWED_TREE を
-b08c5f4/27bb9b31…へ入替え、旧・新とも完全SHA/treeを照合して実行dirだけを置換する。
-既存のP13ショートカットは同じ固定パス・引数のため再作成不要。
-新旧の `status`、ローカル案・本人申告記録の再読込、排他・終了後再起動を本人が確認する。
+正常終了は完全SHAの表示とhelp/statusの成功を確認する。初回statusだけは専用state dirと
+owner.lockを新規作成し得る。更新・rollbackはそれらを既存のまま利用し、`state.json` が
+未作成なら未作成のまま。保存済み案・既知policy・本人申告済み適用記録は変更しない。
+P10/P12、DPAPI、reader、journal、floor、認可設定には触れない。既存Windowsショートカット
+（固定パス、引数、Enter終了待ち）は変更不要。本人がmenuと従来の状態の再読込を確認する。
+
+### 停止・中断からの復旧
+
+SHA/tree不一致、変更・余分なファイル、権限、破損state、別プロセスlock、同名backupが
+ある場合は停止。破損stateを初期化しない。stage/backupは本人による確認が済むまで保全する。
+更新中の通常エラー・Ctrl+Cは置換を巻き戻す。強制終了・電源断・復旧rename自体の失敗は
+自動復旧を保証しない。状態と実行ディレクトリは別なのでstateを上書きしない。
+destが消えた場合も空dirやmarkerを手作りせず、すべてのP13プロセスを終了し、
+上記と同じheredocで MODE=recover、NEW_* にbackupの本人承認済み完全SHA/treeを指定する
+（OLD_*は使用しない）。旧版backupを11ファイル・marker（従来版はなし）・権限まで全照合し、
+検証済みbackupのCLIで既存LocalStore lockを取得してstateを検証する。新規stageを同一filesystemで
+destにrenameし、backup自体は保全する。検証・復旧が不能なら保全したまま停止する。
+destが存在する場合も版と11ファイル全体を照合し、不明な状態を正常扱いしない。
+help/status失敗後は保全した旧版へ上記rollbackを行える（状態互換性の本人確認が必要）。
+再度の更新で同名backupが残る場合、本人が完全照合した上で別名の保全場所へ移動する。
+自動削除や上書きはしない。

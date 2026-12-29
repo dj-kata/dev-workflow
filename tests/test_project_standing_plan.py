@@ -1,6 +1,7 @@
 """P13 A1a synthetic fixtures: no live GitHub or credentials."""
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException, IncompleteRead, BadStatusLine, RemoteDisconnected
 import io
 import json
 import os
@@ -709,6 +710,332 @@ class ShortcutTest(unittest.TestCase):
         proc = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", command],
                               capture_output=True, timeout=30)
         self.assertEqual(proc.returncode, 0)
+
+
+
+class R9StartBoundary(unittest.TestCase):
+    FUTURE = NOW + timedelta(hours=12)
+
+    def planner(self, *, start=None, end=END, keys=(A, B), t=None):
+        api = FakeAPI()
+        q = p.Planner(p.State(), api, now=(lambda: t[0]) if t else lambda: NOW)
+        q.import_policy(raw(keys, start=self.FUTURE if start is None else start, end=end), True)
+        return q, api
+
+    def check_window(self, q, start=None, end=END):
+        self.assertEqual(q.proposal.policy.not_before, self.FUTURE if start is None else start)
+        self.assertEqual(q.proposal.policy.expires_at, end)
+        q.validate_saving()
+        p.policy_parse(p.compact(p.policy_dict(q.proposal.policy)))
+
+    def test_review_exact_remove(self):
+        q, _ = self.planner()
+        q.remove([B])
+        self.check_window(q)
+        self.assertEqual(set(q.proposal.items()), {A})
+        self.assertIn(p.dual(self.FUTURE), "\n".join(p.diff_lines(q.state.known.proposal, q.proposal)))
+
+    def test_add(self):
+        q, _ = self.planner(keys=(A,))
+        q.add([B,C], ("review",))
+        self.check_window(q)
+        self.assertEqual(q.proposal.items()[A], frozenset(("working",)))
+
+    def test_events(self):
+        q, _ = self.planner()
+        q.select_events([A,B], ("verification",))
+        self.check_window(q)
+
+    def test_expiry_extension(self):
+        q, _ = self.planner()
+        until = END + timedelta(days=2)
+        q.expiry(until)
+        self.check_window(q, end=until)
+        self.assertIn("全対象の期限延長", "\n".join(p.diff_lines(q.state.known.proposal,q.proposal)))
+
+    def test_expiry_shortening_and_rebase(self):
+        q, _ = self.planner()
+        until = self.FUTURE + timedelta(hours=1)
+        q.expiry(until)
+        self.check_window(q, end=until)
+        q.expiry(until)
+        self.check_window(q, end=until)
+
+    def test_same_end_rebase(self):
+        q, _ = self.planner()
+        q.expiry(END)
+        self.check_window(q)
+
+    def test_active_and_near_boundary(self):
+        for start in (NOW-timedelta(seconds=1), NOW, NOW+timedelta(seconds=1),
+                      p.boundary(NOW),p.boundary(NOW)+timedelta(seconds=1)):
+            with self.subTest(start=start):
+                q,_=self.planner(start=start)
+                q.remove([B])
+                self.check_window(q, start=max(start,p.boundary(NOW)))
+
+    def test_save_before_equal_and_after_start(self):
+        t=[NOW]
+        q,_=self.planner(t=t)
+        q.remove([B])
+        t[0]=self.FUTURE-timedelta(microseconds=1)
+        q.validate_saving()
+        for delta in (timedelta(0),timedelta(microseconds=1)):
+            t[0]=self.FUTURE+delta
+            with self.assertRaisesRegex(p.PlanError,"BOUNDARY_EXPIRED"):
+                q.validate_saving()
+
+    def test_short_end_refused_without_get_or_mutation(self):
+        q,api=self.planner(end=self.FUTURE+timedelta(minutes=1))
+        before=q.proposal, len(api.calls)
+        for until in (self.FUTURE-timedelta(seconds=1),self.FUTURE):
+            with self.subTest(until=until), self.assertRaisesRegex(p.PlanError,"WINDOW_INVALID"):
+                q.expiry(until)
+            self.assertEqual((q.proposal,len(api.calls)),before)
+        self.assertIn("開始",p.ERRORS["WINDOW_INVALID"])
+
+    def test_expired_and_insufficient_time(self):
+        for end in (NOW-timedelta(seconds=1), p.boundary(NOW)):
+            q,api=self.planner(start=START,end=end,keys=(A,))
+            old=q.proposal
+            count=len(api.calls)
+            for op in (lambda: q.add([B],("working",)), lambda: q.select_events([A],("review",))):
+                with self.assertRaisesRegex(p.PlanError,"WINDOW_INVALID"):
+                    op()
+                self.assertEqual(q.proposal,old)
+                self.assertEqual(len(api.calls),count)
+
+    def test_empty_future_and_expired_draft_only(self):
+        for start,end in ((self.FUTURE,END),(START,NOW-timedelta(seconds=1))):
+            q,_=self.planner(start=start,end=end)
+            q.remove([A,B])
+            self.assertEqual(q.proposal.policy.not_before,start)
+            self.assertEqual(q.proposal.policy.expires_at,end)
+            self.assertFalse(q.proposal.items())
+            q.validate_saving()
+            with self.assertRaises(p.PlanError):
+                p.policy_parse(p.compact(p.policy_dict(q.proposal.policy)))
+            if end<NOW:
+                with self.assertRaisesRegex(p.PlanError,"WINDOW_INVALID"):
+                    q.add([C],("working",))
+            else:
+                q.add([C],("working",))
+                self.check_window(q)
+
+    def test_roundtrip_cancel_batch_and_clock_rollback(self):
+        t=[NOW]
+        q,api=self.planner(t=t)
+        q.add([C],("review",))
+        q.select_events([A,B],("decision",))
+        q.remove([C])
+        self.check_window(q)
+        saved=p.State.parse(p.compact(q.staged().payload()))
+        again=p.Planner(saved,api,now=lambda: t[0])
+        again.expiry(END)
+        self.check_window(again)
+        again.discard(saved)
+        t[0]=NOW-timedelta(hours=3)
+        again.remove([B])
+        self.check_window(again)
+        self.assertEqual(again.state.last_applied,saved.last_applied)
+
+    def test_legacy_early_draft_warns_refuses_save_and_rebase_recovers(self):
+        q,api=self.planner()
+        legacy=replace(q.proposal,policy=replace(q.proposal.policy,not_before=p.boundary(NOW)))
+        state=replace(q.staged(),draft=legacy)
+        q=p.Planner(p.State.parse(p.compact(state.payload())),api,now=lambda: NOW)
+        with self.assertRaisesRegex(p.PlanError,"BOUNDARY_BEFORE_KNOWN"):
+            q.validate_saving()
+        self.assertIn("前倒し", "\n".join(p.diff_lines(state.known.proposal,q.proposal)))
+        q.expiry(END)
+        self.check_window(q)
+
+    @unittest.skipUnless(os.name == "posix", "WSL/POSIX保存・再起動")
+    def test_disk_roundtrip_and_reedit(self):
+        q,api=self.planner()
+        q.remove([B])
+        q.validate_saving()
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/"state"
+            with p.LocalStore(path) as storage:
+                storage.load()
+                storage.save(q.staged())
+            with p.LocalStore(path) as storage:
+                loaded=storage.load()
+                resumed=p.Planner(loaded,api,now=lambda:NOW)
+                resumed.add([C],("verification",))
+                self.check_window(resumed)
+                self.assertEqual(resumed.state.last_applied,q.state.last_applied)
+                storage.save(resumed.staged())
+            with p.LocalStore(path) as storage:
+                self.assertEqual(storage.load().draft.policy.not_before,self.FUTURE)
+
+    def test_max_duration_and_implicit_end(self):
+        q,_=self.planner()
+        with self.assertRaisesRegex(p.PlanError,"WINDOW_INVALID"):
+            q.expiry(self.FUTURE+timedelta(days=30,microseconds=1))
+        self.check_window(q)
+        q.expiry(self.FUTURE+timedelta(days=30))
+        self.check_window(q,end=self.FUTURE+timedelta(days=30))
+
+    def test_menu_extension_confirmation_and_cancel(self):
+        q,_=self.planner()
+        state=q.staged()
+        store=MemoryStore(state)
+        until=END+timedelta(days=1)
+        _,msg,store,_=MenuTest().invoke(["5",p.stamp(until),"8","cancel","11","DISCARD","0"],store)
+        self.assertFalse(store.writes)
+        self.assertIn("期限延長",msg)
+        _,msg,store,_=MenuTest().invoke(["5",p.stamp(until),"8","EXTEND","SAVE","0"],store)
+        self.assertIn(p.dual(self.FUTURE),msg)
+        self.assertEqual(store.state.draft.policy.not_before,self.FUTURE)
+        self.assertEqual(store.state.last_applied,state.last_applied)
+
+
+class R10Communication(unittest.TestCase):
+    class Drop(Response):
+        def read(self,n):
+            raise IncompleteRead(b"private-synthetic-response")
+
+    class BrokenOpener(Opener):
+        def __init__(self, *, phase="body", path=None, error=None, malformed=False):
+            super().__init__()
+            self.phase,self.path,self.error,self.malformed=phase,path,error,malformed
+        def open(self,req,timeout):
+            resp=super().open(req,timeout)
+            path=req.full_url.removeprefix("https://api.github.com/repos/")
+            if self.path is not None and path!=self.path:
+                return resp
+            if self.malformed:
+                resp.close()
+                return self.BadJson(req.full_url,{})
+            if self.phase=="open":
+                resp.close()
+                raise self.error or HTTPException("private-synthetic-response")
+            response=self.DropWithError(req.full_url,{},self.error)
+            resp.close()
+            return response
+        class DropWithError(Response):
+            def __init__(self,url,obj,error):
+                super().__init__(url,obj)
+                self.error=error
+            def read(self,n):
+                raise self.error or IncompleteRead(b"private-synthetic-response")
+        class BadJson(Response):
+            def read(self,n):
+                return b'{"private-synthetic-response":'
+
+    def state(self):
+        q=p.Planner(p.State(),FakeAPI(),now=lambda:NOW)
+        q.import_policy(raw((A,B)),True)
+        q.select_events([A],("review",))
+        return q.staged()
+
+    def check_gets(self,opener):
+        self.assertTrue(all(req.get_method()=="GET" and req.data is None for req,_ in opener.calls))
+        self.assertFalse(any(k.lower()=="authorization" for req,_ in opener.calls for k,_ in req.header_items()))
+
+    def test_review_exact_incomplete_read(self):
+        class Fail:
+            def open(self,r,timeout):
+                return R10Communication.Drop(r.full_url,{})
+        obs=p.PublicMetadata(opener=Fail()).observe([A])[A]
+        self.assertEqual(obs.code,"PUBLIC_UNAVAILABLE")
+        self.assertIsNone(obs.identity)
+
+    def test_http_exceptions_connect_headers_body(self):
+        for exc in (HTTPException("private-synthetic-response"),BadStatusLine("private-synthetic-response"),
+                    RemoteDisconnected("private-synthetic-response"),IncompleteRead(b"private-synthetic-response"),TimeoutError()):
+            for phase in ("open","body"):
+                with self.subTest(exc=type(exc).__name__,phase=phase):
+                    opener=self.BrokenOpener(phase=phase,error=exc,path=REPO)
+                    result=p.PublicMetadata(opener=opener).observe([A,B])
+                    self.assertEqual({o.code for o in result.values()},{"PUBLIC_UNAVAILABLE"})
+                    self.assertEqual(len(opener.calls),1)
+                    self.check_gets(opener)
+
+    def test_content_failure_partial_and_continuation(self):
+        opener=self.BrokenOpener(path=REPO+"/pulls/2")
+        api=p.PublicMetadata(opener=opener)
+        rows=api.observe([A,B,C])
+        self.assertEqual(rows[A].identity,identity(A))
+        self.assertIsNone(rows[B].identity)
+        self.assertEqual(rows[C].identity,identity(C))
+        self.assertEqual(len(opener.calls),5)
+        self.check_gets(opener)
+
+    def test_invalid_json_fixed_and_no_retry(self):
+        opener=self.BrokenOpener(path=REPO+"/issues/1",malformed=True)
+        rows=p.PublicMetadata(opener=opener).observe([A,B])
+        self.assertEqual(rows[A].code,"JSON_INVALID")
+        self.assertEqual(rows[B].identity,identity(B))
+        self.assertEqual(len(opener.calls),3)
+
+    def test_refresh_cleanup_preserve_and_continue(self):
+        s=self.state()
+        store=MemoryStore(s)
+        opener=self.BrokenOpener(path=REPO+"/issues/1")
+        api=p.PublicMetadata(opener=opener)
+        code,msg,store,_=MenuTest().invoke(["4","2","1","1","6","","7","0","DISCARD"],store,api)
+        self.assertEqual(code,0)
+        self.assertIn("確認不能（整理候補にしない）",msg)
+        self.assertIn("PUBLIC_UNAVAILABLE",msg)
+        self.assertNotIn("private-synthetic-response",msg)
+        self.assertEqual(store.state,s)
+        self.assertFalse(store.writes)
+        self.check_gets(opener)
+
+    def test_save_recheck_failure_keeps_draft_and_owner_record(self):
+        state=self.state()
+        store=MemoryStore(state)
+        opener=self.BrokenOpener(path=REPO+"/issues/1")
+        code,msg,store,_=MenuTest().invoke(["4","2","2","8","SAVE","cancel","7","0","DISCARD"],store,p.PublicMetadata(opener=opener))
+        self.assertEqual(code,0)
+        self.assertIn("公開確認不完全",msg)
+        self.assertNotIn("private-synthetic-response",msg)
+        self.assertFalse(store.writes)
+        self.assertEqual(store.state,state)
+        self.check_gets(opener)
+
+    def test_save_unverified_reloads_only_local(self):
+        state=self.state()
+        store=MemoryStore(state)
+        opener=self.BrokenOpener(path=REPO+"/pulls/2")
+        code,msg,store,_=MenuTest().invoke(["4","2","2","8","SAVE","SAVE_UNVERIFIED","0"],store,p.PublicMetadata(opener=opener))
+        self.assertEqual(code,0)
+        self.assertEqual(len(store.writes),1)
+        after=p.State.parse(p.compact(store.state.payload()))
+        self.assertEqual(after.known,state.known)
+        self.assertEqual(after.last_applied,state.last_applied)
+        self.assertIn("review",after.draft.items()[B])
+        self.assertIn("remote未確認・未変更",msg)
+        self.check_gets(opener)
+
+    def test_interrupt_during_refresh_is_existing_interrupt(self):
+        state=self.state()
+        store=MemoryStore(state)
+        opener=self.BrokenOpener(phase="open",error=KeyboardInterrupt(),path=REPO+"/issues/1")
+        code,msg,store,_=MenuTest().invoke(["1"],store,p.PublicMetadata(opener=opener))
+        self.assertEqual(code,1)
+        self.assertIn("中断",msg)
+        self.assertEqual(store.state,state)
+        self.assertFalse(store.writes)
+
+    def test_rate_limit_close_error_retains_no_retry(self):
+        class BrokenClose(urllib.error.HTTPError):
+            def close(self):
+                raise HTTPException("private-synthetic-response")
+        opener=Opener()
+        opener.overrides[REPO]=BrokenClose("unused",429,"limit",{},io.BytesIO())
+        rows=p.PublicMetadata(opener=opener).observe([A,B,C])
+        self.assertEqual({r.code for r in rows.values()},{"PUBLIC_RATE_LIMIT"})
+        self.assertEqual(len(opener.calls),1)
+        self.check_gets(opener)
+
+    def test_programming_error_is_not_swallowed(self):
+        opener=self.BrokenOpener(phase="open",error=RuntimeError("programming error"),path=REPO)
+        with self.assertRaises(RuntimeError):
+            p.PublicMetadata(opener=opener).observe([A])
 
 
 if __name__ == "__main__":

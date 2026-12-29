@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -44,7 +45,7 @@ PRESETS = (
     ("作業管理＋完了", ("working", "review", "verification", "decision", "complete")),
 )
 BOUNDARY_WARNING = (
-    "変更時は全対象共通の未来の開始境界。旧候補だけでなく新境界前に届く未確認要求も失効し得ます。"
+    "変更時は既存開始時刻より前倒しせず、全対象共通の未来の開始境界。旧候補だけでなく新境界前に届く未確認要求も失効し得ます。"
     "手動適用前に本人が停止・drain・終端を確認するか、全体失効を明示判断してください。"
     "同秒や旧runのSecret snapshotはこのCLIでは保護できません。"
 )
@@ -222,11 +223,18 @@ class PublicMetadata:
             limited = code == 429 or code == 403 and exc.headers is not None and (
                 exc.headers.get("X-RateLimit-Remaining") == "0" or
                 exc.headers.get("Retry-After") is not None)
-            exc.close()
+            try:
+                exc.close()
+            except (OSError, HTTPException):
+                # Retain the already observed HTTP classification even if
+                # releasing the error response also encounters a disconnect.
+                pass
             raise PlanError("PUBLIC_RATE_LIMIT" if limited else
                             "PUBLIC_REDIRECT" if 300 <= code < 400 else
                             "PUBLIC_UNAVAILABLE") from None
-        except (OSError, ValueError, UnicodeError):
+        except (OSError, HTTPException, ValueError, UnicodeError):
+            # urllib may propagate http.client errors directly during open,
+            # header processing, body reads or closing a response. No retry.
             raise PlanError("PUBLIC_UNAVAILABLE") from None
 
     def repository(self, repo):
@@ -616,18 +624,33 @@ class Planner:
         self.observations = self.api.observe(plan.items())
         return self.observations
 
+    def known_start(self):
+        return self.state.known.proposal.policy.not_before if self.state.known else None
+
+    def edit_window(self, items, expiry=None):
+        old = self.require_draft()
+        until = old.policy.expires_at if expiry is None else expiry
+        # An edit can delay admission (including after restarting), but never
+        # advance the current start. The known baseline also fences an early
+        # draft produced by the old implementation; it remains readable so
+        # the owner can rebase or discard it rather than losing local data.
+        floor = max(old.policy.not_before, self.known_start() or old.policy.not_before)
+        start = max(floor, boundary(self.now()))
+        if not items and expiry is None and until <= start:
+            # Only the empty local proposal may retain an expired window.
+            # It still is not a valid worker policy and cannot be renewed
+            # implicitly by a subsequent add.
+            start = floor
+        need(timedelta(0) < until - start <= timedelta(days=30), "WINDOW_INVALID")
+        return start, until
+
     def change(self, items, ids, expiry=None, *, rebase=False):
         old = self.require_draft()
         until = old.policy.expires_at if expiry is None else expiry
         if items == old.items() and until == old.policy.expires_at and not rebase:
             return False
-        start = boundary(self.now())
-        if not items and expiry is None and until <= start:
-            # Empty draft is not a worker policy; permit local deletion of
-            # all expired targets without manufacturing a renewal window.
-            start = old.policy.not_before
-        # Every real change has a new future boundary; don't accidentally
-        # extend the common end or silently pick a new expiry.
+        start, until = self.edit_window(items, expiry)
+        # Keep the existing end unless the owner explicitly edits it.
         plan = validate(Proposal(StandingPolicy(start, until, tuple(sorted(items.items()))),
                                  tuple(sorted(ids.items()))))
         self.remember(plan)
@@ -649,8 +672,9 @@ class Planner:
         # Reject invalid new windows and capacity before doing even GET.
         preview = dict(items)
         preview.update({k: frozenset(events) for k in fresh})
-        validate(Proposal(StandingPolicy(boundary(self.now()), old.policy.expires_at,
-                                          tuple(sorted(preview.items()))), tuple(sorted(ids.items()))))
+        start, until = self.edit_window(preview)
+        validate(Proposal(StandingPolicy(start, until, tuple(sorted(preview.items()))),
+                          tuple(sorted(ids.items()))))
         observations = self.api.observe(fresh)
         need(all(obs.identity is not None for obs in observations.values()), "PUBLIC_TARGET_RECHECK")
         for key in fresh:
@@ -710,6 +734,9 @@ class Planner:
         proposal = self.require_draft()
         validate(proposal)
         if self.changed() and proposal.items():
+            known_start = self.known_start()
+            need(known_start is None or proposal.policy.not_before >= known_start,
+                 "BOUNDARY_BEFORE_KNOWN")
             need(proposal.policy.not_before > self.now(), "BOUNDARY_EXPIRED")
             # Fixed fresh GET snapshot for save; no inference of current
             # authorization, Project state or remote Secret contents.
@@ -742,6 +769,8 @@ def diff_lines(base, plan):
     lines = [f"対象件数 {len(old)} → {len(new)}",
              f"開始: {dual(base.policy.not_before) if base else 'なし'} → {dual(plan.policy.not_before)}",
              f"期限: {dual(base.policy.expires_at) if base else 'なし'} → {dual(plan.policy.expires_at)}"]
+    if base is not None and plan.policy.not_before < base.policy.not_before:
+        lines.append("開始時刻の前倒し案（保存不可）。期限変更で再設定するか、案を破棄してください。")
     extended = base is not None and plan.policy.expires_at > base.policy.expires_at
     if extended:
         lines.append("全対象の期限延長案（引き継ぐ既存対象も変更）")
@@ -768,6 +797,9 @@ ERRORS = {
     "WSL_REQUIRED": "Windows nativeは非対応です。本人専用WSL/Linux上で起動してください。",
     "PUBLIC_TARGET_RECHECK": "公開対象の取得またはidentity照合が不完全です。自動削除・変更確定はしません。",
     "BOUNDARY_EXPIRED": "開始境界が過ぎています。期限と未来境界を明示的に見直してください。",
+    "BOUNDARY_BEFORE_KNOWN": "既知policyより開始時刻が前倒しされています。期限変更で再設定するか案を破棄してください。",
+    "WINDOW_INVALID": "開始境界より後、かつ開始から最大30日以内の期限が必要です。期限を明示的に見直してください。",
+    "PUBLIC_UNAVAILABLE": "通信が完了しませんでした。未確認として扱い、ローカル案は保持します。",
     "POLICY_INVALID": "現行v1条件に不適合（1〜100件・16KiB・最大30日・共通期限・許可イベント）。入力/設定案を確認してください。",
 }
 
@@ -818,6 +850,8 @@ class Menu:
             self.say(f"ローカル案 {len(p.proposal.items())}件 / "
                      f"{warning(p.proposal.policy, p.now())} / 期限 {dual(p.proposal.policy.expires_at)}")
             self.say("未保存変更あり" if p.staged() != self.saved else "現在のローカル案")
+            if p.known_start() is not None and p.proposal.policy.not_before < p.known_start():
+                self.say(f"BOUNDARY_BEFORE_KNOWN: {ERRORS['BOUNDARY_BEFORE_KNOWN']}")
         else:
             self.say("ローカル案なし。新規案作成か既知policy importを選択してください。")
 

@@ -229,6 +229,8 @@ class Observation:
     diagnostic: str | None = None
     attempted: bool = True
     stage: str = "content"
+    observed_at: datetime | None = None
+    observed_mono: float | None = None
 
     @property
     def completed(self):
@@ -240,6 +242,13 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+# BEGIN GENERATED P19 API BUDGET
+RATE_FRESH_SECONDS = 300
+RATE_MARGIN = 5
+RATE_CLOCK_TOLERANCE = 5
+RATE_UNKNOWN_PAUSE = 60
+
+
 @dataclass(frozen=True)
 class RateInfo:
     limit: int | None = None
@@ -247,13 +256,16 @@ class RateInfo:
     reset: datetime | None = None
     retry_at: datetime | None = None
     kind: str = "unknown"
+    resource: str | None = None
+    observed_at: datetime | None = None
+    observed_mono: float | None = None
+    valid: bool = False
+    diagnostic: str = "QUOTA_UNKNOWN"
 
 
 def header_value(headers, name):
     if headers is None:
         return None
-    # HTTPMessage is case-insensitive and can contain duplicate values;
-    # duplicate/invalid values are unknown, never raw display data.
     try:
         values = headers.get_all(name) if hasattr(headers, "get_all") else [
             v for k, v in headers.items() if isinstance(k, str) and k.lower() == name.lower()]
@@ -263,20 +275,28 @@ def header_value(headers, name):
         return None
 
 
+def header_present(headers, name):
+    try:
+        return any(isinstance(k, str) and k.lower() == name.lower() for k in headers.keys())
+    except (AttributeError, ValueError, TypeError):
+        return False
+
+
 def header_int(raw):
     return int(raw) if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,12}", raw) else None
 
 
-def rate_info(headers, now, status=None):
+def rate_info(headers, now, status=None, observed_mono=None):
     limit = header_int(header_value(headers, "X-RateLimit-Limit"))
     remaining = header_int(header_value(headers, "X-RateLimit-Remaining"))
-    if limit is not None and remaining is not None and remaining > limit:
+    inconsistent = limit is not None and remaining is not None and remaining > limit
+    if inconsistent:
         remaining = None
     reset = retry_at = None
     epoch = header_int(header_value(headers, "X-RateLimit-Reset"))
     if epoch is not None:
         try:
-            reset = datetime.fromtimestamp(epoch, UTC)
+            reset = datetime.fromtimestamp(epoch, timezone.utc)
         except (OverflowError, OSError, ValueError):
             pass
     retry = header_value(headers, "Retry-After")
@@ -287,17 +307,137 @@ def rate_info(headers, now, status=None):
         elif retry is not None:
             parsed = parsedate_to_datetime(retry)
             if parsed.tzinfo is not None:
-                retry_at = parsed.astimezone(UTC)
+                retry_at = parsed.astimezone(timezone.utc)
     except (ValueError, TypeError, OverflowError, OSError):
         pass
-    # A 429 without a usable header does not establish which limit was hit.
-    # A Retry-After with positive primary balance suggests secondary limiting,
-    # but the response body is deliberately not consulted.
+    raw_resource = header_value(headers, "X-RateLimit-Resource")
+    resource = raw_resource if raw_resource in ("core", "search", "graphql", "code_search", "integration_manifest", "dependency_snapshots", "code_scanning_upload", "scim", "actions_runner_registration", "source_import") else None
+    retry_present = header_present(headers, "Retry-After")
+    # Error/zero fences remain conservative even with incomplete quota headers.
     kind = ("primary" if remaining == 0 else
             "secondary_possible" if status in (403, 429) and retry_at is not None and remaining is not None and remaining > 0 else
-            "limited_unknown" if status == 429 or status == 403 and retry is not None else
+            "limited_unknown" if status == 429 or status == 403 and retry_present else
             "unknown")
-    return RateInfo(limit, remaining, reset, retry_at, kind)
+    fields = (("X-RateLimit-Limit", limit), ("X-RateLimit-Remaining", remaining),
+              ("X-RateLimit-Reset", reset), ("X-RateLimit-Resource", resource), ("Retry-After", retry_at))
+    malformed = inconsistent or limit == 0 or any(header_present(headers, key) and value is None for key, value in fields)
+    valid = (not malformed and resource == "core" and limit is not None and limit > 0 and
+             remaining is not None and reset is not None and reset > now)
+    diagnostic = ("QUOTA_HEADER_INVALID" if malformed else "QUOTA_STALE" if reset is not None and reset <= now else
+                  "QUOTA_OBSERVED" if valid else "QUOTA_UNKNOWN")
+    return RateInfo(limit, remaining, reset, retry_at, kind, resource, now, observed_mono, valid, diagnostic)
+
+
+class ApiBudget:
+    """Session-local advisory quota, with monotonic conservative server fences.
+
+    A balance is never a reservation. No extra endpoint, sleeps, automatic
+    retries, or authentication mode changes are performed by this class.
+    """
+    def __init__(self, *, now, monotonic):
+        self.now, self.monotonic = now, monotonic
+        self.rate = RateInfo()
+        self.previous = None
+        self.last_valid = None
+        self.sample = None
+        self.fence_until = None
+        self.clock_invalid = False
+        self.clock_generation = 0
+
+    def _clock(self):
+        wall, mono = self.now(), self.monotonic()
+        if self.sample is not None:
+            old_wall, old_mono = self.sample
+            drift = (wall-old_wall).total_seconds() - (mono-old_mono)
+            if mono < old_mono or wall < old_wall or abs(drift) > RATE_CLOCK_TOLERANCE:
+                self.clock_invalid = True
+                self.clock_generation += 1
+                # A broken monotonic clock cannot prove that a fence elapsed.
+                if mono < old_mono and self.fence_until is not None:
+                    self.fence_until = mono + max(0, self.fence_until-old_mono)
+        self.sample = wall, mono
+        return wall, mono
+
+    def observe(self, headers, status=None):
+        prior_generation = self.clock_generation
+        wall, mono = self._clock()
+        self.previous = self.last_valid
+        self.rate = rate_info(headers, wall, status, mono)
+        if self.rate.valid and not self.clock_invalid:
+            self.last_valid = self.rate
+        # Recovery requires a new normal trustworthy header after a clock
+        # discontinuity, not an apparent local reset time alone.
+        if (self.clock_invalid and self.clock_generation == prior_generation and self.rate.valid
+                and self.rate.kind == "unknown" and not self._active_fence(mono)):
+            self.clock_invalid = False
+            self.last_valid = self.rate
+        r = self.rate
+        server_stop = r.kind != "unknown" or (status is not None and status >= 400 and r.retry_at is not None)
+        if server_stop:
+            seconds = [max(0, (gate-wall).total_seconds()) for gate in (
+                r.reset if r.remaining == 0 else None, r.retry_at) if gate is not None]
+            if not seconds or max(seconds) <= 0:
+                seconds.append(RATE_UNKNOWN_PAUSE)
+            self.fence_until = max([mono + max(seconds)] + ([self.fence_until] if self.fence_until is not None else []))
+        return self.rate
+
+    def _active_fence(self, mono):
+        return self.fence_until is not None and mono < self.fence_until
+
+    def blocked(self):
+        if self.fence_until is None:
+            return False
+        _, mono = self._clock()
+        return self._active_fence(mono)
+
+    def _freshness(self):
+        r = self.rate
+        if r.observed_mono is None:
+            return "QUOTA_UNKNOWN", None
+        now, mono = self._clock()
+        age = max(0, mono-r.observed_mono)
+        if (self.clock_invalid or r.observed_at is not None and
+                abs((now-r.observed_at).total_seconds()-age) > RATE_CLOCK_TOLERANCE):
+            return "QUOTA_CLOCK_RECHECK", age
+        if r.diagnostic == "QUOTA_HEADER_INVALID":
+            return r.diagnostic, age
+        if age > RATE_FRESH_SECONDS or r.reset is not None and r.reset <= now:
+            return "QUOTA_STALE", age
+        return r.diagnostic, age
+
+    def recent_remaining(self):
+        diagnostic, _ = self._freshness()
+        return self.rate.remaining if diagnostic == "QUOTA_OBSERVED" else None
+
+    def estimate(self, required):
+        if required == 0:
+            return "ok"
+        if self.blocked():
+            return "blocked"
+        remaining = self.recent_remaining()
+        if remaining is None:
+            return "unknown"
+        if remaining < required:
+            return "short"
+        if remaining < required + RATE_MARGIN:
+            return "low"
+        return "ok"
+
+    def report(self):
+        diagnostic, age = self._freshness()
+        def encode(r):
+            if r is None:
+                return None
+            stamp = lambda dt: dt.isoformat().replace("+00:00", "Z") if dt is not None else None
+            return {"mode": "anonymous", "resource": r.resource, "limit": r.limit,
+                    "remaining": r.remaining, "reset": stamp(r.reset), "retry_at": stamp(r.retry_at),
+                    "kind": r.kind, "observed_at": stamp(r.observed_at), "valid": r.valid,
+                    "diagnostic": r.diagnostic}
+        return {"latest": encode(self.rate), "previous": encode(self.previous),
+                "diagnostic": diagnostic, "age_seconds": int(age) if age is not None else None,
+                "recent_remaining": self.rate.remaining if diagnostic == "QUOTA_OBSERVED" else None,
+                "server_fence": self.blocked()}
+# END GENERATED P19 API BUDGET
 
 
 def public_error(code, diagnostic=None, *, attempted=True):
@@ -311,28 +451,62 @@ class PublicMetadata:
         self.monotonic, self.now = monotonic, now
         self.calls = 0
         self.deadline = 0.0
-        self.rate = RateInfo()
-        self.block_until = None
+        self.budget = ApiBudget(now=now, monotonic=monotonic)
         self.batch_rate_block = False
+        self.required = 0
+        self.progress = None
+        self.confirm_recheck = None
+        self.probe_once = False
+        self.probe_pending = False
+        self.bytes_read = 0
+        self._progress_start = self._progress_last = 0.0
+        self._progress_done = self._progress_total = 0
+
+    @property
+    def rate(self):
+        return self.budget.rate
 
     def observe_headers(self, headers, status):
-        self.rate = rate_info(headers, self.now(), status)
-        if self.rate.remaining == 0 or self.rate.kind in ("secondary_possible", "limited_unknown"):
+        self.budget.observe(headers, status)
+        if self.rate.kind != "unknown" or (status >= 400 and self.rate.retry_at is not None):
             self.batch_rate_block = True
-            applicable = []
-            if self.rate.remaining == 0 and self.rate.reset is not None:
-                applicable.append(self.rate.reset)
-            if self.rate.retry_at is not None:
-                applicable.append(self.rate.retry_at)
-            if applicable:
-                self.block_until = max(applicable + ([self.block_until] if self.block_until else []))
+
+    def estimate(self, keys):
+        keys = set(keys)
+        return len(keys) + len({k[0] for k in keys})
+
+    def quota_before_get(self, required):
+        disposition = self.budget.estimate(required)
+        if disposition == "blocked" or self.batch_rate_block:
+            raise public_error("PUBLIC_RATE_LIMIT", attempted=False)
+        if self.probe_once:
+            # Owner explicitly reported external recovery. Only the first
+            # necessary GET is allowed to re-observe; no additional GET.
+            self.probe_once = False
+            self.probe_pending = True
+            return
+        if disposition == "short":
+            raise public_error("PUBLIC_RATE_LIMIT", "QUOTA_ESTIMATE_SHORT", attempted=False)
+        if self.probe_pending:
+            self.probe_pending = False
+            if disposition == "unknown":
+                raise public_error("PUBLIC_RATE_LIMIT", "QUOTA_UNKNOWN", attempted=False)
+
+    def notify_progress(self, *, complete=False):
+        if self.progress is None:
+            return
+        sample = self.monotonic()
+        if complete or sample-self._progress_last >= 5:
+            self.progress("end" if complete else "reading", self._progress_done,
+                          self._progress_total, self.calls,
+                          int(max(0, sample-self._progress_start)), self.required, None)
+            self._progress_last = sample
 
     def get(self, path):
         need(any(path == f"/repos/{repo}" or re.fullmatch(
             re.escape(f"/repos/{repo}") + r"/(?:issues|pulls)/[1-9][0-9]{0,9}", path)
             for repo in load_config().repositories), "PUBLIC_PATH")
-        if self.batch_rate_block or self.block_until is not None and self.now() < self.block_until:
-            raise public_error("PUBLIC_RATE_LIMIT", attempted=False)
+        self.quota_before_get(max(1, self.required-self.calls))
         if self.calls >= MAX_GETS:
             raise public_error("PUBLIC_BUDGET", "PUBLIC_CALL_LIMIT", attempted=False)
         remaining = self.deadline - self.monotonic()
@@ -346,9 +520,11 @@ class PublicMetadata:
         })
         self.calls += 1
         phase = "open"
+        headers_seen = False
         try:
             with self.opener.open(req, timeout=min(API_TIMEOUT, remaining)) as response:
                 self.observe_headers(getattr(response, "headers", None), response.status)
+                headers_seen = True
                 if response.geturl() != url or 300 <= response.status < 400:
                     raise public_error("PUBLIC_IDENTITY", "PUBLIC_REDIRECT")
                 if response.status != 200:
@@ -358,6 +534,7 @@ class PublicMetadata:
                 if declared is not None and declared > MAX_RESPONSE:
                     raise public_error("PUBLIC_RESPONSE_LIMIT")
                 raw = response.read(MAX_RESPONSE + 1)
+                self.bytes_read += len(raw)
                 if declared is not None and len(raw) < declared:
                     raise public_error("PUBLIC_UNAVAILABLE", "PUBLIC_INTERRUPTED")
                 if declared is not None and len(raw) > declared:
@@ -377,6 +554,7 @@ class PublicMetadata:
         except urllib.error.HTTPError as exc:
             code = exc.code
             self.observe_headers(exc.headers, code)
+            headers_seen = True
             limited = code == 429 or code == 403 and self.rate.kind != "unknown"
             try:
                 exc.close()
@@ -403,6 +581,11 @@ class PublicMetadata:
             raise public_error("PUBLIC_UNAVAILABLE", diagnostic) from None
         except (ValueError, UnicodeError):
             raise public_error("PUBLIC_UNAVAILABLE", "PUBLIC_RESPONSE") from None
+        finally:
+            if not headers_seen:
+                # A failed attempt could consume quota, even without headers.
+                self.budget.observe(None)
+            self.notify_progress()
 
     def repository(self, repo):
         need(repo in load_config().repositories, "URL_NOT_ALLOWED")
@@ -458,23 +641,30 @@ class PublicMetadata:
                     state = "Open" if r["state"] == "open" else "Closed / 未マージ"
             except PlanError as exc:
                 raise public_error(str(exc), "PUBLIC_RESPONSE") from None
-        return Observation(key, (repo_id, r["id"]), safe_title(r.get("title")), state, revision)
+        return Observation(key, (repo_id, r["id"]), safe_title(r.get("title")), state, revision,
+                           observed_at=self.now(), observed_mono=self.monotonic())
 
     def observe(self, keys):
         keys = tuple(sorted(set(keys)))
         need(len(keys) <= MAX_ITEMS and all(key_valid(k) for k in keys), "TARGET_LIMIT")
-        self.calls = 0
-        self.deadline = self.monotonic() + API_BUDGET
+        self.calls = self.bytes_read = 0
+        began = self.monotonic()
+        self.deadline = began + API_BUDGET
         self.batch_rate_block = False
-        # Preserve quota data only while a server-indicated retry fence is
-        # still relevant. Explicit later operations may recheck after it.
-        if self.block_until is None or self.now() >= self.block_until:
-            self.rate = RateInfo()
-            self.block_until = None
+        self.required = self.estimate(keys)
+        self.probe_once = self.probe_pending = False
+        self._progress_start = self._progress_last = began
+        self._progress_total, self._progress_done = len(keys), 0
+        disposition = self.budget.estimate(self.required)
+        if self.progress is not None and keys:
+            self.progress("start", 0, len(keys), self.calls, 0, self.required, disposition)
+        if disposition == "short" and self.confirm_recheck is not None:
+            self.probe_once = bool(self.confirm_recheck())
+            # Recheck server fence/estimate again immediately before request.
         repos = {}
         blocked = None
         result = {}
-        for key in keys:
+        for index, key in enumerate(keys, 1):
             repo = key[0]
             stage = "repository" if repo not in repos or isinstance(repos[repo], PlanError) else "content"
             try:
@@ -496,7 +686,10 @@ class PublicMetadata:
                 if code in ("PUBLIC_RATE_LIMIT", "PUBLIC_BUDGET") or exc.diagnostic == "PUBLIC_ACCESS_DENIED":
                     blocked = exc
                 result[key] = Observation(key, None, code=code, diagnostic=exc.diagnostic,
-                                          attempted=exc.attempted, stage=stage)
+                                          attempted=exc.attempted, stage=stage,
+                                          observed_at=self.now(), observed_mono=self.monotonic() if self.progress is not None else None)
+            self._progress_done = index
+            self.notify_progress(complete=index == len(keys))
         return result
 
 
@@ -784,12 +977,46 @@ class LocalStore:
                     pass
 
 
+DISPLAY_TTL_SECONDS = 600
+
+
+@dataclass(frozen=True)
+class DisplayObservation:
+    observation: Observation
+    observed_at: datetime
+    observed_mono: float
+    generation: int
+
+
 class Planner:
     def __init__(self, state, api, *, now=clock):
         self.state, self.api, self.now = state, api, now
         self.proposal = state.draft or (state.known.proposal if state.known else None)
         self.observations = {}
+        self.display_observations = {}
+        self.display_generation = 0
+        self.display_clock = getattr(api, "monotonic", time.monotonic)
         self.history, self.repo_history = identity_fences(state_proposals(state))
+
+    def display_record(self, observations, *, replace_all=False):
+        if replace_all:
+            self.display_observations.clear()
+        self.display_generation += 1
+        wall, mono = self.now(), self.display_clock()
+        for key, obs in observations.items():
+            # Observation timestamps come from the actual result when available.
+            # A 0-GET refusal is only the time of this failed operation.
+            self.display_observations[key] = DisplayObservation(
+                obs, obs.observed_at or wall,
+                mono if obs.observed_mono is None else obs.observed_mono,
+                self.display_generation)
+
+    def fresh_rows(self, keys):
+        # A missing result can never inherit an earlier positive observation.
+        keys = tuple(keys)
+        rows = self.api.observe(keys)
+        return {k: rows.get(k, Observation(k, None, code="PUBLIC_UNAVAILABLE", attempted=False,
+                                          diagnostic="PUBLIC_RESPONSE")) for k in keys}
 
     def remember(self, proposal):
         keys = dict(self.history)
@@ -837,6 +1064,7 @@ class Planner:
             plan = validate(Proposal(StandingPolicy(start, end, old.policy.items), old.identities))
             self.remember(plan)
             self.proposal = plan
+            self.display_observations.clear()
 
     def new(self, expiry):
         self.set_expiry_window(self.preview_expiry(new=True, expires_at=expiry), new=True)
@@ -844,7 +1072,7 @@ class Planner:
     def import_policy(self, raw, owner_applied=False):
         policy = policy_parse(raw)
         base = validate(Proposal(policy))
-        observations = self.api.observe(base.items())
+        observations = self.fresh_rows(base.items())
         # Initial import records presently observed IDs, not historical IDs.
         # Never silently replace IDs previously recorded for the same target.
         ids = {}
@@ -858,10 +1086,13 @@ class Planner:
         rec = Record(plan, self.now(), "owner_reported_applied" if owner_applied else "known_import")
         self.state = replace(self.state, known=rec, last_applied=rec if owner_applied else self.state.last_applied, draft=None)
         self.proposal, self.observations = plan, observations
+        self.display_record(observations, replace_all=True)
 
     def refresh(self):
         plan = self.require_draft()
-        self.observations = self.api.observe(plan.items())
+        # Old operational evidence is replaced, including 0-GET refusal.
+        self.observations = self.fresh_rows(plan.items())
+        self.display_record(self.observations, replace_all=True)
         return self.observations
 
     def known_start(self):
@@ -915,7 +1146,7 @@ class Planner:
         start, until = self.edit_window(preview)
         validate(Proposal(StandingPolicy(start, until, tuple(sorted(preview.items()))),
                           tuple(sorted(ids.items()))))
-        observations = self.api.observe(fresh)
+        observations = self.fresh_rows(fresh)
         checked = {}
         for key in fresh:
             obs = observations.get(key, Observation(key, None, code="PUBLIC_UNAVAILABLE",
@@ -940,12 +1171,20 @@ class Planner:
         # completed, but attach per-target structured diagnostics in every
         # failed batch. No draft, history, or observations are mutated.
         if any(obs.identity is None for obs in checked.values()):
+            # A failed add is atomic. Only invalidate potentially conflicting
+            # display observations; never make successful partial adds visible.
+            invalid_repos = {k[0] for k, obs in checked.items()
+                             if obs.diagnostic == "PUBLIC_REPOSITORY_IDENTITY" or
+                             obs.stage == "repository" and obs.diagnostic in ("PUBLIC_REDIRECT", "PUBLIC_NOT_FOUND")}
+            self.display_observations = {k: v for k, v in self.display_observations.items()
+                                         if k[0] not in invalid_repos}
             exc = batch_error(self.api, keys, fresh, checked)
             if all(obs.identity is not None or obs.code == "PUBLIC_IDENTITY" for obs in checked.values()):
                 raise PlanError("PUBLIC_IDENTITY", batch=exc.batch)
             raise exc
         self.change(items, ids)
         self.observations.update(observations)
+        self.display_record(observations)
         return len(fresh), len(keys)-len(fresh)
 
     def remove(self, keys):
@@ -957,6 +1196,7 @@ class Planner:
             ids.pop(key, None)
         self.change(items, ids)
         self.observations = {k: v for k, v in self.observations.items() if k in items}
+        self.display_observations = {k: v for k, v in self.display_observations.items() if k in items}
 
     def select_events(self, keys, events):
         old = self.require_draft()
@@ -975,6 +1215,7 @@ class Planner:
         self.state = saved
         self.proposal = saved.draft or (saved.known.proposal if saved.known else None)
         self.observations = {}
+        self.display_observations.clear()
 
     def staged(self):
         if self.state.draft is None and self.state.known and self.proposal == self.state.known.proposal:
@@ -1056,6 +1297,8 @@ ERRORS = {
     "WINDOW_INVALID": "開始境界より後、かつ開始から最大30日以内の期限が必要です。期限を明示的に見直してください。",
     "PUBLIC_UNAVAILABLE": "公開情報を確認できませんでした。未確認として扱います。",
     "PUBLIC_RATE_LIMIT": "GitHub公開APIの利用制限を観測しました。",
+    "QUOTA_ESTIMATE_SHORT": "直近観測残量が今回の必須GET見積りを下回るため、取得前に停止しました。時間経過後に明示再確認してください。",
+    "QUOTA_UNKNOWN": "回復の再確認に必要な残量情報を取得できませんでした。以降のGETを停止しました。",
     "PUBLIC_ACCESS_DENIED": "アクセス拒否（403等）。レート制限かどうかも未確認です。",
     "PUBLIC_NOT_FOUND": "対象を取得できませんでした（404等）。不存在・非公開化・移管は断定しません。",
     "PUBLIC_HTTP_ERROR": "HTTP要求失敗。詳細本文は表示しません。",
@@ -1119,6 +1362,77 @@ class Menu:
         self.saved = store.load()
         self.planner = Planner(self.saved, api, now=now)
         self.failed_add = None
+        if isinstance(api, PublicMetadata):
+            api.progress = self.public_progress
+            api.confirm_recheck = self.confirm_quota_recovery
+
+    def confirm_quota_recovery(self):
+        self.say("通常は0GETで停止します。外部で残量回復を確認した場合のみ、最初の必須GETで明示再確認できます。")
+        return self.ask("回復を確認済みの場合 RECHECK（その他は停止）: ") == "RECHECK"
+
+    def public_progress(self, phase, done, total, calls, elapsed, required, disposition):
+        if phase == "start":
+            label = {"blocked": "server制限で停止", "short": "残量不足で0GET停止",
+                     "low": "余裕少（残量は予約ではありません）", "ok": "観測上の目安は十分",
+                     "unknown": "現在の残量不明"}[disposition]
+            self.say(f"公開情報確認: 必要GET見積り {required}回 / CLI上限 {MAX_GETS}回 / {label}")
+        else:
+            self.say(f"公開情報確認{'終了' if phase == 'end' else '中'}: {done}/{total}対象、GET試行 {calls}/{MAX_GETS}回、経過 {elapsed}/{API_BUDGET}秒")
+            if phase == "end":
+                self.show_quota()
+
+    def show_quota(self):
+        api = self.planner.api
+        if not isinstance(api, PublicMetadata):
+            return
+        report = api.budget.report()
+        self.say(f"GitHub API: 匿名 / {report['diagnostic']} / core残量は5分以内の完全な観測のみ見積りに使用")
+        if report["diagnostic"] == "QUOTA_OBSERVED":
+            self.say(f"最終観測: {dual(api.rate.observed_at)}（{report['age_seconds']}秒前）")
+        elif report["previous"] is not None:
+            prev = report["previous"]
+            self.say(f"以前の観測: {prev['observed_at']}、残量 {prev['remaining']}（現在値ではありません）")
+        if report["diagnostic"] == "QUOTA_OBSERVED":
+            for line in rate_lines(api.rate, self.planner.now()):
+                self.say(line)
+        else:
+            self.say("現在のcore残量: 不明。以下は最終応答から得た参考情報（現在値ではありません）。")
+            for line in rate_lines(api.rate, self.planner.now()):
+                self.say(line)
+        self.say(f"今回GET: {api.calls}回（試行回数。primary実消費量とは異なります） / 受信 {api.bytes_read} bytes")
+        if report["server_fence"]:
+            self.say("server制限中は再照会しません。時刻経過だけで回復を保証しません。")
+
+    def cached_list(self):
+        p = self.planner
+        plan = p.require_draft()
+        self.say("前回観測一覧（API使用なし）: 以前の公開観測、最新未確認。認可・整理候補・保存前確認には使いません。")
+        now, mono = p.now(), p.display_clock()
+        for key in sorted(plan.items()):
+            prefix = f"{key_url(key)} [{labeled(plan.items()[key])}]"
+            cached = p.display_observations.get(key)
+            if cached is None:
+                self.say(f"{prefix}: 前回観測なし")
+                continue
+            elapsed = mono-cached.observed_mono
+            wall_elapsed = (now-cached.observed_at).total_seconds()
+            if elapsed < 0 or wall_elapsed < 0 or abs(elapsed-wall_elapsed) > RATE_CLOCK_TOLERANCE:
+                p.display_observations.pop(key, None)
+                self.say(f"{prefix}: 時計変化のため前回観測無効")
+                continue
+            obs = cached.observation
+            observed = f"{'観測' if obs.attempted else '未照会の操作'} {dual(cached.observed_at)}（{int(elapsed)}秒前、期限 {DISPLAY_TTL_SECONDS}秒、batch {cached.generation}）"
+            check = obs_code(plan, obs, key)
+            if elapsed > DISPLAY_TTL_SECONDS:
+                details = "観測期限切れ・状態不明"
+                if check != "OK":
+                    details += f" / 前回失敗: {self.describe_public_failure(obs) or check}"
+            elif check != "OK":
+                details = self.describe_public_failure(obs) or check
+            else:
+                details = f"前回 {obs.state} / {obs.title} / 更新 {stamp(obs.revision)}"
+            self.say(f"{prefix}: {observed} / {details}")
+        self.say("再確認する場合はメニュー1。今回GET: 0回。")
 
     def say(self, message):
         self.write(message)
@@ -1170,6 +1484,8 @@ class Menu:
         self.say(f"追加 {added}件、重複維持 {dup}件（既存イベントを変更しません）")
         self.say(f"現在の設定案: {len(self.planner.proposal.items())}件。"
                  + ("ローカル追加完了・GitHub未反映。" if added else "変更なし。"))
+        if added:
+            self.say("前回観測一覧はメニュー16でAPI使用なしに表示できます。")
         rate = getattr(self.planner.api, "rate", RateInfo())
         if added and rate.remaining == 0:
             self.say("公開GETの残量0を観測しました。次の確認を控えてください。")
@@ -1411,7 +1727,8 @@ class Menu:
                          "9. 既知policy明示import    10. 新規空案\n"
                          "11. 未保存変更破棄    12. ローカル案破棄\n"
                          "13. 本人適用記録表示    14. 直前失敗入力の再試行\n"
-                         "15. 安全上の注意・ヘルプ    0. 終了")
+                         "15. 安全上の注意・ヘルプ    16. 前回観測一覧（API使用なし）\n"
+                         "0. 終了")
                 action = self.ask("選択: ")
                 if action == "0":
                     if p.staged() != self.saved and self.ask("未保存の変更があります。破棄して終了 DISCARD: ") != "DISCARD":
@@ -1422,6 +1739,8 @@ class Menu:
                 if action == "1":
                     self.status()
                     self.list(refresh=True)
+                elif action == "16":
+                    self.cached_list()
                 elif action == "2":
                     p.require_draft()
                     self.failed_add = None

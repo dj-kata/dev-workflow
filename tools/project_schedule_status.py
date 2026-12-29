@@ -48,6 +48,204 @@ DISABLED = WORKFLOW_STATES - {"active"}
 EVENTS = {"schedule", "issue_comment", "workflow_dispatch"}
 
 
+# BEGIN GENERATED P19 API BUDGET
+RATE_FRESH_SECONDS = 300
+RATE_MARGIN = 5
+RATE_CLOCK_TOLERANCE = 5
+RATE_UNKNOWN_PAUSE = 60
+
+
+@dataclass(frozen=True)
+class RateInfo:
+    limit: int | None = None
+    remaining: int | None = None
+    reset: datetime | None = None
+    retry_at: datetime | None = None
+    kind: str = "unknown"
+    resource: str | None = None
+    observed_at: datetime | None = None
+    observed_mono: float | None = None
+    valid: bool = False
+    diagnostic: str = "QUOTA_UNKNOWN"
+
+
+def header_value(headers, name):
+    if headers is None:
+        return None
+    try:
+        values = headers.get_all(name) if hasattr(headers, "get_all") else [
+            v for k, v in headers.items() if isinstance(k, str) and k.lower() == name.lower()]
+        value = values[0] if values and len(values) == 1 else None
+        return value if isinstance(value, str) and len(value) <= 128 else None
+    except (AttributeError, ValueError, TypeError):
+        return None
+
+
+def header_present(headers, name):
+    try:
+        return any(isinstance(k, str) and k.lower() == name.lower() for k in headers.keys())
+    except (AttributeError, ValueError, TypeError):
+        return False
+
+
+def header_int(raw):
+    return int(raw) if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,12}", raw) else None
+
+
+def rate_info(headers, now, status=None, observed_mono=None):
+    limit = header_int(header_value(headers, "X-RateLimit-Limit"))
+    remaining = header_int(header_value(headers, "X-RateLimit-Remaining"))
+    inconsistent = limit is not None and remaining is not None and remaining > limit
+    if inconsistent:
+        remaining = None
+    reset = retry_at = None
+    epoch = header_int(header_value(headers, "X-RateLimit-Reset"))
+    if epoch is not None:
+        try:
+            reset = datetime.fromtimestamp(epoch, timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            pass
+    retry = header_value(headers, "Retry-After")
+    seconds = header_int(retry)
+    try:
+        if seconds is not None:
+            retry_at = now + timedelta(seconds=seconds)
+        elif retry is not None:
+            parsed = parsedate_to_datetime(retry)
+            if parsed.tzinfo is not None:
+                retry_at = parsed.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError, OSError):
+        pass
+    raw_resource = header_value(headers, "X-RateLimit-Resource")
+    resource = raw_resource if raw_resource in ("core", "search", "graphql", "code_search", "integration_manifest", "dependency_snapshots", "code_scanning_upload", "scim", "actions_runner_registration", "source_import") else None
+    retry_present = header_present(headers, "Retry-After")
+    # Error/zero fences remain conservative even with incomplete quota headers.
+    kind = ("primary" if remaining == 0 else
+            "secondary_possible" if status in (403, 429) and retry_at is not None and remaining is not None and remaining > 0 else
+            "limited_unknown" if status == 429 or status == 403 and retry_present else
+            "unknown")
+    fields = (("X-RateLimit-Limit", limit), ("X-RateLimit-Remaining", remaining),
+              ("X-RateLimit-Reset", reset), ("X-RateLimit-Resource", resource), ("Retry-After", retry_at))
+    malformed = inconsistent or limit == 0 or any(header_present(headers, key) and value is None for key, value in fields)
+    valid = (not malformed and resource == "core" and limit is not None and limit > 0 and
+             remaining is not None and reset is not None and reset > now)
+    diagnostic = ("QUOTA_HEADER_INVALID" if malformed else "QUOTA_STALE" if reset is not None and reset <= now else
+                  "QUOTA_OBSERVED" if valid else "QUOTA_UNKNOWN")
+    return RateInfo(limit, remaining, reset, retry_at, kind, resource, now, observed_mono, valid, diagnostic)
+
+
+class ApiBudget:
+    """Session-local advisory quota, with monotonic conservative server fences.
+
+    A balance is never a reservation. No extra endpoint, sleeps, automatic
+    retries, or authentication mode changes are performed by this class.
+    """
+    def __init__(self, *, now, monotonic):
+        self.now, self.monotonic = now, monotonic
+        self.rate = RateInfo()
+        self.previous = None
+        self.last_valid = None
+        self.sample = None
+        self.fence_until = None
+        self.clock_invalid = False
+        self.clock_generation = 0
+
+    def _clock(self):
+        wall, mono = self.now(), self.monotonic()
+        if self.sample is not None:
+            old_wall, old_mono = self.sample
+            drift = (wall-old_wall).total_seconds() - (mono-old_mono)
+            if mono < old_mono or wall < old_wall or abs(drift) > RATE_CLOCK_TOLERANCE:
+                self.clock_invalid = True
+                self.clock_generation += 1
+                # A broken monotonic clock cannot prove that a fence elapsed.
+                if mono < old_mono and self.fence_until is not None:
+                    self.fence_until = mono + max(0, self.fence_until-old_mono)
+        self.sample = wall, mono
+        return wall, mono
+
+    def observe(self, headers, status=None):
+        prior_generation = self.clock_generation
+        wall, mono = self._clock()
+        self.previous = self.last_valid
+        self.rate = rate_info(headers, wall, status, mono)
+        if self.rate.valid and not self.clock_invalid:
+            self.last_valid = self.rate
+        # Recovery requires a new normal trustworthy header after a clock
+        # discontinuity, not an apparent local reset time alone.
+        if (self.clock_invalid and self.clock_generation == prior_generation and self.rate.valid
+                and self.rate.kind == "unknown" and not self._active_fence(mono)):
+            self.clock_invalid = False
+            self.last_valid = self.rate
+        r = self.rate
+        server_stop = r.kind != "unknown" or (status is not None and status >= 400 and r.retry_at is not None)
+        if server_stop:
+            seconds = [max(0, (gate-wall).total_seconds()) for gate in (
+                r.reset if r.remaining == 0 else None, r.retry_at) if gate is not None]
+            if not seconds or max(seconds) <= 0:
+                seconds.append(RATE_UNKNOWN_PAUSE)
+            self.fence_until = max([mono + max(seconds)] + ([self.fence_until] if self.fence_until is not None else []))
+        return self.rate
+
+    def _active_fence(self, mono):
+        return self.fence_until is not None and mono < self.fence_until
+
+    def blocked(self):
+        if self.fence_until is None:
+            return False
+        _, mono = self._clock()
+        return self._active_fence(mono)
+
+    def _freshness(self):
+        r = self.rate
+        if r.observed_mono is None:
+            return "QUOTA_UNKNOWN", None
+        now, mono = self._clock()
+        age = max(0, mono-r.observed_mono)
+        if (self.clock_invalid or r.observed_at is not None and
+                abs((now-r.observed_at).total_seconds()-age) > RATE_CLOCK_TOLERANCE):
+            return "QUOTA_CLOCK_RECHECK", age
+        if r.diagnostic == "QUOTA_HEADER_INVALID":
+            return r.diagnostic, age
+        if age > RATE_FRESH_SECONDS or r.reset is not None and r.reset <= now:
+            return "QUOTA_STALE", age
+        return r.diagnostic, age
+
+    def recent_remaining(self):
+        diagnostic, _ = self._freshness()
+        return self.rate.remaining if diagnostic == "QUOTA_OBSERVED" else None
+
+    def estimate(self, required):
+        if required == 0:
+            return "ok"
+        if self.blocked():
+            return "blocked"
+        remaining = self.recent_remaining()
+        if remaining is None:
+            return "unknown"
+        if remaining < required:
+            return "short"
+        if remaining < required + RATE_MARGIN:
+            return "low"
+        return "ok"
+
+    def report(self):
+        diagnostic, age = self._freshness()
+        def encode(r):
+            if r is None:
+                return None
+            stamp = lambda dt: dt.isoformat().replace("+00:00", "Z") if dt is not None else None
+            return {"mode": "anonymous", "resource": r.resource, "limit": r.limit,
+                    "remaining": r.remaining, "reset": stamp(r.reset), "retry_at": stamp(r.retry_at),
+                    "kind": r.kind, "observed_at": stamp(r.observed_at), "valid": r.valid,
+                    "diagnostic": r.diagnostic}
+        return {"latest": encode(self.rate), "previous": encode(self.previous),
+                "diagnostic": diagnostic, "age_seconds": int(age) if age is not None else None,
+                "recent_remaining": self.rate.remaining if diagnostic == "QUOTA_OBSERVED" else None,
+                "server_fence": self.blocked()}
+# END GENERATED P19 API BUDGET
+
+
 @dataclass(frozen=True)
 class Target:
     name: str
@@ -151,19 +349,12 @@ def status_of(status, conclusion):
 
 
 def retry_after(headers, now):
-    # HTTP-date/秒だけを採用。任意のheader文字列は決して表示しない。
-    value = headers.get("Retry-After", "")
-    if re.fullmatch(r"[0-9]{1,9}", value):
-        return int(value)
-    if value and len(value) <= 100:
-        try:
-            dt = parsedate_to_datetime(value)
-            if dt.tzinfo:
-                return max(0, int((dt - now).total_seconds()))
-        except (TypeError, ValueError, OverflowError):
-            pass
-    return None
-
+    # Legacy public helper; the canonical strict parser validates duplicate,
+    # invalid or overflowing headers. Do not display input text.
+    observed = rate_info(headers, now)
+    if observed.retry_at is None:
+        return None
+    return max(0, int((observed.retry_at - now).total_seconds()))
 
 def workflow_path(target):
     return f"{PREFIX}/actions/workflows/{target.workflow_id}"
@@ -172,15 +363,56 @@ def workflow_path(target):
 class PublicAPI:
     """固定公開repoのみ・GET専用。redirect、認証、再試行は使わない。"""
     def __init__(self, *, detail=False, opener=None, clock=time.monotonic,
-                 utcnow=lambda: datetime.now(UTC)):
+                 utcnow=lambda: datetime.now(UTC), progress=None):
         self.opener = opener if opener is not None else public_opener()
         self.clock = clock
         self.utcnow = utcnow
         self.per_target = DETAIL_CALLS if detail else QUICK_CALLS
-        self.deadline = clock() + (DETAIL_SECONDS if detail else QUICK_SECONDS)
+        self.time_limit = DETAIL_SECONDS if detail else QUICK_SECONDS
+        self.started = clock()
+        self.deadline = self.started + self.time_limit
+        self.budget = ApiBudget(now=utcnow, monotonic=clock)
+        self.progress = progress
+        self.last_progress = None
+        self.response_bytes = 0
         self.calls = {target.workflow_id: 0 for target in TARGETS}
         self.halted = False
         self.retry_after_seconds = None
+
+    def budget_report(self):
+        # 表示用の予算情報は成功・最新性の判定に使用しない。
+        remaining = self.budget.recent_remaining()
+        rate = self.budget.rate
+        return dict(
+            attempts=sum(self.calls.values()),
+            limit_per_target=self.per_target,
+            limit_total=self.per_target * len(TARGETS),
+            elapsed_seconds=max(0, int(self.clock() - self.started)),
+            time_limit_seconds=self.time_limit,
+            response_bytes=self.response_bytes,
+            remaining=remaining,
+            limit=rate.limit if remaining is not None else None,
+            minimum_next_get=1,
+            reset_utc=utc_text(rate.reset) if remaining is not None else None,
+            warning=("unknown" if remaining is None else
+                     "low" if remaining <= RATE_MARGIN else None),
+        )
+
+    def notify_progress(self, target=None, *, complete=False):
+        if self.progress is None:
+            return
+        now = self.clock()
+        if (not complete and self.last_progress is not None
+                and now - self.last_progress < 5):
+            return
+        self.last_progress = now
+        budget = self.budget_report()
+        left = budget["remaining"]
+        label = "不明" if left is None else str(left)
+        phase = "観測終了" if complete else f"{target.name} 観測中"
+        self.progress(
+            f"{phase}: GET {budget['attempts']}/{budget['limit_total']} "
+            f"（{budget['elapsed_seconds']}秒、直近残量 {label}）")
 
     def get(self, target, path, params=()):
         wp = workflow_path(target)
@@ -190,7 +422,11 @@ class PublicAPI:
                     re.escape(PREFIX) + r"/actions/runs/[1-9][0-9]{0,18}/"
                     r"attempts/[1-9][0-9]{0,18}/jobs", path)):
             raise ObservationError("invalid_endpoint")
-        if self.halted:
+        if self.halted or self.budget.blocked():
+            raise ObservationError("rate_limit")
+        # 残りの全件数は一覧によって変わるため、現在必須の次のGET
+        # を最小見積りとする。最大数を予約できないだけでは止めない。
+        if self.budget.estimate(1) == "short":
             raise ObservationError("rate_limit")
         if self.calls[target.workflow_id] >= self.per_target:
             raise ObservationError("call_limit")
@@ -198,37 +434,47 @@ class PublicAPI:
         if remaining <= 0:
             raise ObservationError("time_limit")
         self.calls[target.workflow_id] += 1
+        self.notify_progress(target)
         url = BASE + path + ("?" + urlencode(params) if params else "")
         req = Request(url, method="GET", headers={
             "Accept": "application/vnd.github+json",
             "User-Agent": "dev-workflow-public-schedule-status/1",
             "X-GitHub-Api-Version": "2022-11-28",
         })
+        headers_seen = False
         try:
             with self.opener.open(req, timeout=min(REQUEST_TIMEOUT, remaining)) as response:
                 if response.geturl() != url or response.status != 200:
                     raise ObservationError("redirect_or_status")
-                if response.headers.get("X-RateLimit-Remaining") == "0":
+                self.budget.observe(response.headers, status=response.status)
+                headers_seen = True
+                if self.budget.blocked() or header_value(response.headers, "X-RateLimit-Remaining") == "0":
                     self.halted = True
                 raw = response.read(RESPONSE_CAP + 1)
+                self.response_bytes += len(raw)
                 if len(raw) > RESPONSE_CAP:
                     raise ObservationError("response_limit")
                 result = strict_json(raw)
-                link = response.headers.get("Link", "")
+                link = (response.headers or {}).get("Link", "")
                 if self.clock() >= self.deadline:
                     raise ObservationError("time_limit")
                 return result, link
         except HTTPError as e:
             # bodyは読まず、機密情報や任意URLが例外本文に残らないようにする。
             try:
-                wait = retry_after(e.headers, self.utcnow())
+                rate = self.budget.observe(e.headers, status=e.code)
+                headers_seen = True
+                wait = (max(0, int((rate.retry_at - rate.observed_at).total_seconds()))
+                        if rate.retry_at is not None else None)
                 if wait is not None:
                     self.retry_after_seconds = wait
                     # Retry-After付きエラーでは次の呼出しも行わない。
                     self.halted = True
                 limited = e.code == 429 or (
                     e.code == 403 and (
-                        e.headers.get("X-RateLimit-Remaining") == "0" or wait is not None))
+                        header_value(e.headers, "X-RateLimit-Remaining") == "0" or wait is not None))
+                if self.budget.blocked():
+                    self.halted = True
                 if limited:
                     self.halted = True
                     raise ObservationError("rate_limit") from None
@@ -246,6 +492,9 @@ class PublicAPI:
                                    else "network_error") from None
         except (OSError, HTTPException):
             raise ObservationError("network_error") from None
+        finally:
+            if not headers_seen:
+                self.budget.observe(None)
 
 
 def has_next(link, path, params, page):
@@ -753,14 +1002,17 @@ def observe_target(api, target, as_of, detail_days):
     return result
 
 
-def observe(*, days=None, api=None, now=None):
+def observe(*, days=None, api=None, now=None, progress=None):
     as_of = (now or datetime.now(UTC)).astimezone(UTC).replace(microsecond=0)
-    api = api if api is not None else PublicAPI(detail=days is not None)
+    api = api if api is not None else PublicAPI(detail=days is not None, progress=progress)
     targets = [observe_target(api, target, as_of, days) for target in TARGETS]
+    api.notify_progress(complete=True)
     return dict(
         observed_at_utc=utc_text(as_of), repository="dj-kata/dev-workflow",
         branch="main", targets=targets, api_calls=sum(api.calls.values()),
         retry_after_seconds=api.retry_after_seconds,
+        rate_observation=api.budget.report(),
+        api_budget=api.budget_report(),
         result_scope="public_actions_only_not_individual_request_result",
         partial=any(t["diagnostics"] or
                     t["schedule_success"]["newer_unconfirmed"] or
@@ -851,7 +1103,8 @@ def render(report):
              f"観測基準: {format_time(report['observed_at_utc'])}",
              "公開Actionsの観測のみ。個別要求の成功・Project反映を保証しません。",
              f"簡易表示：過去{WINDOW_DAYS}日・作成順の最新{QUICK_ROWS}runずつ。"
-             "処理成功は確認したjobのうち最新終了時刻（古いrunの遅延完了は網羅しない）。"]
+             "処理成功は確認したjobのうち最新終了時刻（古いrunの遅延完了は網羅しない）。",
+             "詳細表示にも通常表示相当を含みます。どちらの独立起動も毎回fresh取得です。"]
     for target, info in zip(TARGETS, report["targets"]):
         conflict = "history_changed" in info["diagnostics"]
         candidate = "（履歴不一致・観測候補のみ）" if conflict else ""
@@ -888,8 +1141,47 @@ def render(report):
         if info["diagnostics"]:
             lines.append("診断: " + "、".join(
                 DIAGNOSTICS.get(x, "確認不能") for x in info["diagnostics"]))
-        lines.append(f"API呼出数: {info['api_calls']}")
+        budget = report.get("api_budget")
+        cap = f"/{budget['limit_per_target']}" if budget is not None else ""
+        lines.append(f"API呼出数: {info['api_calls']}{cap}")
     lines.append(f"\nAPI合計: {report['api_calls']}")
+    budget = report.get("api_budget")
+    if budget is not None:
+        left = budget["remaining"]
+        lines.extend([
+            f"今回のGET試行数: {budget['attempts']}/{budget['limit_total']} （消費件数の証明ではありません）",
+            f"時間予算: {budget['elapsed_seconds']}/{budget['time_limit_seconds']}秒（応答本文 {budget['response_bytes']} bytes）",
+            "GitHub API: 匿名 / 残量 " + (f"{left}/{budget['limit']}" if left is not None else "不明"),
+            f"リセット予定: {format_time(budget['reset_utc'])}（回復未確認）",
+        ])
+        quota = report.get("rate_observation", {})
+        latest = quota.get("latest", {})
+        if latest.get("observed_at") is not None:
+            age = quota["age_seconds"]
+            quota_labels = {
+                "QUOTA_OBSERVED": "残量観測あり",
+                "QUOTA_UNKNOWN": "残量不明",
+                "QUOTA_HEADER_INVALID": "不正ヘッダー（残量不明）",
+                "QUOTA_STALE": "古い観測（現在の残量不明）",
+                "QUOTA_CLOCK_RECHECK": "時計不整合（現在の残量不明）",
+            }
+            kind_labels = {
+                "primary": "primary制限を観測", "secondary_possible": "secondary制限の可能性",
+                "limited_unknown": "制限種別不明",
+            }
+            kind = kind_labels.get(latest["kind"])
+            lines.append(f"最新応答の予算観測: {format_time(latest['observed_at'])}"
+                         f"（{age}秒前、{quota_labels.get(quota['diagnostic'], '残量不明')}）")
+            if kind:
+                lines.append(f"GitHub側制限情報: {kind}")
+        previous = quota.get("previous")
+        if left is None and previous is not None and previous.get("observed_at"):
+            lines.append(f"以前の正常観測: 残量 {previous['remaining']}/{previous['limit']}"
+                         f"（{format_time(previous['observed_at'])}、現在値ではありません）")
+        if budget["warning"] == "low":
+            lines.append("予算警告: API残量が少なくなっています（観測結果の不完全性とは別）。")
+        elif budget["warning"] == "unknown":
+            lines.append("予算情報: 安全に表示できる直近の残量がありません（観測結果とは別）。")
     if report["retry_after_seconds"] is not None:
         lines.append(f"Retry-After: {report['retry_after_seconds']}秒（自動再試行なし）")
     if report["partial"]:
@@ -900,11 +1192,11 @@ def render(report):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="公開Actionsの稼働状況を読み取り専用で表示。")
     parser.add_argument("--days", type=int, choices=range(1, WINDOW_DAYS + 1),
-                        metavar="1..30", help="直近N日間の詳細統計（上限あり）")
+                        metavar="1..30", help="直近N日間の詳細統計（上限あり・通常表示相当も含む・毎回fresh取得）")
     parser.add_argument("--json", action="store_true", help="固定schemaのJSON出力")
     args = parser.parse_args(argv)
     try:
-        report = observe(days=args.days)
+        report = observe(days=args.days, progress=lambda line: print(line, file=sys.stderr, flush=True))
     except KeyboardInterrupt:
         print("観測を中断しました。個別要求の結果は未確認です。", file=sys.stderr)
         return 130

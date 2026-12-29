@@ -14,6 +14,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 OLD = "b08c5f4d5af749d170cf10b5f5292b52d511abad"
+REVIEWED_P17 = "423e6ed7d40aa8fab0d0567b8ef0947b309ab77c"
+MERGED_BASE = "c72eb61ee51433dfaeebf51cfba9e3b5c28d0c8f"
 REL = "tools/project_schedule_status.py"
 
 
@@ -54,13 +56,13 @@ class ScheduleInstall(unittest.TestCase):
         self.assertEqual(self.sentinel.read_bytes(), b"synthetic only")
         self.assertEqual(self.sentinel.stat().st_ino, self.inode)
 
-    def install_old(self, marker=True, legacy=False):
+    def install_old(self, marker=True, legacy=False, sha=OLD):
         self.runtime.parent.mkdir(parents=True, mode=0o700)
-        self.runtime.write_bytes(self.old_data)
+        self.runtime.write_bytes(git("show", sha + ":" + REL))
         self.runtime.chmod(0o644 if legacy else 0o600)
         self.dest.chmod(0o755 if legacy else 0o700)
         if marker:
-            self.marker.write_bytes((OLD + "\n").encode())
+            self.marker.write_bytes((sha + "\n").encode())
             self.marker.chmod(0o600)
 
     def run_guide(self, mode="update", old=OLD, new=None, backup="", new_tree=None,
@@ -344,3 +346,46 @@ class ScheduleInstall(unittest.TestCase):
                         if "--days" in args:
                             self.assertIn("直近7日間", out.getvalue())
         self.verify(self.new)
+
+    def _isolated_help(self):
+        hostile = self.home / "hostile"
+        hostile.mkdir(exist_ok=True)
+        for module in ("json", "argparse", "urllib", "project_api_budget",
+                       "project_public_budget", "project_public_budget_core", "api_budget"):
+            (hostile / (module + ".py")).write_text(
+                'raise RuntimeError("unexpected external import")', encoding="utf-8")
+        env = dict(os.environ, HOME=str(self.home), PYTHONPATH=str(hostile),
+                   PYTHONUSERBASE=str(hostile))
+        for args in ([], ["--days", "7"], ["--json"]):
+            result = subprocess.run(
+                ["/usr/bin/python3", "-I", "-B", str(self.runtime), *args, "--help"],
+                cwd=hostile, env=env, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(b"--days", result.stdout)
+
+    def _reviewed_r4_transition(self, sha):
+        # The complete public history is required by check.yml fetch-depth: 0.
+        # Running against the base itself before the implementation commit
+        # cannot constitute an upgrade from that same version.
+        if sha == self.new:
+            self.skipTest("R4 upgrade requires a newer committed HEAD")
+        self.install_old(sha=sha)
+        self.verify(sha)
+        self._isolated_help()
+        self.require_success(self.run_guide(old=sha))
+        self.verify(self.new)
+        self._isolated_help()
+        previous, = self.backups()
+        self.verify(sha, previous)
+        self.require_success(self.run_guide(old=self.new, new=sha))
+        self.verify(sha)
+        self.verify(sha, previous)
+        self._isolated_help()
+
+    def test_r4_reviewed_pr67_to_head_and_rollback_isolated(self):
+        self.assertEqual(tree(REVIEWED_P17), "4bc2ef3832a1420ccf2ec3b8bf7a91759cce2e32")
+        self._reviewed_r4_transition(REVIEWED_P17)
+
+    def test_r4_merged_main_to_head_and_rollback_isolated(self):
+        self.assertEqual(tree(MERGED_BASE), "723a30e17d85278de5d5b2dad4a18b5163b6ac1c")
+        self._reviewed_r4_transition(MERGED_BASE)

@@ -1086,7 +1086,7 @@ class R11StructuredDiagnostics(unittest.TestCase):
         now = [NOW]
         op=self.HeaderOpener({REPO:{"X-RateLimit-Remaining":"0","X-RateLimit-Limit":"60",
                                     "X-RateLimit-Reset":str(int(reset.timestamp()))}})
-        api=p.PublicMetadata(opener=op,now=lambda:now[0])
+        api=p.PublicMetadata(opener=op,now=lambda:now[0],monotonic=lambda:(now[0]-NOW).total_seconds())
         rows=api.observe([A,B,C])
         self.assertTrue(all(not r.attempted and r.code=="PUBLIC_RATE_LIMIT" for r in rows.values()))
         self.assertEqual(api.calls,1)

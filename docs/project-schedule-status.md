@@ -10,22 +10,26 @@ WSL / Linux:
 
 ```sh
 cd /path/to/dev-workflow
-python3 tools/project_schedule_status.py
+python3 -I -B tools/project_schedule_status.py
 # 詳細なschedule統計（必要時のみ、直近7日）
-python3 tools/project_schedule_status.py --days 7
+python3 -I -B tools/project_schedule_status.py --days 7
 # 機械処理・比較用の固定フィールド（UTC）
-python3 tools/project_schedule_status.py --json
+python3 -I -B tools/project_schedule_status.py --json
 ```
 
 Windows PowerShell:
 
 ```powershell
 Set-Location C:\path\to\dev-workflow
-py -3.12 tools/project_schedule_status.py
-py -3.12 tools/project_schedule_status.py --days 7
+py -3.12 -I -B tools/project_schedule_status.py
+py -3.12 -I -B tools/project_schedule_status.py --days 7
 ```
 
 公開情報だけの確認用です。Project認証、ghログイン、P12本人用CLIの設定は不要です。通常の認証不要proxyを利用することはありますが、user/password付きproxyは採用せず、GitHubの既存token・環境変数内のtoken・資格情報ファイルを探索しません。通信に失敗しても別資格情報を要求・使用しません。
+
+詳細表示は簡易表示の情報を含みます。同じ目的なら詳細表示1回で足りるため、
+簡易と詳細を続けて起動する必要はありません。別々に起動した場合は両方で新たに公開情報を取得します。
+前回起動結果の永続キャッシュ、常時実行、バックグラウンド取得は行いません。
 
 C-PR1は独立CLIだけで、P12ショートカットへの組み込み、C-PR3のcron調整、通知、外部scheduler、常駐監視は行いません。
 終了コードは0=観測成功（注意表示があっても0）、1=一部観測不能・上限到達等、2=引数不正、130=中断です。いずれもProjectの処理結果を意味しません。
@@ -33,6 +37,24 @@ C-PR1は独立CLIだけで、P12ショートカットへの組み込み、C-PR3�
 ## 固定版の独立配置・更新・切り戻し（WSL）
 
 既存のWindowsショートカットが起動する `~/.local/lib/dev-workflow-p17/tools/project_schedule_status.py` の場所を変えず、本人が独立レビュー・承認した固定版の単一Pythonファイルを配置します。初回導入から `REVIEWED_SHA`（40桁の完全コミットSHAと末尾LF）を本体と一緒に管理します。記録は版識別用であり、**本体の真正性を単独で証明しません**。旧版・新版それぞれについて独立レビュー済みの完全コミットSHAとtree SHAを照合し、実際のファイル内容もGitオブジェクトと照合します。短縮SHA、main等のref、未承認Draftは指定しません。
+
+### P19 PR1（方式A）の配布互換性（R4）
+
+現行の単一ファイル方式を継続します。P13と共有する予算・時刻・ヘッダー検証コードは
+開発時に同一の生成範囲として組み込み、回帰試験で一致を確認します。実行時の共通helperを
+追加する方式だと、既存の `/usr/bin/python3 -I -B` ではscript directoryがimport対象にならず、
+明示的なmodule探索や配布ファイル集合・旧版rollbackの変更が必要です。組み込み方式なら
+既存の単一ファイル、固定パス、`-I -B`、別版P13との独立性を維持でき、
+cwd/PYTHONPATHや利用者側の同名helperを読み込む必要がありません。
+配布物の欠落・改変・版不整合は従来どおり固定SHA照合で停止し、外部helperへのfallbackはありません。
+
+旧版には次の候補のうち、**実際に導入した本人承認済みの組**だけを指定します。
+記録だけを置換したり、取得された最新版を承認版と見なしたりしないでください。
+
+| 確認済みの候補 | コミットSHA | tree SHA |
+|---|---|---|
+| #67 独立レビュー版 | `423e6ed7d40aa8fab0d0567b8ef0947b309ab77c` | `4bc2ef3832a1420ccf2ec3b8bf7a91759cce2e32` |
+| #67/#68 マージ後の統合版 | `c72eb61ee51433dfaeebf51cfba9e3b5c28d0c8f` | `723a30e17d85278de5d5b2dad4a18b5163b6ac1c` |
 
 通常のzshから次のbash heredocをそのまま使用できます。手順冒頭の変数だけを本人の確認済み値に変更してください。必要なGitオブジェクトがない場合は、先に信頼済みの公開管理元checkoutで取得します（例：`git fetch origin main`）。現在の作業ブランチは変更しません。日常checkoutを使いたくない場合は、本人が一時のbare repoを作成し、公開管理元から承認済みSHAの取得を確認して `repo` にその絶対パスを指定しても構いません。取得できないSHAは推測せず停止します。追加認証・sudo・TLS設定変更は不要です。PythonはWSLの `/usr/bin/python3`（3.11以上）を使用します。既存のショートカット2種・固定パス・引数・終了待ちを変更する必要はありません。
 
@@ -48,8 +70,8 @@ bash <<'BASH'
 set -eu
 repo="$HOME/path/to/dev-workflow"  # 信頼済みの管理元checkout
 mode=update                      # update / install / recover / repair
-old_sha='b08c5f4d5af749d170cf10b5f5292b52d511abad'
-old_tree='27bb9b31b258fc5438a8e011fb4d14aba6873cb0'
+old_sha='423e6ed7d40aa8fab0d0567b8ef0947b309ab77c'
+old_tree='4bc2ef3832a1420ccf2ec3b8bf7a91759cce2e32'
 new_sha='本人レビュー済みの40桁コミットSHA'
 new_tree='本人レビュー済みの40桁tree SHA'
 backup=''                        # recover、または中断したrepairのbackup/previous
@@ -356,7 +378,22 @@ GitHub公開RESTのGETのみ。固定workflow metadata、runs一覧、特定run/
 
 詳細統計では、簡易のschedule一覧が過去30日の固定cutoff内で全件取得済み・診断なしの場合に限り、同じ観測集合を指定期間で絞り込みます。この場合はrunを再取得しないので、その後のrun追加や変更は観測しません。同じcutoffのschedule/任意一覧の共通範囲に矛盾を検出した場合は追加読取で矛盾を隠さず、取得済みの部分件数だけを表示します。追加の詳細履歴を取得した場合も両簡易一覧と双方向比較します。同一IDの属性差、完全取得した共通期間からの欠落、または不完全一覧で観測した最古runの作成秒より新しいrunの欠落を検出します。20件目と同じ作成秒で片側が不完全な場合はAPIの秒内順序を仮定せず、欠落と断定しません。詳細期間より古いrunや簡易観測範囲より古い詳細runの追加は矛盾ではありません。この比較のためのGETは追加しません。対象jobは同じrun/attemptを個別確認し、取得できなければ不完全のままです。それ以外の場合は非重複のUTC日付窓を使い、固定cutoff内でAPIが返した観測runを集計します。1000件検索上限、ページ数・呼出数・時間・応答サイズ上限、件数不一致、run ID重複/attempt変化、作成順・窓不一致、ページ移動又は不正Linkの検出時は完全統計を出しません。複数ページ窓では最初のページを再取得し変化を検知します。APIに原子的snapshotの保証はなく、一度も観測できなかった削除・追加等を完全検出する方式ではありません。高頻度の履歴で1〜30日の全jobを確認すると無認証REST枠を超え得るため、初期版は小さい予算を守り、不完全を明示します。run生成自体がなかったか、設定で無効だったか、削除・その他の観測漏れかは公開履歴から断定しません。
 
-「CLI内API呼出上限（GitHub側レート制限とは別）」はこのCLIの予算、対して「GitHub側レート制限等で停止」は外部APIの制限応答等です。429、rate limitを示す403、Retry-Afterのあるエラー、応答残枠0では以後のGETを止め、取得済みの結果を部分表示。Retry-Afterを秒にできる場合は表示し、自動再試行はしません。通常403/404、5xx、timeout・通信失敗、不正JSON/時刻も固定診断で停止または観測不能とします。匿名RESTはIP単位の共有枠（60件/時）なので、詳細統計は繰り返し実行しないでください。別ツール・他者との共有IPで枠を使い切ったり、通信障害が発生しても処理を推測しません。
+### P19 PR1：予算情報と観測結果を分離
+
+通常のGET応答ヘッダーから匿名API残量、Limit、リセット予定（UTC/JST）、
+今回のGET試行数と内部上限を表示します。ヘッダーの欠落・不正・古さは残量不明とし、
+CLI内予算・GitHub側primary/secondaryレート制限とは別に扱います。
+直近の残量は他のプロセスとも共有され、予約されたAPI枠ではありません。
+長時間処理の進捗は出力しますが、`--json` の標準出力は従来どおりJSONのみです。
+診断用の `GET /rate_limit`、自動再試行、新たな資格情報の探索・切替はありません。
+
+予算残量が少ないこと、最後の必要GETで残量が0になったこと、残量情報が欠落したことは
+それ自体で観測失敗を意味しません。必要な観測がすべて完了していればexit 0を維持します。
+逆に残量/制限/時間不足等で必要なrun・jobの観測ができない場合は未確認、partial、exit 1。
+既存の履歴照合・最新性・取得失敗の判定は緩和しません。Ctrl+Cはexit 130。
+GitHub APIの枠内に収まるための情報であり、個別要求の成功やProjectの状態を証明しません。
+
+「CLI内API呼出上限（GitHub側レート制限とは別）」はこのCLIの予算、対して「GitHub側レート制限等で停止」は外部APIの制限応答等です。429、rate limitを示す403、Retry-Afterのあるエラー、応答残枠0では以後のGETを止め、未確認の必須照会があれば取得済みの結果を部分表示。Retry-Afterを秒にできる場合は表示し、自動再試行はしません。通常403/404、5xx、timeout・通信失敗、不正JSON/時刻も固定診断で停止または観測不能とします。匿名RESTはIP単位の共有枠（60件/時）なので、詳細統計は繰り返し実行しないでください。別ツール・他者との共有IPで枠を使い切ったり、通信障害が発生しても処理を推測しません。
 
 根拠：[GitHub Actions schedule](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)、[workflow runs](https://docs.github.com/en/rest/actions/workflow-runs)、[workflow jobs](https://docs.github.com/en/rest/actions/workflow-jobs)、[job条件](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-jobs-with-conditions)、[job依存関係](https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-jobs)、[REST rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)。定期起動は高負荷等により遅延・欠落し得ます。生成されないscheduler自身に依存する監視は常時通知を保証できません。
 

@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OLD = "b08c5f4d5af749d170cf10b5f5292b52d511abad"
 REVIEWED_P17 = "423e6ed7d40aa8fab0d0567b8ef0947b309ab77c"
 MERGED_BASE = "c72eb61ee51433dfaeebf51cfba9e3b5c28d0c8f"
+REVIEWED_PR72 = "55e9abf819f0363f90a8385136842778607b35f3"
 REL = "tools/project_schedule_status.py"
 
 
@@ -392,3 +393,7 @@ class ScheduleInstall(unittest.TestCase):
     def test_r4_merged_main_to_head_and_rollback_isolated(self):
         self.assertEqual(tree(MERGED_BASE), "723a30e17d85278de5d5b2dad4a18b5163b6ac1c")
         self._reviewed_r4_transition(MERGED_BASE)
+
+    def test_r7_reviewed_pr72_to_head_and_rollback_isolated(self):
+        self.assertEqual(tree(REVIEWED_PR72), "2c5358b82eab342e4dbb1c4e41aa853b17e1341e")
+        self._reviewed_r4_transition(REVIEWED_PR72)

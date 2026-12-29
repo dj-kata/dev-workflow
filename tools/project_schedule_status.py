@@ -53,6 +53,7 @@ RATE_FRESH_SECONDS = 300
 RATE_MARGIN = 5
 RATE_CLOCK_TOLERANCE = 5
 RATE_UNKNOWN_PAUSE = 60
+RATE_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -67,6 +68,24 @@ class RateInfo:
     observed_mono: float | None = None
     valid: bool = False
     diagnostic: str = "QUOTA_UNKNOWN"
+    # UTC deadlines are retained privately for stopping even when JST cannot
+    # represent them. The display fields above contain only safe instants.
+    reset_fence: datetime | None = None
+    retry_fence: datetime | None = None
+
+
+def safe_budget_time(value):
+    """Return UTC only if both UTC and JST can represent the instant."""
+    if not isinstance(value, type(RATE_EPOCH_UTC)) or value.tzinfo is None:
+        return None
+    try:
+        if value.utcoffset() is None:
+            return None
+        utc = value.astimezone(timezone.utc)
+        utc.astimezone(timezone(timedelta(hours=9)))
+        return utc
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
 
 
 def header_value(headers, name):
@@ -98,30 +117,36 @@ def rate_info(headers, now, status=None, observed_mono=None):
     inconsistent = limit is not None and remaining is not None and remaining > limit
     if inconsistent:
         remaining = None
-    reset = retry_at = None
+    reset_fence = retry_fence = None
     epoch = header_int(header_value(headers, "X-RateLimit-Reset"))
     if epoch is not None:
         try:
-            reset = datetime.fromtimestamp(epoch, timezone.utc)
+            # Arithmetic in the UTC datetime domain avoids platform-specific
+            # gmtime/fromtimestamp limits (notably on Windows).
+            reset_fence = RATE_EPOCH_UTC + timedelta(seconds=epoch)
         except (OverflowError, OSError, ValueError):
             pass
     retry = header_value(headers, "Retry-After")
     seconds = header_int(retry)
     try:
         if seconds is not None:
-            retry_at = now + timedelta(seconds=seconds)
+            retry_fence = now.astimezone(timezone.utc) + timedelta(seconds=seconds)
         elif retry is not None:
             parsed = parsedate_to_datetime(retry)
             if parsed.tzinfo is not None:
-                retry_at = parsed.astimezone(timezone.utc)
+                retry_fence = parsed.astimezone(timezone.utc)
     except (ValueError, TypeError, OverflowError, OSError):
         pass
+    # UTC validity is not sufficient for display in a positive offset zone.
+    # A valid UTC-only stop deadline must not be discarded/shortened.
+    reset = safe_budget_time(reset_fence)
+    retry_at = safe_budget_time(retry_fence)
     raw_resource = header_value(headers, "X-RateLimit-Resource")
     resource = raw_resource if raw_resource in ("core", "search", "graphql", "code_search", "integration_manifest", "dependency_snapshots", "code_scanning_upload", "scim", "actions_runner_registration", "source_import") else None
     retry_present = header_present(headers, "Retry-After")
     # Error/zero fences remain conservative even with incomplete quota headers.
     kind = ("primary" if remaining == 0 else
-            "secondary_possible" if status in (403, 429) and retry_at is not None and remaining is not None and remaining > 0 else
+            "secondary_possible" if status in (403, 429) and retry_fence is not None and remaining is not None and remaining > 0 else
             "limited_unknown" if status == 429 or status == 403 and retry_present else
             "unknown")
     fields = (("X-RateLimit-Limit", limit), ("X-RateLimit-Remaining", remaining),
@@ -131,7 +156,8 @@ def rate_info(headers, now, status=None, observed_mono=None):
              remaining is not None and reset is not None and reset > now)
     diagnostic = ("QUOTA_HEADER_INVALID" if malformed else "QUOTA_STALE" if reset is not None and reset <= now else
                   "QUOTA_OBSERVED" if valid else "QUOTA_UNKNOWN")
-    return RateInfo(limit, remaining, reset, retry_at, kind, resource, now, observed_mono, valid, diagnostic)
+    return RateInfo(limit, remaining, reset, retry_at, kind, resource, now, observed_mono,
+                    valid, diagnostic, reset_fence, retry_fence)
 
 
 class ApiBudget:
@@ -178,10 +204,10 @@ class ApiBudget:
             self.clock_invalid = False
             self.last_valid = self.rate
         r = self.rate
-        server_stop = r.kind != "unknown" or (status is not None and status >= 400 and r.retry_at is not None)
+        server_stop = r.kind != "unknown" or (status is not None and status >= 400 and r.retry_fence is not None)
         if server_stop:
             seconds = [max(0, (gate-wall).total_seconds()) for gate in (
-                r.reset if r.remaining == 0 else None, r.retry_at) if gate is not None]
+                r.reset_fence if r.remaining == 0 else None, r.retry_fence) if gate is not None]
             if not seconds or max(seconds) <= 0:
                 seconds.append(RATE_UNKNOWN_PAUSE)
             self.fence_until = max([mono + max(seconds)] + ([self.fence_until] if self.fence_until is not None else []))
@@ -234,9 +260,14 @@ class ApiBudget:
         def encode(r):
             if r is None:
                 return None
-            stamp = lambda dt: dt.isoformat().replace("+00:00", "Z") if dt is not None else None
-            return {"mode": "anonymous", "resource": r.resource, "limit": r.limit,
-                    "remaining": r.remaining, "reset": stamp(r.reset), "retry_at": stamp(r.retry_at),
+            def stamp(dt):
+                safe = safe_budget_time(dt)
+                return safe.isoformat().replace("+00:00", "Z") if safe is not None else None
+            malformed = r.diagnostic == "QUOTA_HEADER_INVALID"
+            return {"mode": "anonymous", "resource": r.resource,
+                    "limit": None if malformed else r.limit,
+                    "remaining": None if malformed else r.remaining,
+                    "reset": stamp(r.reset), "retry_at": stamp(r.retry_at),
                     "kind": r.kind, "observed_at": stamp(r.observed_at), "valid": r.valid,
                     "diagnostic": r.diagnostic}
         return {"latest": encode(self.rate), "previous": encode(self.previous),
@@ -466,13 +497,13 @@ class PublicAPI:
                 headers_seen = True
                 wait = (max(0, int((rate.retry_at - rate.observed_at).total_seconds()))
                         if rate.retry_at is not None else None)
-                if wait is not None:
+                if rate.retry_fence is not None:
+                    # UTCで有効ならJST表示不能でも停止する。
                     self.retry_after_seconds = wait
-                    # Retry-After付きエラーでは次の呼出しも行わない。
                     self.halted = True
                 limited = e.code == 429 or (
                     e.code == 403 and (
-                        header_value(e.headers, "X-RateLimit-Remaining") == "0" or wait is not None))
+                        header_value(e.headers, "X-RateLimit-Remaining") == "0" or rate.retry_fence is not None))
                 if self.budget.blocked():
                     self.halted = True
                 if limited:
@@ -1064,8 +1095,13 @@ DIAGNOSTICS = {
 def format_time(value):
     if value is None:
         return "未観測"
-    dt = timestamp(value)
-    return f"{dt.astimezone(JST):%Y-%m-%d %H:%M:%S} JST / {dt:%Y-%m-%d %H:%M:%S} UTC"
+    try:
+        dt = safe_budget_time(timestamp(value))
+        if dt is not None:
+            return f"{dt.astimezone(JST):%Y-%m-%d %H:%M:%S} JST / {dt:%Y-%m-%d %H:%M:%S} UTC"
+    except (ObservationError, ValueError, TypeError, OverflowError, OSError):
+        pass
+    return "表示不能（不明）"
 
 
 def duration(seconds):

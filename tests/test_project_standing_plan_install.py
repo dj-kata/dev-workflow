@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 REVIEWED_P13 = "43e401b8df10cf351e83e697158e74fe86ad0ff2"
 REVIEWED_P17 = "423e6ed7d40aa8fab0d0567b8ef0947b309ab77c"
 MERGED_BASE = "c72eb61ee51433dfaeebf51cfba9e3b5c28d0c8f"
+REVIEWED_PR72 = "55e9abf819f0363f90a8385136842778607b35f3"
 FILES = (
     "tools/project_standing_plan.py", "tools/project-standing-plan-shortcut.ps1",
     "tools/project_config.json", "tools/project_api.py", "tools/project_update.py",
@@ -358,3 +359,8 @@ class R13Install(unittest.TestCase):
         self.assertEqual(self._git_version(MERGED_BASE)[1],
                          "723a30e17d85278de5d5b2dad4a18b5163b6ac1c")
         self._reviewed_r4_transition(MERGED_BASE)
+
+    def test_r7_reviewed_pr72_to_head_and_rollback_mixed_versions(self):
+        self.assertEqual(self._git_version(REVIEWED_PR72)[1],
+                         "2c5358b82eab342e4dbb1c4e41aa853b17e1341e")
+        self._reviewed_r4_transition(REVIEWED_PR72)

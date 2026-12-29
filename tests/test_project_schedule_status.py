@@ -497,6 +497,171 @@ class ScheduleStatusTests(unittest.TestCase):
         same = s.History([s.Run(1, 1, "schedule", at(minutes=10), "completed", "success")])
         self.assertFalse(s.cross_history_changed(same, anywake))
 
+    def boundary_history(self, target=P9):
+        fake = Fake()
+        for i in range(21):
+            raw = run(target, ident=300-i, created=at(hours=24+i) if i else at(minutes=80))
+            fake.add(target, raw, job(raw, target))
+        return fake
+
+    def assert_history_unconfirmed(self, report, target=P9):
+        self.assertTrue(report["partial"])
+        info = report["targets"][s.TARGETS.index(target)]
+        self.assertIn("history_changed", info["diagnostics"])
+        self.assertEqual(info["gap_state"], "unknown")
+        self.assertIsNone(info["schedule_age_seconds"])
+        self.assertFalse(info["schedule_history_complete"])
+        self.assertFalse(info["any_history_complete"])
+        for key in ("schedule_success", "any_success"):
+            self.assertTrue(info[key]["newer_unconfirmed"])
+            self.assertFalse(info[key]["exhaustive"])
+        stats = info.get("statistics")
+        if stats is not None:
+            self.assertFalse(stats["run_history_complete"])
+            self.assertFalse(stats["job_statistics_complete"])
+            self.assertIsNone(stats["max_observed_interval_seconds"])
+        return info
+
+    def test_r8_detail_only_newer_run_inside_quick_frontier(self):
+        for target in s.TARGETS:
+            with self.subTest(target=target.name):
+                fake = self.boundary_history(target)
+                def override(url, path, q, n):
+                    if path == s.workflow_path(target) + "/runs" and n == 3:
+                        raw = run(target, ident=301, created=at(minutes=5))
+                        fake.add(target, raw, job(raw, target))
+                fake.override = override
+                report = fake.report(1)
+                info = self.assert_history_unconfirmed(report, target)
+                self.assertEqual(info["schedule_run"]["run_id"], 300)
+                self.assertEqual(info["statistics"]["observed_runs"], 2)
+                # 矛盾検出に追加GETは不要。元の一覧と候補は合成しない。
+                self.assertLessEqual(info["api_calls"], 7)
+                self.assertNotEqual(info["schedule_success"]["run"]["run_id"], 301)
+                self.assertNotEqual(info["any_success"]["run"]["run_id"], 301)
+
+    def test_r8_quick_only_run_disappears(self):
+        fake = self.boundary_history()
+        def override(url, path, q, n):
+            if path == s.workflow_path(P9) + "/runs" and n == 3:
+                fake.rows[P9.workflow_id].pop(0)
+        fake.override = override
+        info = self.assert_history_unconfirmed(fake.report(1))
+        self.assertEqual(info["schedule_run"]["run_id"], 300)
+        self.assertEqual(info["statistics"]["observed_runs"], 0)
+
+    def test_r8_detail_changes_attempt_status_conclusion(self):
+        for patch_fields in ({"run_attempt": 2}, {"status": "in_progress", "conclusion": None},
+                             {"conclusion": "failure"}):
+            with self.subTest(change=patch_fields):
+                fake = self.boundary_history()
+                def override(url, path, q, n):
+                    if path == s.workflow_path(P9) + "/runs" and n == 3:
+                        raw = fake.rows[P9.workflow_id][0]
+                        raw.update(patch_fields)
+                        fake.jobs[(raw["id"], raw["run_attempt"])] = [job(raw)]
+                fake.override = override
+                info = self.assert_history_unconfirmed(fake.report(1))
+                self.assertEqual(info["statistics"]["observed_runs"], 1)
+                # quickの成功観測は候補として維持するが、その最新性は未確定。
+                self.assertEqual(info["schedule_success"]["run"]["run_attempt"], 1)
+
+    def test_r8_detail_against_anywake_at_equal_second_boundary(self):
+        # quick scheduleと任意起動一覧では20件目の同秒runを別々に観測。
+        # detailには両方が入るが、任意起動側でのみ観測したIDのattemptが変化。
+        fake = Fake()
+        when = at(minutes=80)
+        for i in range(21):
+            raw = run(ident=300-i, created=when)
+            fake.add(P9, raw, job(raw))
+        def override(url, path, q, n):
+            if path != s.workflow_path(P9) + "/runs":
+                return None
+            if n == 2:
+                rows = sorted(fake.rows[P9.workflow_id], key=lambda r: r["id"], reverse=True)
+                params = dict(q, page="2")
+                return Response(url, dict(total_count=21, workflow_runs=rows[:-2] + rows[-1:]),
+                                {"Link": f'<{s.BASE}{path}?{urlencode(params)}>; rel="next"'})
+            if n == 3:
+                raw = fake.rows[P9.workflow_id][-1]
+                raw["run_attempt"] = 2
+                fake.jobs[(raw["id"], 2)] = [job(raw)]
+        fake.override = override
+        self.assert_history_unconfirmed(fake.report(1))
+
+    def test_r8_equal_second_twentieth_boundary_is_not_missing(self):
+        fake = Fake()
+        when = at(minutes=80)
+        for i in range(21):
+            raw = run(ident=300-i, created=when)
+            fake.add(P9, raw, job(raw))
+        # 21件目が同秒の境界に収まる。片方が完全でなければ欠落と断定しない。
+        r = fake.report(1)
+        info = r["targets"][0]
+        self.assertNotIn("history_changed", info["diagnostics"])
+        self.assertEqual(info["gap_state"], "caution")
+        self.assertTrue(info["statistics"]["run_history_complete"])
+        self.assertEqual(info["statistics"]["observed_runs"], 21)
+        # 同じ条件で同秒より新しいrunが抜けているなら矛盾。
+        fake = self.boundary_history()
+        def override(url, path, q, n):
+            if path == s.workflow_path(P9) + "/runs" and n == 3:
+                # detail期間内・quick境界より新しい。
+                raw = run(ident=301, created=at(hours=23))
+                fake.add(P9, raw, job(raw))
+        fake.override = override
+        self.assert_history_unconfirmed(fake.report(1))
+
+    def test_r8_detail_period_and_old_rows_not_false_positive(self):
+        fake = self.boundary_history()
+        info = fake.report(1)["targets"][0]
+        self.assertNotIn("history_changed", info["diagnostics"])
+        self.assertTrue(info["statistics"]["run_history_complete"])
+        self.assertEqual(info["statistics"]["observed_runs"], 1)
+        # 古いrunが追加されたがquickの観測範囲外、詳細期間内の場合は正常。
+        fake = self.boundary_history()
+        def override(url, path, q, n):
+            if path == s.workflow_path(P9) + "/runs" and n == 3:
+                raw = run(ident=301, created=at(hours=45))
+                fake.add(P9, raw, job(raw))
+        fake.override = override
+        info = fake.report(3)["targets"][0]
+        self.assertNotIn("history_changed", info["diagnostics"])
+        self.assertEqual(info["statistics"]["observed_runs"], 22)
+        self.assertTrue(info["statistics"]["run_history_complete"])
+        # 期間外にあるquickの古いIDはdetail欠落と扱わない。
+        self.assertEqual(info["gap_state"], "caution")
+
+    def test_r8_detail_pagination_change_invalidates_latest_fields(self):
+        fake = self.many()
+        def override(url, path, q, count):
+            if path == s.workflow_path(P9) + "/runs" and q["page"] == "2":
+                raw = run(ident=999, created=at(minutes=1))
+                fake.add(P9, raw, job(raw))
+        fake.override = override
+        self.assert_history_unconfirmed(fake.report(1))
+
+    def test_r8_cli_consistent_on_detail_conflict(self):
+        fake = self.boundary_history()
+        def override(url, path, q, n):
+            if path == s.workflow_path(P9) + "/runs" and n == 3:
+                raw = run(ident=301, created=at(minutes=5))
+                fake.add(P9, raw, job(raw))
+        fake.override = override
+        report = fake.report(1)
+        self.assert_history_unconfirmed(report)
+        for args in (["--days", "1"], ["--days", "1", "--json"]):
+            with patch.object(s, "observe", return_value=report), patch("sys.stdout", new_callable=StringIO) as out:
+                self.assertEqual(s.main(args), 1)
+                if "--json" in args:
+                    self.assert_history_unconfirmed(json.loads(out.getvalue()))
+                else:
+                    rendered = out.getvalue()
+                    self.assertIn("不明（観測不完全）", rendered)
+                    self.assertIn("履歴不一致", rendered)
+                    self.assertIn("一部のみ", rendered)
+                    self.assertIn("より新しいrun等が未確認", rendered)
+
     def test_unknown_run_state_even_with_job_success_is_partial(self):
         for status, conclusion in (("other", "success"), ("completed", "other")):
             with self.subTest(status=status, conclusion=conclusion):

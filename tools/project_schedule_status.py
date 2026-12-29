@@ -371,23 +371,27 @@ def run_state_unknown(run):
             or run.status == "completed" and run.conclusion == "unknown")
 
 
-def cross_history_changed(sched, anywake):
-    """同じcutoff内で双方の共通範囲に入るschedule runを照合。
+def cross_history_changed(sched, anywake, *, schedule_start=None):
+    """同じcutoff内で双方の共通範囲に入るschedule runを双方向照合。
 
+    schedule_startで短い詳細期間を指定できる。共通IDの属性矛盾は
+    期間外でも検出し、未知IDの欠落だけを証明可能な期間に制限する。
     作成時刻が同じ境界runはAPIの秒内順序不明のため、片側が完全
     でない限り欠落と断定しない。
     """
-    def missing(run, history, by_id):
+    def missing(run, history, by_id, start=None):
         if run.id in by_id:
             return by_id[run.id] != run
+        if start is not None and run.created < start:
+            return False
         return (history.complete or
                 bool(history.runs and run.created > history.runs[-1].created))
 
     all_by_id = {run.id: run for run in anywake.runs}
     schedule_by_id = {run.id: run for run in sched.runs}
     return (any(missing(run, anywake, all_by_id) for run in sched.runs)
-            or any(missing(run, sched, schedule_by_id) for run in anywake.runs
-                   if run.event == "schedule"))
+            or any(missing(run, sched, schedule_by_id, schedule_start)
+                   for run in anywake.runs if run.event == "schedule"))
 
 
 def quick_history(api, target, start, end, schedule_only):
@@ -603,11 +607,7 @@ def observe_target(api, target, as_of, detail_days):
     # 異なるリスト取得中のattempt/状態変化も隠さない。
     if cross_history_changed(sched, anywake):
         errors.append("history_changed")
-        schedule_success["newer_unconfirmed"] = True
-        any_success["newer_unconfirmed"] = True
     gap, seconds = gap_state(state, sched, as_of, target)
-    if "history_changed" in errors:
-        gap = "unknown"
     result = dict(
         workflow_id=target.workflow_id, workflow_state=state,
         cutoff_utc=utc_text(as_of), quick_window_days=WINDOW_DAYS,
@@ -638,6 +638,14 @@ def observe_target(api, target, as_of, detail_days):
             detail = detailed_history(api, target, detail_start, as_of)
             detail_source = "paged"
         errors.extend(detail.errors)
+        # 短い詳細期間を両方の簡易履歴と照合する。詳細側だけに
+        # 現れたrunも、簡易の観測済みprefix内なら矛盾。任意起動
+        # 一覧だけで観測した同秒境界のrunも比較対象に含める。
+        if (cross_history_changed(detail, sched, schedule_start=detail_start)
+                or cross_history_changed(detail, anywake, schedule_start=detail_start)):
+            errors.append("history_changed")
+        if "history_changed" in errors:
+            detail.complete = False
         counts = {}
         successes = 0
         unconfirmed = 0
@@ -650,13 +658,6 @@ def observe_target(api, target, as_of, detail_days):
                 unconfirmed += 1
                 if job.detail:
                     errors.append(job.detail)
-        quick_window = {r.id: r for r in sched.runs if detail_start <= r.created}
-        detailed_rows = {r.id: r for r in detail.runs}
-        if (any(r.id in detailed_rows and detailed_rows[r.id] != r
-                for r in quick_window.values())
-                or detail.complete and not set(quick_window) <= set(detailed_rows)):
-            errors.append("history_changed")
-            detail.complete = False
         intervals = [
             int((a.created - b.created).total_seconds())
             for a, b in zip(detail.runs, detail.runs[1:])
@@ -670,6 +671,14 @@ def observe_target(api, target, as_of, detail_days):
             job_statistics_complete=detail.complete and unconfirmed == 0,
             max_observed_interval_seconds=max(intervals, default=None) if detail.complete else None,
         )
+    # 詳細取得中の矛盾もすべての最終表示へ反映。別取得時点のrunを
+    # 合成して候補を更新せず、既に観測したものは未確定の候補として残す。
+    # workflowの公開状態自体は保持するが、観測間隔・最新性は不明。
+    if "history_changed" in errors:
+        result.update(gap_state="unknown", schedule_age_seconds=None,
+                      schedule_history_complete=False, any_history_complete=False)
+        for success in (schedule_success, any_success):
+            success.update(newer_unconfirmed=True, exhaustive=False)
     result["api_calls"] = api.calls[target.workflow_id]
     result["diagnostics"] = sorted(set(errors))
     return result
@@ -775,13 +784,15 @@ def render(report):
              f"簡易表示：過去{WINDOW_DAYS}日・作成順の最新{QUICK_ROWS}runずつ。"
              "処理成功は確認したjobのうち最新終了時刻（古いrunの遅延完了は網羅しない）。"]
     for target, info in zip(TARGETS, report["targets"]):
+        conflict = "history_changed" in info["diagnostics"]
+        candidate = "（履歴不一致・観測候補のみ）" if conflict else ""
         lines.extend([
             f"\n【{target.name}】",
             f"workflow: {WORKFLOW_LABELS[info['workflow_state']]}",
-            f"最終定期run生成: {run_text(info['schedule_run'], info['schedule_job'], info['schedule_history_complete'])}",
-            f"最終定期処理成功: {success_text(info['schedule_success'])}",
-            f"最新の任意起動run: {run_text(info['any_run'], info['any_job'], info['any_history_complete'])}",
-            f"最終正常処理（任意起動）: {success_text(info['any_success'])}",
+            f"最終定期run生成{candidate}: {run_text(info['schedule_run'], info['schedule_job'], info['schedule_history_complete'])}",
+            f"最終定期処理成功{candidate}: {success_text(info['schedule_success'])}",
+            f"最新の任意起動run{candidate}: {run_text(info['any_run'], info['any_job'], info['any_history_complete'])}",
+            f"最終正常処理（任意起動）{candidate}: {success_text(info['any_success'])}",
             f"定期run生成からの経過: {duration(info['schedule_age_seconds'])}",
             f"観測間隔状態: {GAP_LABELS[info['gap_state']]}（定期許可Variable・個別結果は未確認）",
         ])
@@ -789,6 +800,9 @@ def render(report):
         if stats is not None:
             coverage = "取得範囲で完了" if stats["run_history_complete"] else "一部のみ"
             jobcov = "確認範囲で完了" if stats["job_statistics_complete"] else "一部のみ・成功数は下限"
+            if conflict:
+                coverage += "・履歴不一致"
+                jobcov = "履歴不一致・取得済み候補のみ"
             lines.extend([
                 f"直近{stats['days']}日間（schedule）: {coverage}"
                 + {"quick_snapshot": "（簡易全件観測を再利用）",

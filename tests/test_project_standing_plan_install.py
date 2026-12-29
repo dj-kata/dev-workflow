@@ -364,3 +364,8 @@ class R13Install(unittest.TestCase):
         self.assertEqual(self._git_version(REVIEWED_PR72)[1],
                          "2c5358b82eab342e4dbb1c4e41aa853b17e1341e")
         self._reviewed_r4_transition(REVIEWED_PR72)
+
+    def test_r89_owner_88d70c0_to_head_and_rollback_mixed_versions(self):
+        sha = "88d70c09cefd4177f94665674121d526d2ef9e12"
+        self.assertEqual(self._git_version(sha)[1], "b4308cc51cb11e163c5e5e5dd29061597288b8d4")
+        self._reviewed_r4_transition(sha)

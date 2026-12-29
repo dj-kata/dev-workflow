@@ -419,20 +419,25 @@ class ApiBudget:
     def _freshness(self):
         r = self.rate
         if r.observed_mono is None:
-            return "QUOTA_UNKNOWN", None
+            return "QUOTA_UNKNOWN", None, "no_observation"
         now, mono = self._clock()
         age = max(0, mono-r.observed_mono)
         if (self.clock_invalid or r.observed_at is not None and
                 abs((now-r.observed_at).total_seconds()-age) > RATE_CLOCK_TOLERANCE):
-            return "QUOTA_CLOCK_RECHECK", age
+            return "QUOTA_CLOCK_RECHECK", age, "clock_changed"
         if r.diagnostic == "QUOTA_HEADER_INVALID":
-            return r.diagnostic, age
-        if age > RATE_FRESH_SECONDS or r.reset is not None and r.reset <= now:
-            return "QUOTA_STALE", age
-        return r.diagnostic, age
+            return r.diagnostic, age, "header_invalid"
+        if r.reset is not None and r.reset <= now:
+            return "QUOTA_STALE", age, "reset_elapsed"
+        if age > RATE_FRESH_SECONDS:
+            return "QUOTA_STALE", age, "age_expired"
+        reason = ("observed" if r.diagnostic == "QUOTA_OBSERVED" else
+                  "resource_mismatch" if r.resource is not None and r.resource != "core" else
+                  "header_incomplete")
+        return r.diagnostic, age, reason
 
     def recent_remaining(self):
-        diagnostic, _ = self._freshness()
+        diagnostic, _, _ = self._freshness()
         return self.rate.remaining if diagnostic == "QUOTA_OBSERVED" else None
 
     def estimate(self, required):
@@ -450,7 +455,7 @@ class ApiBudget:
         return "ok"
 
     def report(self):
-        diagnostic, age = self._freshness()
+        diagnostic, age, reason = self._freshness()
         def encode(r):
             if r is None:
                 return None
@@ -465,7 +470,7 @@ class ApiBudget:
                     "kind": r.kind, "observed_at": stamp(r.observed_at), "valid": r.valid,
                     "diagnostic": r.diagnostic}
         return {"latest": encode(self.rate), "previous": encode(self.previous),
-                "diagnostic": diagnostic, "age_seconds": int(age) if age is not None else None,
+                "diagnostic": diagnostic, "reason": reason, "age_seconds": int(age) if age is not None else None,
                 "recent_remaining": self.rate.remaining if diagnostic == "QUOTA_OBSERVED" else None,
                 "server_fence": self.blocked()}
 # END GENERATED P19 API BUDGET
@@ -1364,7 +1369,22 @@ def observation_description(obs):
             f"{diagnostic}{legacy}: {ERRORS.get(diagnostic, '未確認')}")
 
 
-def rate_lines(info, now):
+QUOTA_REASONS = {
+    "no_observation": "このセッションではまだ観測なし",
+    "age_expired": "観測後5分超過",
+    "reset_elapsed": "リセット予定経過、回復未確認",
+    "clock_changed": "時計変化検出（wall clockとmonotonicの不整合等）",
+    "header_incomplete": "前回応答の残量情報が不完全",
+    "resource_mismatch": "前回応答のresourceがcoreではありません",
+    "header_invalid": "前回応答の残量ヘッダーが不正",
+}
+
+
+def quota_reason(report):
+    return f"{report['diagnostic']}: {QUOTA_REASONS.get(report['reason'], '残量不明')}"
+
+
+def rate_lines(info, now, *, server_fence=False):
     kind = {"primary": "primary残量枯渇", "secondary_possible": "secondary制限の可能性（確定不可）",
             "limited_unknown": "制限の種類は不明", "unknown": "制限の種類は不明"}
     def display_time(value):
@@ -1379,10 +1399,16 @@ def rate_lines(info, now):
                  or (info.retry_at is not None and retry_at is None))
     limit = info.limit if not malformed else None
     remaining = info.remaining if not malformed else None
-    lines = [kind[info.kind],
-             f"API残量（最終観測）: {remaining if remaining is not None else '不明'} / {limit if limit is not None else '不明'}",
-             f"リセット予定: {display_time(reset)}",
-             f"Retry-After: {display_time(retry_at)}"]
+    # A normal response does not identify a restriction because none was
+    # observed. Do not present missing retry headers as abnormal.
+    restricted = info.kind != "unknown" or server_fence
+    retry_seen = info.retry_fence is not None or info.retry_at is not None
+    lines = [f"API残量（最終観測）: {remaining if remaining is not None else '不明'} / {limit if limit is not None else '不明'}",
+             f"リセット予定: {display_time(reset)}"]
+    if restricted:
+        lines.insert(0, kind[info.kind])
+    if restricted or retry_seen or malformed:
+        lines.append(f"Retry-After: {display_time(retry_at)}")
     if malformed:
         lines.append("QUOTA_HEADER_INVALID: 不正ヘッダー（残量不明）")
     gates = ([reset] if info.remaining == 0 and reset is not None else [])
@@ -1399,8 +1425,9 @@ def rate_lines(info, now):
             minutes = math.ceil(max(0, (max(gates)-now).total_seconds())/60)
         except (ValueError, TypeError, OverflowError, OSError):
             pass
-    lines.append("再試行まで: 不明" if minutes is None else
-                 f"再試行まで: 約{minutes}分（観測ヘッダーによる目安）")
+    if restricted or retry_seen or malformed:
+        lines.append("再試行まで: 不明" if minutes is None else
+                     f"再試行まで: 約{minutes}分（観測ヘッダーによる目安）")
     return lines
 
 
@@ -1423,7 +1450,21 @@ class Menu:
             label = {"blocked": "server制限で停止", "short": "残量不足で0GET停止",
                      "low": "余裕少（残量は予約ではありません）", "ok": "観測上の目安は十分",
                      "unknown": "現在の残量不明"}[disposition]
-            self.say(f"公開情報確認: 必要GET見積り {required}回 / CLI上限 {MAX_GETS}回 / {label}")
+            report = self.planner.api.budget.report()
+            # Report the observation that can currently justify the estimate.
+            # The next mandatory GET rechecks fences/remaining independently.
+            if report["recent_remaining"] is not None:
+                latest = report["latest"]
+                quota = (f"残量{latest['remaining']}/{latest['limit']} "
+                         f"（{report['age_seconds']}秒前の最終観測、現在の確定残量ではありません）")
+            else:
+                quota = quota_reason(report)
+                # A clock/reset boundary can pass between classification and
+                # rendering. Do not describe an obsolete positive estimate as
+                # sufficient; the request path still independently rechecks.
+                if disposition in ("ok", "low"):
+                    label = "現在の残量不明（必須GET直前に再判定）"
+            self.say(f"公開情報確認: 必要GET見積り {required}回 / CLI上限 {MAX_GETS}回 / {label} / {quota}")
         else:
             self.say(f"公開情報確認{'終了' if phase == 'end' else '中'}: {done}/{total}対象、GET試行 {calls}/{MAX_GETS}回、経過 {elapsed}/{API_BUDGET}秒")
             if phase == "end":
@@ -1441,11 +1482,11 @@ class Menu:
             prev = report["previous"]
             self.say(f"以前の観測: {prev['observed_at']}、残量 {prev['remaining']}（現在値ではありません）")
         if report["diagnostic"] == "QUOTA_OBSERVED":
-            for line in rate_lines(api.rate, self.planner.now()):
+            for line in rate_lines(api.rate, self.planner.now(), server_fence=report["server_fence"]):
                 self.say(line)
         else:
-            self.say("現在のcore残量: 不明。以下は最終応答から得た参考情報（現在値ではありません）。")
-            for line in rate_lines(api.rate, self.planner.now()):
+            self.say(f"現在のcore残量: 不明 / {quota_reason(report)}。以下は最終応答から得た参考情報（現在値ではありません）。")
+            for line in rate_lines(api.rate, self.planner.now(), server_fence=report["server_fence"]):
                 self.say(line)
         self.say(f"今回GET: {api.calls}回（試行回数。primary実消費量とは異なります） / 受信 {api.bytes_read} bytes")
         if report["server_fence"]:

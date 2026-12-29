@@ -185,20 +185,25 @@ class ApiBudget:
     def _freshness(self):
         r = self.rate
         if r.observed_mono is None:
-            return "QUOTA_UNKNOWN", None
+            return "QUOTA_UNKNOWN", None, "no_observation"
         now, mono = self._clock()
         age = max(0, mono-r.observed_mono)
         if (self.clock_invalid or r.observed_at is not None and
                 abs((now-r.observed_at).total_seconds()-age) > RATE_CLOCK_TOLERANCE):
-            return "QUOTA_CLOCK_RECHECK", age
+            return "QUOTA_CLOCK_RECHECK", age, "clock_changed"
         if r.diagnostic == "QUOTA_HEADER_INVALID":
-            return r.diagnostic, age
-        if age > RATE_FRESH_SECONDS or r.reset is not None and r.reset <= now:
-            return "QUOTA_STALE", age
-        return r.diagnostic, age
+            return r.diagnostic, age, "header_invalid"
+        if r.reset is not None and r.reset <= now:
+            return "QUOTA_STALE", age, "reset_elapsed"
+        if age > RATE_FRESH_SECONDS:
+            return "QUOTA_STALE", age, "age_expired"
+        reason = ("observed" if r.diagnostic == "QUOTA_OBSERVED" else
+                  "resource_mismatch" if r.resource is not None and r.resource != "core" else
+                  "header_incomplete")
+        return r.diagnostic, age, reason
 
     def recent_remaining(self):
-        diagnostic, _ = self._freshness()
+        diagnostic, _, _ = self._freshness()
         return self.rate.remaining if diagnostic == "QUOTA_OBSERVED" else None
 
     def estimate(self, required):
@@ -216,7 +221,7 @@ class ApiBudget:
         return "ok"
 
     def report(self):
-        diagnostic, age = self._freshness()
+        diagnostic, age, reason = self._freshness()
         def encode(r):
             if r is None:
                 return None
@@ -231,7 +236,7 @@ class ApiBudget:
                     "kind": r.kind, "observed_at": stamp(r.observed_at), "valid": r.valid,
                     "diagnostic": r.diagnostic}
         return {"latest": encode(self.rate), "previous": encode(self.previous),
-                "diagnostic": diagnostic, "age_seconds": int(age) if age is not None else None,
+                "diagnostic": diagnostic, "reason": reason, "age_seconds": int(age) if age is not None else None,
                 "recent_remaining": self.rate.remaining if diagnostic == "QUOTA_OBSERVED" else None,
                 "server_fence": self.blocked()}
 # END GENERATED P19 API BUDGET

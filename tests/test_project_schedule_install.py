@@ -397,3 +397,8 @@ class ScheduleInstall(unittest.TestCase):
     def test_r7_reviewed_pr72_to_head_and_rollback_isolated(self):
         self.assertEqual(tree(REVIEWED_PR72), "2c5358b82eab342e4dbb1c4e41aa853b17e1341e")
         self._reviewed_r4_transition(REVIEWED_PR72)
+
+    def test_r89_owner_88d70c0_to_head_and_rollback_isolated(self):
+        sha = "88d70c09cefd4177f94665674121d526d2ef9e12"
+        self.assertEqual(tree(sha), "b4308cc51cb11e163c5e5e5dd29061597288b8d4")
+        self._reviewed_r4_transition(sha)

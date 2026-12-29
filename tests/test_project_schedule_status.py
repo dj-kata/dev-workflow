@@ -327,6 +327,36 @@ class ScheduleStatusTests(unittest.TestCase):
             fake.add(P9, raw, job(raw))
         return fake
 
+    def test_detail_reuses_complete_quick_schedule_snapshot(self):
+        fake = self.normal()
+        for target in s.TARGETS:
+            older = run(target, ident=target.workflow_id,
+                        created=at(hours=5))
+            fake.add(target, older, job(older, target))
+        r = fake.report(7)
+        self.assertFalse(r["partial"])
+        self.assertEqual(r["api_calls"], 10)  # 両workflowの追加jobのみ
+        self.assertFalse(any("/runs?" in req.full_url and "per_page=100" in req.full_url
+                             for req, _ in fake.requests))
+        for t in r["targets"]:
+            stats = t["statistics"]
+            self.assertEqual(stats["source"], "quick_snapshot")
+            self.assertTrue(stats["job_statistics_complete"])
+            self.assertEqual(stats["observed_runs"], 2)
+
+    def test_reused_snapshot_remains_partial_for_job_attempt_mismatch(self):
+        fake = self.normal()
+        older = run(ident=13, created=at(hours=4))
+        fake.add(P9, older, dict(job(older), run_attempt=2))
+        r = fake.report(7)
+        t = r["targets"][0]["statistics"]
+        self.assertEqual(t["source"], "quick_snapshot")
+        self.assertTrue(t["run_history_complete"])
+        self.assertFalse(t["job_statistics_complete"])
+        self.assertEqual(t["target_job_unknown"], 1)
+        self.assertEqual(t["target_job_success_observed"], 1)
+        self.assertTrue(r["partial"])
+
     def test_pagination_complete_run_stats_but_job_limit(self):
         fake = self.many()
         r = fake.report(1)
@@ -386,6 +416,11 @@ class ScheduleStatusTests(unittest.TestCase):
 
     def test_30_day_page_limit(self):
         fake = Fake()
+        for target in s.TARGETS:
+            for i in range(21):
+                raw = run(target, ident=target.workflow_id * 100+i,
+                          created=at(minutes=i+1))
+                fake.add(target, raw, job(raw, target))
         r = fake.report(30)
         for t in r["targets"]:
             self.assertIn("page_limit", t["diagnostics"])
@@ -394,7 +429,7 @@ class ScheduleStatusTests(unittest.TestCase):
         self.assertLessEqual(r["api_calls"], 2 * s.DETAIL_CALLS)
 
     def test_1000_search_cap(self):
-        fake = Fake()
+        fake = self.many(21)
         def override(url, path, q, count):
             if path == s.workflow_path(P9) + "/runs" and q["per_page"] == "100":
                 return Response(url, dict(total_count=1001, workflow_runs=[]))

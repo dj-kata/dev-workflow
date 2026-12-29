@@ -622,7 +622,15 @@ def observe_target(api, target, as_of, detail_days):
     )
     if detail_days is not None:
         detail_start = as_of - timedelta(days=detail_days)
-        detail = detailed_history(api, target, detail_start, as_of)
+        # 簡易schedule一覧が固定cutoffの30日間全件なら、同一観測の
+        # 部分期間をフィルタするだけでよい。再取得を省くため、その後の
+        # 追加/変更は観測しない。対象jobは同じrun/attemptを個別確認。
+        if sched.complete and not sched.errors:
+            detail = History([r for r in sched.runs if r.created >= detail_start], True)
+            detail_source = "quick_snapshot"
+        else:
+            detail = detailed_history(api, target, detail_start, as_of)
+            detail_source = "paged"
         errors.extend(detail.errors)
         counts = {}
         successes = 0
@@ -649,6 +657,7 @@ def observe_target(api, target, as_of, detail_days):
         ]
         result["statistics"] = dict(
             days=detail_days, start_utc=utc_text(detail_start), end_utc=utc_text(as_of),
+            source=detail_source,
             observed_runs=len(detail.runs), run_states=counts,
             run_history_complete=detail.complete,
             target_job_success_observed=successes, target_job_unknown=unconfirmed,
@@ -775,7 +784,9 @@ def render(report):
             coverage = "取得範囲で完了" if stats["run_history_complete"] else "一部のみ"
             jobcov = "確認範囲で完了" if stats["job_statistics_complete"] else "一部のみ・成功数は下限"
             lines.extend([
-                f"直近{stats['days']}日間（schedule）: {coverage}",
+                f"直近{stats['days']}日間（schedule）: {coverage}"
+                + ("（簡易全件観測を再利用）" if stats["source"] == "quick_snapshot"
+                   else "（日次窓の追加取得）"),
                 f"  観測run数: {stats['observed_runs']}",
                 "  run状態: " + (", ".join(
                     f"{STATE_LABELS.get(k, '不明')}={v}" for k, v in sorted(stats["run_states"].items()))

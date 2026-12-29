@@ -1,0 +1,161 @@
+# P13 A1a：standing policy の本人専用ローカル管理（未適用案）
+
+関連：#60、#25。今回の CLI は **設定案の作成・読込・確認・ローカル保存のみ**。
+Environment Secret への反映・削除、停止／drain／復元、本人の認可そのもの、
+Project・Private L/W の参照、P9/P11/P12/P10 の変更は実装しない。
+GitHub の状態は匿名公開 GET で限定的に確認し、資格情報を発行・探索・利用しない。
+A1b の実運用は別レビュー・本人承認後に検討する。既存の手動運用は変わらない。
+
+## 独立配置（本人が独立レビュー後に行う）
+
+Windows 11 / WSL Ubuntu 24.04 / /usr/bin/python3 3.12、Windows PowerShell 5.1 を想定。
+Windows native Python でローカル保存する構成は非対応。
+本人のみが変更できる実行環境を使用し、AIが変更可能な checkout から日常起動しない。
+別WSLユーザーだけでは、同じWindows管理者から任意のWSLユーザーで実行できる場合には隔離にならない。
+CLIは同一OS主体やrootを防御する署名認証ではない。
+
+owner専用WSLの reviewed repository checkout から bash で実行する。以下は本人実施用の例で、
+このPRでは実環境へのインストールを行わない。完全SHAを本人確認してから指定する。
+
+```bash
+set -euo pipefail
+umask 077
+: "${REVIEWED_SHA:?独立レビュー済みの完全SHAを設定}"
+test "$(git rev-parse --verify "$REVIEWED_SHA^{commit}")" = "$REVIEWED_SHA"
+dest="$HOME/.local/lib/dev-workflow-p13-plan"
+test ! -e "$dest" && test ! -L "$dest"
+install -d -m 700 "$HOME/.local/lib"
+stage=$(mktemp -d "$HOME/.local/lib/.p13-install.XXXXXX")
+git archive -o "$stage/reviewed.tar" "$REVIEWED_SHA" \
+  tools/project_standing_plan.py tools/project-standing-plan-shortcut.ps1 \
+  tools/project_config.json tools/project_api.py tools/project_update.py \
+  tools/project_diagnostics.py tools/project_request_ingress.py \
+  tools/project_request_worker.py tools/project_request_ledger.py \
+  tools/project_request_git.py tools/project_request_witness.py
+tar -x -f "$stage/reviewed.tar" -C "$stage"
+rm "$stage/reviewed.tar"
+mv -T "$stage" "$dest"
+usr="$dest/tools/project_standing_plan.py"
+/usr/bin/python3 -E -s -B "$usr" --help
+/usr/bin/python3 -E -s -B "$usr" status
+/usr/bin/python3 -E -s -B "$usr" menu
+```
+
+現行 `StandingPolicy.parse` と event/allowlist/timestamp の検証を再利用するため
+上記の管理元モジュールを独立配置に含める。それらの worker/ledger 実行関数には到達しない。
+Python 標準ライブラリのみ。PAT、gh、専用GH_CONFIG_DIR、P12のjournal/lock、P10のreader/floorは使用しない。
+状態は owner の WSL home 内の `~/.local/state/dev-workflow-p13-plan/state.json`、
+専用の `owner.lock` のみ。P13専用dirを 0700、ファイルを0600で新規作成する。
+symlink、hardlink、owner/permission不一致、破損、別プロセスlockを拒否する。
+ローカルファイルにpolicy案と公開数値identityを含むので、スクリーンログやGit、公開Issue等へ転記しない。
+保存は同一dirの一時ファイルを同期→原子的置換→dir同期。保存応答不明の場合は停止し、
+次回CLIで再読込・差分の再確認を行う。破損したファイルを自動初期化しない。
+
+### Windowsの専用ショートカット
+
+上記配置後に、レビュー済み `tools/project-standing-plan-shortcut.ps1` を本人の安全なローカル
+ディレクトリへコピーしてから Windows PowerShell 5.1 で実行する（管理者権限不要）。
+UNCパス経由で実行ポリシー／署名エラーの場合は、レビュー済みスクリプトをテキストとして
+開いて確認し、本人がPowerShellへ処理を貼付する方法も可。実行ポリシーの恒久変更や
+無条件バイパスは不要。本人以外に実行させない。
+
+```powershell
+# <OwnerUser> は本人専用WSLユーザー名へ置換
+.\project-standing-plan-shortcut.ps1 -Distribution Ubuntu-24.04 -OwnerUser <OwnerUser>
+```
+
+Desktop に **P13 Standing policy plan.lnk** を一つ作成する。
+既存リンクを上書きしない。既存P12ショートカットには触れない。
+リンクは固定WSL/Python/独立配置のmenuを `--hold-on-exit` 付きで起動する。
+通常のhome配置 `/home/<OwnerUser>` が前提。別homeの場合は本人がリンク引数を確認する。
+対話TTYで正常・取消・停止後にEnterまで結果保持。Python/WSL起動自体の失敗や電源断までは
+保持できない。直接CLI実行は保持しない。
+
+## 操作例（値は合成、実policyを意味しない）
+
+```
+GitHub Projects 自動更新管理 (A1a・ローカル案のみ)
+1. 対象一覧（公開再確認）  2. 対象一括追加  3. 対象一括削除
+4. 許可イベント変更  5. 有効期限変更案  6. 完了済み整理候補
+7. 差分確認  8. 設定案保存  9. 既知policy明示import
+10. 新規空案  11. 未保存変更破棄  12. ローカル案破棄
+13. 本人適用記録表示  0. 終了
+```
+
+- 初回は remote 状態を確認できないため「既知policyなし」「本人適用記録なし」と表示する。
+  以前の本人保全済み v1 JSON を 9 で明示 import する場合、`IMPORT` は既知コピー、
+  `APPLIED` は本人が別途確認した適用記録の申告。Secretの値をAPIで読み戻す操作ではない。
+  表示される公開identityは現在の観測だけであり、過去の同一性や実際の認可は証明しない。
+  既知ファイルの provenance が不明なら適用済みと申告しない。
+- 未設定の新規案は10でUTCの終了期限を明示選択。開始境界は現在UTCより十分未来
+  （現在秒の切捨て＋5分＋1秒）。0件のローカル空案は worker v1 policy ではない。
+  全削除しても Secret 削除、停止は行わない。旧期限切れ案からの部分追加・編集は
+  有効な共通期限を明示変更してから行う。全削除だけなら更新期限を作らずに空案を保存できる。
+- 日常は2に正規URLを複数行貼付、空行確定、共通プリセットを明示選択。例：
+  `https://github.com/dj-kata/dev-workflow/issues/1`、`https://github.com/dj-kata/sdvx_helper/pull/2`。
+  同一targetの重複はまとめ、既存イベントは保持する。同じ番号でも別repoなら別対象。
+  IssueとPRの同repo同番号の混同は拒否する。
+- 1でrepo別の対象/型/番号・許可event、identity一致した公開タイトルとOpen／Closed／Merged、
+  公開revisionを表示する。取得不能やidentity変更は理由コードを示し、旧対象に新identityを
+  自動で結び直さない。タイトルの制御文字は置換する。3/4で番号を複数選択、削除は `REMOVE`。
+  6の整理候補は確認できたCompleted/Mergedのみ選択可能で不明は候補扱いしない。
+  Not plannedや未マージClosedを完了として扱わない。これらの公開結果はProject Doneの証明ではない。
+- イベントは最小 working、作業管理 working/review/verification/decision、
+  作業管理＋完了、カスタム（6種のみ）。初期選択は自動実行せず最小を明示選択。
+  resumeで未解決本人対応を解除することはstanding不可。completeも既存workerの
+  公開状態・期待値・認可・revision・未解決対応保護をすべて満たす必要がある。
+- 5の共通期限はUTC/JST併記。7/3/1日以内、切れ、開始待ちを表示。新対象は既定で旧期限を維持。
+  内容変更、期限変更、明示rebase（同じ期限を指定）で未来開始境界を設定し直す。
+  **既存期限を自動延長しない。** 延長案は既存対象も含む差分を表示して `EXTEND` を明示入力する。
+  残期間が5分未満等で成立しない場合は期限の本人判断を促す。時刻同期が不正なら利用しない。
+- 7で既知policyと案の全体差分・各target・共通境界を確認し、8で `SAVE`。変更案は保存時に
+  公開identityを再照会する。取得不完全なら保留し、本人が `SAVE_UNVERIFIED` を明示したときのみ
+  未確認の**ローカル案**を保全する。新しい認可や許可拡大・延長を確定する操作ではない。
+  これは匿名GETの上限等で100件すべてを同時に再照会できない場合にも案を保全するため。
+  開始境界が保存前に失効した場合は停止し、5で明示的に未来境界を再設定する。
+  既知コピーそのものの保存は過去windowでも可。再起動後は保存した案を再読込する。
+- 11で未保存変更を破棄、12で既知・最後の本人申告記録を残してローカル案だけを破棄。
+  13で最後の本人申告記録を確認する。案と既知policy・本人適用記録を混同しない。
+  Ctrl+C/EOF時は未保存変更を反映しない。保存済みの案は remote 未確認・未変更のまま。
+
+### 認可境界に関する注意
+
+v1（1〜100件、16KiB、共通 not_before/expires_at、最大30日）を変更しない。
+新境界前に到着した既存の未確認要求も失効し得る。旧要求が終端確定した証拠も、
+旧runがEnvironment Secretを既に取得したかも、このCLIでは取得できない。
+本人が既存の正本確認と安全な停止・drainを行い、待てなければ旧要求全体失効を明示承認してから
+将来のA1b手順へ進む。CLIは再送、認可期限緩和、自動renew、有効化、停止をしない。
+ローカル保存データをそのまま実適用用Secretとして貼り付けない。policyはローカルstate内の
+案であり、現時点では適用用エクスポートもない。
+
+## 公開観測・API消費量・性能
+
+固定 `api.github.com` の許可repo・公開issue/PR GETのみ、repo名/visibility/id、URL/id/number/kind、
+公開revisionの照合。redirect・任意URL・query・credential・proxyの自動探索なし。
+時系列の正本やPrivate情報の証明、Project登録確認ではない。各操作でrepoメタデータはrepo毎1回、
+公開対象毎1回、同じbatchの重複GETなし。上限102 GET、単一GET timeout最大10秒、
+観測のsoft budget120秒（OS/DNS/レスポンス読み込みの遅延で実時間超過あり）。
+応答上限4MiB、redirect、認可拒否、レート制限、取得失敗は不明として扱い、retryを行わない。
+匿名GitHubの通常枠は60 requests/hour ([公式](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api))。
+100件の実観測が常に成立するとは約束しない。rate limit時は操作を控え、
+必要なら対象追加を分割し、未確認案のまま保全する。追加認証は要求しない。
+
+合成GET回数（2repoの場合）：10件12回、100件102回。import・一覧再確認・追加・保存再照会は
+別観測で、全対象が同じ10/100件の追加＋保存ではそれぞれ24/204 GET（失敗時は短絡）。
+既存のworker、P12/P10、実設定への呼出0。匿名API実地測定・実Windowsショートカット作成は
+未実施で、本人の独立レビュー後の実機操作性確認事項。
+
+## 更新・アンインストール・旧版復旧（本人のみ）
+
+別ウィンドウを閉じ、未保存案の処置と `status` を確認してから操作する。
+state dirを移動・初期化して稼働中のlockを回避しない。既知policy・本人申告・案は
+owner管理の暗号化されたバックアップへ保全する。旧実行dirはただちに削除せず、
+新しくレビューした完全SHAを確認し、旧dirを別名へ退避して上記の独立配置を行う。
+実行dirだけを旧版へ戻せる（今後のstate schema移行がある場合は互換検証が別途必要）。
+起動して `status` で案・記録が保たれることを確認する。
+既存ショートカットの固定パスは同じなので変更不要。リンクに変更が必要なら本人が
+名前・TargetPath・Argumentsを確認してP13リンクだけを退避し、再作成する。
+
+アンインストールはCLIを終了し、本人がP13のショートカットと独立実行dirのみ外す。
+state・適用申告記録を不用意に削除しない。不要になった保存データの削除は本人が別途判断する。
+ローカル撤去も既存のremote認可を停止する操作ではない。P12/P10/Secret/Private状態は保全する。

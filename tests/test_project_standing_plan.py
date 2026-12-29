@@ -470,7 +470,7 @@ class MenuTest(unittest.TestCase):
 
     def test_menu_batch_save(self):
         code, msg, store, api = self.invoke([
-            "10", p.stamp(END), "2", p.key_url(A), p.key_url(C), p.key_url(A), "", "1",
+            "10", p.stamp(END), "SET", "2", p.key_url(A), p.key_url(C), p.key_url(A), "", "1",
             "7", "8", "SAVE", "0"])
         self.assertEqual(code, 0)
         self.assertEqual(len(store.writes), 1)
@@ -479,7 +479,7 @@ class MenuTest(unittest.TestCase):
         self.assertIn("remote未確認・未変更", msg)
 
     def test_menu_cancel_and_no_implicit_event_expansion(self):
-        code, msg, store, api = self.invoke(["10", p.stamp(END), "2", p.key_url(A), "", "", "11", "DISCARD", "0"])
+        code, msg, store, api = self.invoke(["10", p.stamp(END), "SET", "2", p.key_url(A), "", "", "11", "DISCARD", "0"])
         self.assertEqual(code, 0)
         self.assertFalse(store.writes)
         self.assertFalse(api.calls)
@@ -495,7 +495,7 @@ class MenuTest(unittest.TestCase):
         plan = p.Planner(p.State(), FakeAPI(), now=lambda: NOW)
         plan.import_policy(raw())
         store = MemoryStore(plan.staged())
-        _, msg, store, _ = self.invoke(["5", p.stamp(NOW+timedelta(days=2)), "8", "cancel", "0", "DISCARD"], store)
+        _, msg, store, _ = self.invoke(["5", p.stamp(NOW+timedelta(days=2)), "SET", "8", "cancel", "0", "DISCARD"], store)
         self.assertEqual(store.writes, [])
         self.assertIn("期限延長", msg)
 
@@ -515,7 +515,7 @@ class MenuTest(unittest.TestCase):
         store = MemoryStore(plan.staged())
         fake = FakeAPI()
         fake.overrides[A] = p.Observation(A, None, code="PUBLIC_RATE_LIMIT")
-        _, msg, store, _ = self.invoke(["5", p.stamp(NOW+timedelta(days=2)), "8", "EXTEND", "SAVE",
+        _, msg, store, _ = self.invoke(["5", p.stamp(NOW+timedelta(days=2)), "SET", "8", "EXTEND", "SAVE",
                                        "SAVE_UNVERIFIED", "0"], store, fake)
         self.assertEqual(len(store.writes), 1)
         self.assertIn("公開確認不完全", msg)
@@ -528,7 +528,7 @@ class MenuTest(unittest.TestCase):
         store = MemoryStore(plan.staged())
         fake = FakeAPI()
         fake.overrides[A] = p.Observation(A, None, code="PUBLIC_RATE_LIMIT")
-        _, msg, store, _ = self.invoke(["6", "1", "5", p.stamp(NOW+timedelta(days=2)), "8", "EXTEND", "SAVE",
+        _, msg, store, _ = self.invoke(["6", "1", "5", p.stamp(NOW+timedelta(days=2)), "SET", "8", "EXTEND", "SAVE",
                                        "cancel", "0", "DISCARD"], store, fake)
         self.assertFalse(store.writes)
         self.assertIn("確認不能（整理候補にしない）", msg)
@@ -883,10 +883,10 @@ class R9StartBoundary(unittest.TestCase):
         state=q.staged()
         store=MemoryStore(state)
         until=END+timedelta(days=1)
-        _,msg,store,_=MenuTest().invoke(["5",p.stamp(until),"8","cancel","11","DISCARD","0"],store)
+        _,msg,store,_=MenuTest().invoke(["5",p.stamp(until),"SET","8","cancel","11","DISCARD","0"],store)
         self.assertFalse(store.writes)
         self.assertIn("期限延長",msg)
-        _,msg,store,_=MenuTest().invoke(["5",p.stamp(until),"8","EXTEND","SAVE","0"],store)
+        _,msg,store,_=MenuTest().invoke(["5",p.stamp(until),"SET","8","EXTEND","SAVE","0"],store)
         self.assertIn(p.dual(self.FUTURE),msg)
         self.assertEqual(store.state.draft.policy.not_before,self.FUTURE)
         self.assertEqual(store.state.last_applied,state.last_applied)
@@ -1226,6 +1226,187 @@ class R11StructuredDiagnostics(unittest.TestCase):
                                ("https://github.com/dj-kata/dev-workflow/issues/2147483648","URL_INVALID")):
             with self.assertRaisesRegex(p.PlanError,expected):
                 p.parse_url(value)
+
+class R12ExpiryAndMenu(unittest.TestCase):
+    def menu(self, values, state=p.State(), now=lambda:NOW):
+        output=[]; store=MemoryStore(state); api=FakeAPI(); prompts=[]
+        seq=iter(values)
+        def read(prompt):
+            prompts.append(prompt)
+            return next(seq)
+        menu=p.Menu(store,api,read=read,write=output.append,now=now)
+        return menu, output, prompts, store, api
+
+    def test_all_presets_new_and_edit_exact_duration(self):
+        for index,days in enumerate((1,3,7,14,30),1):
+            with self.subTest(days=days):
+                menu,out,_,store,api=self.menu([str(index),"SET"])
+                menu.choose_expiry(new=True)
+                w=menu.planner.proposal.policy
+                self.assertEqual(w.not_before,p.boundary(NOW))
+                self.assertEqual(w.expires_at-w.not_before,timedelta(days=days))
+                self.assertFalse(api.calls)
+                self.assertFalse(store.writes)
+                self.assertIn("設定案を作成しました","\n".join(out))
+                future=NOW+timedelta(hours=8)
+                planner=p.Planner(p.State(),FakeAPI(),now=lambda:NOW)
+                planner.import_policy(raw((A,),start=future,end=future+timedelta(days=2)),True)
+                menu,out,_,store,api=self.menu([str(index),"SET"],planner.staged())
+                menu.choose_expiry()
+                w=menu.planner.proposal.policy
+                self.assertEqual(w.not_before,future)
+                self.assertEqual(w.expires_at-w.not_before,timedelta(days=days))
+                self.assertEqual(w.items,planner.proposal.policy.items)
+                self.assertIn("期限短縮" if days==1 else "期限延長","\n".join(out))
+                self.assertFalse(api.calls)
+                self.assertFalse(store.writes)
+
+    def test_microsecond_clock_advance_30_days(self):
+        ns=[NOW+timedelta(microseconds=999999)]
+        menu,out,_,_,_=self.menu(["5","SET"],now=lambda:ns[0])
+        original=menu.read
+        def read(prompt):
+            value=original(prompt)
+            if value=="SET":
+                ns[0]+=timedelta(seconds=2,microseconds=2)
+            return value
+        menu.read=read
+        menu.choose_expiry(new=True)
+        w=menu.planner.proposal.policy
+        self.assertEqual(w.not_before,NOW+timedelta(minutes=5,seconds=1))
+        self.assertEqual(w.expires_at-w.not_before,timedelta(days=30))
+        # Subsequent ordinary edit may delay start, must never extend end.
+        menu.planner.add([A],("working",))
+        self.assertEqual(menu.planner.proposal.policy.expires_at,w.expires_at)
+        self.assertGreaterEqual(menu.planner.proposal.policy.not_before,w.not_before)
+
+    def test_jst_utc_exact_dates_and_year_leap_boundaries(self):
+        self.assertEqual(p.parse_jst("2027-01-05 18:00"),p.parse_time("2027-01-05T09:00:00Z"))
+        self.assertEqual(p.parse_jst("2027-01-01 00:00"),p.parse_time("2026-12-31T15:00:00Z"))
+        self.assertEqual(p.parse_jst("2028-02-29 00:00:02"),p.parse_time("2028-02-28T15:00:02Z"))
+        for bad in ("2027-02-29 18:00","2027-01-05 24:00","2027-04-31 01:00",
+                    "2027-1-5 18:00","2027-01-05T18:00","2027-01-05 18:00 JST",
+                    "0001-01-01 00:00"):
+            with self.subTest(bad=bad),self.assertRaisesRegex(p.PlanError,"TIME_INVALID"):
+                p.parse_jst(bad)
+        for values in (["6","2027-01-05 18:00","SET"],["7","2027-01-05T09:00:00Z","SET"],
+                       ["2027-01-05T09:00:00Z","SET"]):
+            menu,out,_,store,api=self.menu(values)
+            menu.choose_expiry(new=True)
+            self.assertEqual(menu.planner.proposal.policy.expires_at,p.parse_time("2027-01-05T09:00:00Z"))
+            output="\n".join(out)
+            self.assertIn("2027-01-05 18:00:00",output)
+            self.assertIn("2027-01-05T09:00:00Z",output)
+            self.assertFalse(store.writes)
+            self.assertFalse(api.calls)
+
+    def test_before_start_beyond_thirty_days_refused_before_mutation(self):
+        start=p.boundary(NOW)
+        for end in (start-timedelta(seconds=1),start,start+timedelta(days=30,microseconds=1)):
+            menu,out,_,store,api=self.menu(["7",p.stamp(end)])
+            with self.assertRaisesRegex(p.PlanError,"WINDOW_INVALID"):
+                menu.choose_expiry(new=True)
+            self.assertIsNone(menu.planner.proposal)
+            self.assertFalse(store.writes)
+            self.assertFalse(api.calls)
+
+    def test_enter_or_cancel_no_mutation(self):
+        for values in ([""],["0"],["3",""],["6",""],["7",""],["7",p.stamp(END),"cancel"]):
+            menu,out,_,store,api=self.menu(values)
+            menu.choose_expiry(new=True)
+            self.assertIsNone(menu.planner.proposal)
+            self.assertIn("取消","\n".join(out))
+            self.assertFalse(store.writes)
+            self.assertFalse(api.calls)
+
+    def test_expired_preview_refused_without_silent_rebase(self):
+        ns=[NOW]
+        menu,out,_,_,_=self.menu(["5","SET"],now=lambda:ns[0])
+        original=menu.read
+        def read(prompt):
+            value=original(prompt)
+            if value=="SET":
+                ns[0]+=timedelta(minutes=6)
+            return value
+        menu.read=read
+        with self.assertRaisesRegex(p.PlanError,"BOUNDARY_EXPIRED"):
+            menu.choose_expiry(new=True)
+        self.assertIsNone(menu.planner.proposal)
+
+    def test_expired_saved_and_rebase_future(self):
+        planner=p.Planner(p.State(),FakeAPI(),now=lambda:NOW)
+        planner.import_policy(raw((A,),end=NOW-timedelta(seconds=1)),True)
+        menu,out,_,_,api=self.menu(["1","SET"],planner.staged())
+        menu.choose_expiry()
+        self.assertEqual(menu.planner.proposal.policy.not_before,p.boundary(NOW))
+        self.assertEqual(menu.planner.proposal.policy.expires_at-p.boundary(NOW),timedelta(days=1))
+        self.assertEqual(menu.planner.proposal.items(),planner.proposal.items())
+        self.assertFalse(api.calls)
+
+    def test_overview_local_only_feedback_and_no_repeated_prompt(self):
+        menu,out,prompts,store,api=self.menu(["10","3","SET","2",p.key_url(A),p.key_url(C),"","1",
+                                                   "7","8","SAVE","0"])
+        self.assertEqual(menu.run(),0)
+        output="\n".join(out)
+        self.assertIn("対象: 2件 / 2リポジトリ",output)
+        self.assertIn("残り約7日0時間",output)
+        self.assertNotIn("残り 7日",output)
+        self.assertIn("未保存・GitHub未反映",output)
+        self.assertIn("保存済みローカル・GitHub未反映",output)
+        self.assertIn("差分確認完了",output)
+        self.assertIn("ローカル案を保存しました",output)
+        self.assertNotIn("> ",prompts)
+        self.assertEqual(api.calls,[[A,C],[A,C]])  # only add AND save, no overview GET
+        self.assertEqual(len(store.writes),1)
+        self.assertEqual(store.state.draft.policy.expires_at-p.boundary(NOW),timedelta(days=7))
+
+    def test_change_delete_discard_feedback(self):
+        planner=p.Planner(p.State(),FakeAPI(),now=lambda:NOW);planner.import_policy(raw((A,B,C)),True)
+        planner.select_events([A],("review",))
+        saved=planner.staged()
+        menu,out,_,store,api=self.menu(["4","1","2","4","1","2","3","2","REMOVE",
+                                           "11","DISCARD","12","DISCARD","15","0"],saved)
+        self.assertEqual(menu.run(),0)
+        output="\n".join(out)
+        self.assertIn("許可イベント変更: 1件",output)
+        self.assertIn("許可イベント変更: 0件",output)
+        self.assertIn("ローカル案から削除: 1件",output)
+        self.assertIn("未保存変更を破棄しました",output)
+        self.assertIn("保存済みローカル案",output)
+        self.assertIn("Secret実値",output)
+        self.assertEqual(store.state.known,saved.known)
+        self.assertEqual(store.state.last_applied,saved.last_applied)
+        self.assertIsNone(store.state.draft)
+        self.assertFalse(api.calls)
+
+    def test_multiline_cancel_eof_interrupt(self):
+        for read_values in ([p.key_url(A),"CANCEL"],[p.key_url(A),""]):
+            menu,out,prompts,_,_=self.menu(read_values)
+            value=menu.multiline("URL",100,1000)
+            self.assertEqual(value,None if read_values[-1]=="CANCEL" else p.key_url(A))
+            self.assertNotIn("> ",prompts)
+        for exc in (EOFError(),KeyboardInterrupt()):
+            menu,out,_,store,api=self.menu(["10","1","SET","2",p.key_url(A)])
+            original=menu.read
+            def read(prompt):
+                try:
+                    return original(prompt)
+                except StopIteration:
+                    raise exc
+            menu.read=read
+            self.assertEqual(menu.run(),1)
+            self.assertFalse(store.writes)
+            self.assertFalse(api.calls)
+
+    def test_extension_set_and_save_confirmation(self):
+        planner=p.Planner(p.State(),FakeAPI(),now=lambda:NOW);planner.import_policy(raw((A,)),True)
+        state=planner.staged()
+        menu,out,_,store,api=self.menu(["5","5","SET","8","cancel","0","DISCARD"],state)
+        self.assertEqual(menu.run(),0)
+        self.assertFalse(store.writes)
+        self.assertFalse(api.calls)
+        self.assertIn("期限延長","\n".join(out))
+        self.assertEqual(store.state,state)
 
 
 if __name__ == "__main__":

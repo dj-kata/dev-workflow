@@ -91,8 +91,54 @@ def parse_time(value):
         raise PlanError("TIME_INVALID") from None
 
 
+def parse_jst(value):
+    try:
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}(?::[0-9]{2})?", value):
+            raise ValueError
+        fmt = "%Y-%m-%d %H:%M:%S" if len(value) == 19 else "%Y-%m-%d %H:%M"
+        return datetime.strptime(value, fmt).replace(tzinfo=JST).astimezone(UTC)
+    except (ValueError, TypeError, OverflowError):
+        raise PlanError("TIME_INVALID") from None
+
+
+def local_time(value):
+    try:
+        return f"{value.astimezone(JST).isoformat(sep=' ',timespec='seconds')} JST / {stamp(value)} UTC"
+    except (ValueError, OverflowError):
+        raise PlanError("TIME_INVALID") from None
+
+
+def interval_text(delta):
+    seconds = max(0, int(delta.total_seconds()))
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, sec = divmod(rest, 60)
+    if sec or delta.microseconds:
+        tail = f"{sec}秒" if not delta.microseconds else f"{sec}.{delta.microseconds:06d}秒"
+    else:
+        tail = ""
+    return ("".join(part for part in (f"{days}日" if days else "", f"{hours}時間" if hours else "",
+                                      f"{minutes}分" if minutes else "", tail) if part) or "0秒")
+
+
+def remaining_label(delta):
+    if delta <= timedelta(0):
+        return "期限切れ"
+    minutes = int(delta.total_seconds()//60)
+    if not minutes:
+        return "残り1分未満"
+    days, rem = divmod(minutes, 1440)
+    hours, mins = divmod(rem, 60)
+    text = (f"{days}日{hours}時間" if days else
+            f"{hours}時間{mins}分" if hours else f"{mins}分")
+    return f"残り約{text}"
+
+
 def dual(value):
-    return f"{stamp(value)} / {value.astimezone(JST).isoformat(timespec='seconds')} JST"
+    try:
+        return f"{stamp(value)} / {value.astimezone(JST).isoformat(timespec='seconds')} JST"
+    except (ValueError, OverflowError):
+        return f"{stamp(value)} / JST表示不能"
 
 
 def boundary(now):
@@ -757,9 +803,43 @@ class Planner:
         need(self.proposal is not None, "NEW_OR_IMPORT")
         return self.proposal
 
+    def preview_expiry(self, *, new=False, expires_at=None, duration=None):
+        """Freeze one future boundary for choice, display and exact 30d."""
+        if new:
+            need(self.state.known is None and self.proposal is None, "IMPORT_OR_DISCARD_FIRST")
+            start = boundary(self.now())
+        else:
+            old = self.require_draft()
+            start = max(old.policy.not_before, self.known_start() or old.policy.not_before,
+                        boundary(self.now()))
+        need((expires_at is None) != (duration is None), "TIME_INVALID")
+        try:
+            end = start + duration if duration is not None else expires_at
+            need(timedelta(0) < end-start <= timedelta(days=30), "WINDOW_INVALID")
+        except (TypeError, OverflowError, ValueError):
+            raise PlanError("TIME_INVALID") from None
+        # Validate both UTC and JST representability before displaying.
+        local_time(start)
+        local_time(end)
+        return start, end
+
+    def set_expiry_window(self, window, *, new=False):
+        start, end = window
+        need(start > self.now(), "BOUNDARY_EXPIRED")
+        need(timedelta(0) < end-start <= timedelta(days=30), "WINDOW_INVALID")
+        if new:
+            need(self.state.known is None and self.proposal is None, "IMPORT_OR_DISCARD_FIRST")
+            self.proposal = validate(Proposal(StandingPolicy(start, end, ())))
+        else:
+            old = self.require_draft()
+            need(start >= max(old.policy.not_before, self.known_start() or old.policy.not_before),
+                 "BOUNDARY_BEFORE_KNOWN")
+            plan = validate(Proposal(StandingPolicy(start, end, old.policy.items), old.identities))
+            self.remember(plan)
+            self.proposal = plan
+
     def new(self, expiry):
-        need(self.state.known is None and self.proposal is None, "IMPORT_OR_DISCARD_FIRST")
-        self.proposal = validate(Proposal(StandingPolicy(boundary(self.now()), expiry, ())))
+        self.set_expiry_window(self.preview_expiry(new=True, expires_at=expiry), new=True)
 
     def import_policy(self, raw, owner_applied=False):
         policy = policy_parse(raw)
@@ -888,7 +968,8 @@ class Planner:
 
     def expiry(self, expires_at):
         old = self.require_draft()
-        return self.change(old.items(), old.ids(), expires_at, rebase=True)
+        self.set_expiry_window(self.preview_expiry(expires_at=expires_at))
+        return self.proposal != old
 
     def discard(self, saved):
         self.state = saved
@@ -993,6 +1074,10 @@ ERRORS = {
     "PUBLIC_BUDGET": "CLI内部予算を超過しました。",
     "URL_INVALID": "URL形式が不正です。正規のHTTPS Issue/PR URLを指定してください。",
     "URL_NOT_ALLOWED": "指定repositoryはallowlist対象外です。",
+    "TIME_INVALID": "日時形式または実在する日付を確認してください。JST: YYYY-MM-DD HH:MM、UTC: YYYY-MM-DDTHH:MM:SSZ。",
+    "SELECTION_INVALID": "表示された番号を選択してください。",
+    "EVENT_INVALID": "表示された許可イベントを選択してください。",
+    "INPUT_LIMIT": "入力件数またはサイズの上限を超えています。",
     "POLICY_INVALID": "現行v1条件に不適合（1〜100件・16KiB・最大30日・共通期限・許可イベント）。入力/設定案を確認してください。",
 }
 
@@ -1047,7 +1132,7 @@ class Menu:
         self.say(prompt + "：空行で確定、CANCELで取消")
         lines = []
         while True:
-            line = self.ask("> ")
+            line = self.ask("")
             if line == "CANCEL":
                 return None
             if not line:
@@ -1083,11 +1168,102 @@ class Menu:
             raise
         self.failed_add = None
         self.say(f"追加 {added}件、重複維持 {dup}件（既存イベントを変更しません）")
+        self.say(f"現在の設定案: {len(self.planner.proposal.items())}件。"
+                 + ("ローカル追加完了・GitHub未反映。" if added else "変更なし。"))
+        rate = getattr(self.planner.api, "rate", RateInfo())
+        if added and rate.remaining == 0:
+            self.say("公開GETの残量0を観測しました。次の確認を控えてください。")
+            for line in rate_lines(rate, self.planner.now()):
+                self.say(line)
 
     def describe_public_failure(self, obs):
         if obs is not None and obs.identity is None:
             return observation_description(obs)
         return None
+
+    def overview(self):
+        p = self.planner
+        self.say("━━━━━━━━━━━━━━━━━━━━━━\nGitHub Projects 自動更新管理\n（A1a・ローカル案のみ）")
+        if p.proposal is None:
+            self.say("対象: 設定案なし / 期限: なし")
+        else:
+            policy = p.proposal.policy
+            now = p.now()
+            self.say(f"対象: {len(p.proposal.items())}件 / {len({k[0] for k in p.proposal.items()})}リポジトリ")
+            try:
+                remaining = remaining_label(policy.expires_at-now)
+                jst = policy.expires_at.astimezone(JST).strftime("%Y-%m-%d %H:%M:%S JST")
+                self.say(f"期限: {jst}（{remaining}）")
+            except (ValueError, OverflowError):
+                self.say("期限: JST表示不能（日時を見直してください）")
+            if policy.not_before > now:
+                self.say("開始待ち（未来の共通開始境界）")
+            if p.known_start() is not None and policy.not_before < p.known_start():
+                self.say("開始時刻の前倒し案：保存不可、期限を再設定または案を破棄")
+        status = "未保存" if p.staged() != self.saved else ("保存済みローカル" if p.proposal else "未設定")
+        self.say(f"状態: {status}・GitHub未反映（remote未確認）")
+        self.say("━━━━━━━━━━━━━━━━━━━━━━")
+
+    def choose_expiry(self, *, new=False):
+        p = self.planner
+        if new:
+            need(p.state.known is None and p.proposal is None, "IMPORT_OR_DISCARD_FIRST")
+        else:
+            p.require_draft()
+        self.say("有効期限を選択してください（Enter/0で取消）。\n"
+                 "1. 24時間    2. 3日間\n"
+                 "3. 7日間（おすすめ）    4. 14日間\n"
+                 "5. 30日間    6. 日時指定（JST）\n"
+                 "7. 日時指定（UTC）    0. キャンセル")
+        raw = self.ask("選択（従来の厳密UTC直接入力も可）: ")
+        if not raw or raw == "0":
+            self.say("期限を変更しませんでした（取消）。")
+            return
+        if raw in ("1","2","3","4","5"):
+            duration = timedelta(days=(1,3,7,14,30)[int(raw)-1])
+            window = p.preview_expiry(new=new, duration=duration)
+        else:
+            if raw == "6":
+                text = self.ask("JST (YYYY-MM-DD HH:MM、空欄取消): ")
+                if not text:
+                    self.say("期限を変更しませんでした（取消）。")
+                    return
+                expires = parse_jst(text)
+            elif raw == "7":
+                text = self.ask("UTC (YYYY-MM-DDTHH:MM:SSZ、空欄取消): ")
+                if not text:
+                    self.say("期限を変更しませんでした（取消）。")
+                    return
+                expires = parse_time(text)
+            else:
+                expires = parse_time(raw)
+            window = p.preview_expiry(new=new, expires_at=expires)
+        start, end = window
+        old = p.proposal
+        self.say("【ローカル期限案】")
+        self.say(f"開始: {local_time(start)}")
+        self.say(f"期限: {local_time(end)}")
+        self.say(f"有効期間: {interval_text(end-start)}（開始境界から）")
+        if old:
+            previous = old.policy.expires_at
+            delta = end-previous
+            label = "期限延長" if delta > timedelta(0) else "期限短縮" if delta < timedelta(0) else "期限維持・開始境界再確認"
+            self.say(f"{label}: {local_time(previous)} → {local_time(end)}")
+            self.say(f"開始境界: {local_time(old.policy.not_before)} → {local_time(start)}")
+            self.say(BOUNDARY_WARNING)
+        else:
+            self.say("未来の共通開始境界。実適用は行いません（remote未確認）。")
+        if self.ask("ローカル案の日時を確認 SET（その他は取消）: ") != "SET":
+            self.say("期限を変更しませんでした（取消）。")
+            return
+        # Use exact previewed boundary, do not re-read the clock to advance
+        # start or recalculate the 30-day expiration. Reject expired preview.
+        p.set_expiry_window(window,new=new)
+        self.say("設定案を作成しました。" if new else
+                 "期限変更案を作成しました。" if old != p.proposal else "変更なし。")
+        self.say(f"対象: {len(p.proposal.items())}件 / 開始: {local_time(start)}")
+        self.say(f"期限: {local_time(end)} / 有効期間: {interval_text(end-start)}")
+        self.say("状態: ローカル案・GitHub未反映（remote未確認）")
 
     def status(self):
         p = self.planner
@@ -1180,6 +1356,7 @@ class Menu:
             self.say(line)
         self.say(BOUNDARY_WARNING)
         self.say(SCOPE_WARNING)
+        self.say("差分確認完了。設定案・GitHubは変更していません。")
 
     def save(self):
         self.diff()
@@ -1190,8 +1367,10 @@ class Menu:
         proposal = p.require_draft()
         if p.state.known and proposal.policy.expires_at > p.state.known.proposal.policy.expires_at:
             if self.ask("既存全対象を含む期限延長案です。確認 EXTEND: ") != "EXTEND":
+                self.say("保存を取り消しました。")
                 return
         if self.ask("ローカル保存のみ。確認 SAVE（その他は取消）: ") != "SAVE":
+            self.say("保存を取り消しました。")
             return
         try:
             p.validate_saving()
@@ -1211,39 +1390,51 @@ class Menu:
                 for line in rate_lines(getattr(p.api, "rate", RateInfo()), p.now()):
                     self.say(line)
             if self.ask("未確認のローカル案としてのみ保存 SAVE_UNVERIFIED: ") != "SAVE_UNVERIFIED":
+                self.say("保存を取り消しました。")
                 return
             need(proposal.policy.not_before > p.now(), "BOUNDARY_EXPIRED")
         self.store.save(p.staged())
         self.saved = p.staged()
-        self.say("ローカル案を保存しました。remote未確認・未変更。Secret反映ではありません。")
+        self.say(f"ローカル案を保存しました。対象: {len(p.proposal.items())}件。remote未確認・未変更。Secret反映ではありません。")
 
     def run(self):
-        self.status()
+        self.say("設定案の管理のみ。Secret実値・GitHubの反映状況は確認できません。")
         while True:
+            p = self.planner
+            before = p.staged()
             try:
-                self.say("\nGitHub Projects 自動更新管理 (A1a・ローカル案のみ)\n"
-                         "1. 対象一覧（公開再確認）  2. 対象一括追加  3. 対象一括削除\n"
-                         "4. 許可イベント変更  5. 有効期限変更案  6. 完了済み整理候補\n"
-                         "7. 差分確認  8. 設定案保存  9. 既知policy明示import\n"
-                         "10. 新規空案  11. 未保存変更破棄  12. ローカル案破棄\n"
-                         "13. 本人適用記録表示  14. 直前失敗入力の再試行  0. 終了")
+                self.overview()
+                self.say("1. 対象一覧（公開再確認）    2. 対象一括追加\n"
+                         "3. 対象一括削除    4. 許可イベント変更\n"
+                         "5. 有効期限変更案    6. 完了済み整理候補\n"
+                         "7. 差分確認    8. 設定案保存\n"
+                         "9. 既知policy明示import    10. 新規空案\n"
+                         "11. 未保存変更破棄    12. ローカル案破棄\n"
+                         "13. 本人適用記録表示    14. 直前失敗入力の再試行\n"
+                         "15. 安全上の注意・ヘルプ    0. 終了")
                 action = self.ask("選択: ")
-                p = self.planner
                 if action == "0":
                     if p.staged() != self.saved and self.ask("未保存の変更があります。破棄して終了 DISCARD: ") != "DISCARD":
+                        self.say("終了を取り消しました。")
                         continue
+                    self.failed_add = None
                     return 0
                 if action == "1":
                     self.status()
                     self.list(refresh=True)
                 elif action == "2":
                     p.require_draft()
+                    self.failed_add = None
                     raw = self.multiline("Issue/PR URLを一括貼付", MAX_ITEMS, MAX_POLICY_BYTES)
-                    if raw:
-                        keys = [parse_url(line) for line in raw.splitlines()]
-                        events = self.choose_events()
-                        if events:
-                            self.add_targets(keys, events)
+                    if not raw:
+                        self.say("追加を取り消しました。")
+                        continue
+                    keys = [parse_url(line) for line in raw.splitlines()]
+                    events = self.choose_events()
+                    if events:
+                        self.add_targets(keys, events)
+                    else:
+                        self.say("追加を取り消しました。")
                 elif action == "14":
                     if self.failed_add is None:
                         self.say("このセッションに再試行できる失敗入力はありません。")
@@ -1254,27 +1445,33 @@ class Menu:
                             self.say(f"{key_url(key)}: {labeled(events)}")
                         if self.ask("再検証する RETRY（その他は取消）: ") == "RETRY":
                             self.add_targets(keys, events)
+                        else:
+                            self.say("再試行を取り消しました。")
                 elif action in ("3", "4", "6"):
                     keys = self.list(refresh=action == "6", cleanup=action == "6")
                     selected = self.choose_keys(keys)
-                    if selected:
-                        if action == "4":
-                            events = self.choose_events()
-                            if events:
-                                p.select_events(selected, events)
+                    if not selected:
+                        self.say("変更を取り消しました。")
+                        continue
+                    if action == "4":
+                        events = self.choose_events()
+                        if events:
+                            prior = p.require_draft().items()
+                            count = sum(prior[k] != frozenset(events) for k in selected)
+                            p.select_events(selected, events)
+                            self.say(f"許可イベント変更: {count}件 / 現在の設定案: {len(prior)}件。"
+                                     + ("ローカル案に反映しました。" if count else "変更なし。"))
                         else:
-                            self.say("削除候補: " + " ".join(key_url(k) for k in selected))
-                            if self.ask("ローカル案から削除 REMOVE: ") == "REMOVE":
-                                p.remove(selected)
+                            self.say("イベント変更を取り消しました。")
+                    else:
+                        self.say("削除候補: " + " ".join(key_url(k) for k in selected))
+                        if self.ask("ローカル案から削除 REMOVE: ") == "REMOVE":
+                            p.remove(selected)
+                            self.say(f"ローカル案から削除: {len(selected)}件 / 残り: {len(p.proposal.items())}件。")
+                        else:
+                            self.say("削除を取り消しました。")
                 elif action in ("5", "10"):
-                    raw = self.ask("共通期限 UTC (YYYY-MM-DDTHH:MM:SSZ、空欄取消): ")
-                    if raw:
-                        expiry = parse_time(raw)
-                        if action == "5":
-                            p.expiry(expiry)
-                        else:
-                            p.new(expiry)
-                        self.say(BOUNDARY_WARNING)
+                    self.choose_expiry(new=action == "10")
                 elif action == "7":
                     self.diff()
                 elif action == "8":
@@ -1282,6 +1479,7 @@ class Menu:
                 elif action == "9":
                     raw = self.multiline("本人保全済みの既知v1 policy（remote読戻し不可）を貼付", 1000, MAX_POLICY_BYTES)
                     if not raw:
+                        self.say("読込を取り消しました。")
                         continue
                     policy = policy_parse(raw)
                     for line in diff_lines(p.state.known.proposal if p.state.known else None, Proposal(policy)):
@@ -1291,7 +1489,7 @@ class Menu:
                     choice = self.ask("確認（IMPORT / APPLIED / 取消）: ")
                     if choice in ("IMPORT", "APPLIED"):
                         p.import_policy(raw, owner_applied=choice == "APPLIED")
-                        self.say("読込済み（未保存）。remote実値の確認ではありません。")
+                        self.say(f"読込済み（未保存）。対象: {len(p.proposal.items())}件。remote実値の確認ではありません。")
                         for key in p.proposal.items():
                             obs = p.observations.get(key)
                             check = obs_code(p.proposal, obs, key)
@@ -1300,16 +1498,31 @@ class Menu:
                         if any(obs.code == "PUBLIC_RATE_LIMIT" for obs in p.observations.values()):
                             for line in rate_lines(getattr(p.api, "rate", RateInfo()), p.now()):
                                 self.say(line)
+                    else:
+                        self.say("読込を取り消しました。")
                 elif action == "11":
-                    if self.ask("未保存変更のみ破棄 DISCARD: ") == "DISCARD":
+                    if p.staged() == self.saved:
+                        self.say("未保存の変更なし。")
+                    elif self.ask("未保存変更のみ破棄 DISCARD: ") == "DISCARD":
                         p.discard(self.saved)
+                        self.failed_add = None
+                        self.say(f"未保存変更を破棄しました。対象: {len(p.proposal.items()) if p.proposal else 0}件。")
+                    else:
+                        self.say("破棄を取り消しました。")
                 elif action == "12":
-                    if self.ask("保存済みローカル案を破棄（既知・本人申告記録は保持） DISCARD: ") == "DISCARD":
+                    if self.saved.draft is None:
+                        self.say("保存済みローカル案なし。変更なし。")
+                    elif self.ask("保存済みローカル案を破棄（既知・本人申告記録は保持） DISCARD: ") == "DISCARD":
                         # Explicit durable discard, no remote effect.
                         next_state = replace(self.saved, draft=None)
+                        count = len(self.saved.draft.items())
                         self.store.save(next_state)
                         self.saved = next_state
                         p.discard(next_state)
+                        self.failed_add = None
+                        self.say(f"保存済みローカル案（{count}件）を破棄しました。既知・本人申告記録は保持しました。")
+                    else:
+                        self.say("破棄を取り消しました。")
                 elif action == "13":
                     rec = p.state.last_applied
                     if rec is None:
@@ -1318,13 +1531,22 @@ class Menu:
                         self.say(f"本人申告のみ {dual(rec.noted_at)}（remote実値ではありません）")
                         for line in diff_lines(None, rec.proposal):
                             self.say(line)
+                elif action == "15":
+                    self.status()
+                    self.say(BOUNDARY_WARNING)
+                    self.say(EVENT_WARNING)
+                    self.say("有効期限の起算点は未来の共通開始境界。既存開始より前倒しせず、30日以内です。"
+                             "Secret実値の照会・実適用・停止操作は行いません。")
                 else:
                     self.say("選択肢を確認してください。")
             except PlanError as exc:
                 self.say(f"停止: {exc} / {ERRORS.get(str(exc), '入力または確認条件を見直してください。')}")
                 if str(exc).startswith("STATE_"):
                     return 1
+                if p.staged() == before:
+                    self.say("設定案は維持しました。GitHubは未変更です。")
             except (EOFError, KeyboardInterrupt, UnicodeError):
+                self.failed_add = None
                 self.say("中断：未保存変更は反映しません。remote未変更。")
                 return 1
 

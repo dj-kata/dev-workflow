@@ -74,20 +74,27 @@ Desktop に **P13 Standing policy plan.lnk** を一つ作成する。
 ## 操作例（値は合成、実policyを意味しない）
 
 ```
-GitHub Projects 自動更新管理 (A1a・ローカル案のみ)
-1. 対象一覧（公開再確認）  2. 対象一括追加  3. 対象一括削除
-4. 許可イベント変更  5. 有効期限変更案  6. 完了済み整理候補
-7. 差分確認  8. 設定案保存  9. 既知policy明示import
-10. 新規空案  11. 未保存変更破棄  12. ローカル案破棄
-13. 本人適用記録表示  0. 終了
+GitHub Projects 自動更新管理（A1a・ローカル案のみ）
+対象: 5件 / 2リポジトリ
+期限: 2027-01-05 18:00 JST（残り6日）
+状態: 未保存・GitHub未反映（remote未確認）
+1. 対象一覧（公開再確認）    2. 対象一括追加
+3. 対象一括削除    4. 許可イベント変更
+5. 有効期限変更案    6. 完了済み整理候補
+7. 差分確認    8. 設定案保存
+9. 既知policy明示import    10. 新規空案
+11. 未保存変更破棄    12. ローカル案破棄
+13. 本人適用記録表示    14. 直前失敗入力の再試行
+15. 安全上の注意・ヘルプ    0. 終了
 ```
 
 - 初回は remote 状態を確認できないため「既知policyなし」「本人適用記録なし」と表示する。
+  詳細状態は15（安全上の注意）または1で確認できる。
   以前の本人保全済み v1 JSON を 9 で明示 import する場合、`IMPORT` は既知コピー、
   `APPLIED` は本人が別途確認した適用記録の申告。Secretの値をAPIで読み戻す操作ではない。
   表示される公開identityは現在の観測だけであり、過去の同一性や実際の認可は証明しない。
   既知ファイルの provenance が不明なら適用済みと申告しない。
-- 未設定の新規案は10でUTCの終了期限を明示選択。開始境界は現在UTCより十分未来
+- 未設定の新規案は10で期限プリセットまたは日時を明示選択。JST/UTCの案を確認して `SET`。開始境界は現在UTCより十分未来
   （現在秒の切捨て＋5分＋1秒）。0件のローカル空案は worker v1 policy ではない。
   全削除しても Secret 削除、停止は行わない。旧期限切れ案からの部分追加・編集は
   有効な共通期限を明示変更してから行う。全削除だけなら更新期限を作らずに空案を保存できる。
@@ -105,11 +112,19 @@ GitHub Projects 自動更新管理 (A1a・ローカル案のみ)
   作業管理＋完了、カスタム（6種のみ）。初期選択は自動実行せず最小を明示選択。
   resumeで未解決本人対応を解除することはstanding不可。completeも既存workerの
   公開状態・期待値・認可・revision・未解決対応保護をすべて満たす必要がある。
-- 5の共通期限はUTC/JST併記。7/3/1日以内、切れ、開始待ちを表示。新対象は既定で旧期限を維持。
+- 5の共通期限はJST/UTC併記。残日・残時間、切れ、開始待ちを表示。新対象は既定で旧期限を維持。
   内容変更、期限変更、明示rebase（同じ期限を指定）では、既存案・既知policyの開始時刻と
   安全な未来境界（現在秒の切捨て＋5分＋1秒）の最も遅い時刻を採用する。
   既存の未来開始時刻を自動的に前倒しせず、開始済みなら新しい未来境界を設定する。
-  **既存期限を自動延長しない。** 延長案は既存対象も含む差分を表示して `EXTEND` を明示入力する。
+  期限プリセットは24時間/3日/7日/14日/30日。起算点は実際に採用する共通開始境界で、
+  選択時に開始と終了を一組として固定し、確認中の時刻進行で最大30日を微小に超過させない。
+  未来開始境界が既に設定されている場合も前倒ししない。確認中に開始時刻に達したら
+  案を変更せず再設定する。日時指定6はJST（例 `2027-01-05 18:00`、任意秒）、
+  7は厳密UTC（例 `2027-01-05T09:00:00Z`）。従来のUTC直接入力も可。
+  正確なJST/UTCの両方、期間、旧新開始・期限を確認して `SET` を明示入力する。
+  Enterは取消。ローカル案へ入れる操作であり実認可を変更しない。
+  **既存期限を自動延長しない。** 既知policyに対する延長案は保存時に既存対象も含む
+  差分を改めて表示して `EXTEND` を明示入力する。
   期限が開始以下、または最大30日を超える場合は `WINDOW_INVALID` で保留し、期限の本人判断を促す。
   全削除のローカル空案のみ旧期限切れwindowを保全できるが、worker用policyではなく、期限切れから
   対象追加するには明示期限変更が必要。時刻同期が不正なら利用しない。開始の意図的な前倒し機能は含めない。
@@ -145,7 +160,8 @@ v1（1〜100件、16KiB、共通 not_before/expires_at、最大30日）を変更
 観測のsoft budget120秒（OS/DNS/レスポンス読み込みの遅延で実時間超過あり）。
 応答上限4MiB、redirect、認可拒否、レート制限、取得失敗は不明として扱い、retryを行わない。
 接続・ヘッダ・本文途中切断（IncompleteRead、BadStatusLine、RemoteDisconnected等）、timeoutは
-固定コード `PUBLIC_UNAVAILABLE`、不完全JSONは既存の `JSON_INVALID` として観測未確認を表示する。
+互換コード `PUBLIC_UNAVAILABLE` に加え、R11の固定詳細診断を表示する。
+不完全JSONは既存 `JSON_INVALID` と詳細 `PUBLIC_RESPONSE` で観測未確認とする。
 メニューを継続し、取得不能を完了・削除と解釈せず、未保存編集と既存適用申告を保持する。
 保存直前の未確認は従来どおり明示 `SAVE_UNVERIFIED` でローカル案の保全のみ可。
 応答本文・例外全文の表示や自動再送はしない。Ctrl+C/EOFは既存の中断処理に従う。
@@ -205,3 +221,88 @@ GET省略は未照会として明示します。過去の固定コード
 失敗入力をstateに保存しないため、終了・再起動後は再入力してください。
 保存時の再照合が不完全な場合も従来の明示 SAVE_UNVERIFIED による
 未確認ローカル案の保全のみであり、remoteを変更しません。
+
+## R12：期限と日常操作
+
+通常の新規案は **10→プリセット3（7日間）→SET、2→複数URL貼付＋空行→イベント選択、7→8→SAVE**。
+主操作は新規案作成、期限の明示確定、一括対象追加、イベント選択、差分確認、ローカル保存の6段階。
+キー入力数はこれより多く、操作性は本人実機で要評価。重要な期限延長確認 `EXTEND`、
+未確認案保存の `SAVE_UNVERIFIED` などは省略しない。
+一覧再確認（1）は任意であり、候補を追加してから保存するだけなら独立した一覧GETは不要。
+メニュー概要、差分、日時、取消、local-onlyの表示ではGETしない。
+追加・保存時のfresh確認は維持する。5件2repoなら追加7GET、保存前確認7GET、通常の一括追加＋保存14GET。
+明示一覧は別途7GET。残量0観測後は抑止、診断用GETは0。
+既存開始時刻の保護、期限切れ、期限延長は長い注意を常時繰り返さず、差分・期限案確認・
+安全上の注意（15）に残す。長文URL貼付は最初に説明を表示し、各行の `> ` プロンプトを省略する。
+空行・CANCEL・EOF・Ctrl+Cの扱いは維持。全操作後に日本語の結果・対象件数を表示し、
+エラーによる原子操作失敗は案を保持した旨を明示する。GitHub実反映とはしない。
+
+## 既存版 b08c5f4 からの固定SHA更新・rollback（本人のみ）
+
+既存のP13ウィンドウを閉じ、未保存案の処置を完了してから本人のWSL bashで実行する。
+以下は旧版の11ファイルが本人の既存独立配置と厳密に一致する場合だけ進む。
+管理元checkoutは読み取るだけ。P13の実行dirだけを差し替え、`state.json` と `owner.lock` は
+移動・削除・初期化・置換しない。P10/P12、DPAPI、reader、journal、floor、認可設定には触れない。
+state schema v1は変更していない。本人管理のバックアップは別途保全し、破損時の自動復旧はしない。
+
+```bash
+set -euo pipefail
+umask 077
+OLD_SHA=b08c5f4d5af749d170cf10b5f5292b52d511abad
+OLD_TREE=27bb9b31b258fc5438a8e011fb4d14aba6873cb0
+: "${REVIEWED_SHA:?独立レビュー後に選んだ新完全SHA}"
+: "${REVIEWED_TREE:?レビューで照合した新完全tree SHA}"
+for pair in "$OLD_SHA:$OLD_TREE" "$REVIEWED_SHA:$REVIEWED_TREE"; do
+    sha=${pair%:*}; tree=${pair#*:}
+    test "$(git rev-parse --verify "$sha^{commit}")" = "$sha"
+    test "$(git rev-parse "$sha^{tree}")" = "$tree"
+done
+dest="$HOME/.local/lib/dev-workflow-p13-plan"
+backup="$dest.previous-$OLD_SHA"
+state="$HOME/.local/state/dev-workflow-p13-plan"
+test -d "$dest" && test ! -L "$dest"
+test ! -e "$backup" && test ! -L "$backup"
+test -d "$state" && test ! -L "$state"
+test -f "$state/owner.lock" && test ! -L "$state/owner.lock"
+oldcheck=$(mktemp -d "$HOME/.local/lib/.p13-old.XXXXXX")
+stage=$(mktemp -d "$HOME/.local/lib/.p13-stage.XXXXXX")
+files=(tools/project_standing_plan.py tools/project-standing-plan-shortcut.ps1
+       tools/project_config.json tools/project_api.py tools/project_update.py
+       tools/project_diagnostics.py tools/project_request_ingress.py
+       tools/project_request_worker.py tools/project_request_ledger.py
+       tools/project_request_git.py tools/project_request_witness.py)
+git archive "$OLD_SHA" "${files[@]}" | tar -xf - -C "$oldcheck"
+git archive "$REVIEWED_SHA" "${files[@]}" | tar -xf - -C "$stage"
+# Quit rather than replace an unverifiable/locally modified installation.
+diff -qr --no-dereference "$oldcheck" "$dest"
+/usr/bin/python3 -E -s -B - "$dest" "$stage" "$backup" "$state" <<'PYUPDATE'
+import os, sys
+from pathlib import Path
+dest, stage, backup, state = map(Path, sys.argv[1:])
+sys.path.insert(0, str(dest / "tools"))
+from project_standing_plan import LocalStore
+with LocalStore(state) as store:
+    store.load()  # validate existing bytes, no state write
+    if backup.exists() or backup.is_symlink():
+        raise RuntimeError("backup exists")
+    os.rename(dest, backup)
+    try:
+        os.rename(stage, dest)
+    except OSError:
+        if not dest.exists() and not dest.is_symlink():
+            os.rename(backup, dest)
+        raise
+PYUPDATE
+/usr/bin/python3 -E -s -B "$dest/tools/project_standing_plan.py" --help
+/usr/bin/python3 -E -s -B "$dest/tools/project_standing_plan.py" status
+# oldcheck/backup are retained; remove only after the owner's confirmation.
+```
+
+旧CLIが稼働中、権限・lock・stateが不正、旧実行版のファイルに差分あり、
+SHA/tree不一致、backup同名などの場合は停止する。エラー時に別端末から無理に更新しない。
+rename途中の強制停止でdestが存在しない場合は、本人が保全済みbackupの完全SHA/内容を再照合し、
+稼働中でないことを同じ `LocalStore` lockで確認してからbackupをdestへ戻す。状態は触らない。
+単純な切戻しは上記手順で OLD_SHA/OLD_TREE を現在の新版へ、REVIEWED_SHA/REVIEWED_TREE を
+b08c5f4/27bb9b31…へ入替え、旧・新とも完全SHA/treeを照合して実行dirだけを置換する。
+既存のP13ショートカットは同じ固定パス・引数のため再作成不要。
+新旧の `status`、ローカル案・本人申告記録の再読込、排他・終了後再起動を本人が確認する。

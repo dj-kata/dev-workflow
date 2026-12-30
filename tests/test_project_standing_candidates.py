@@ -2,6 +2,7 @@
 from datetime import timedelta
 import json
 import unittest
+from unittest.mock import patch
 
 from tools import project_standing_plan as p
 from tools import project_standing_candidates as c
@@ -87,6 +88,11 @@ class Parser(unittest.TestCase):
 
 
 class MenuTest(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(c, "_nonce", return_value="P21TEST")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def setup_menu(self, state=p.State(), api=None):
         api = api or FakeAPI()
         store = MemoryStore(state)
@@ -101,7 +107,7 @@ class MenuTest(unittest.TestCase):
         self.assertEqual(list(it), [])
 
     def candidate_input(self, src, selection="ALL", choice="SUGGESTED SUGGESTED", confirm="IMPORT_CANDIDATES"):
-        return ["17", *src.splitlines(), "", selection, choice, confirm]
+        return ["17", *src.splitlines(), "END P21TEST", selection, choice, confirm]
 
     def existing(self):
         start, end = NOW+timedelta(minutes=20), NOW+timedelta(days=4)
@@ -144,7 +150,7 @@ class MenuTest(unittest.TestCase):
         for select in ("ALL", "1"):
             menu, store, api, _ = self.setup_menu()
             api.overrides[A] = p.Observation(A, identity(A), "終了", "Completed", NOW)
-            seq = ["17", body(), "", select]
+            seq = ["17", body(), "END P21TEST", select]
             if select == "1":
                 seq += ["1 1", "IMPORT_CANDIDATES", "0", "DISCARD"]
             else:
@@ -157,11 +163,11 @@ class MenuTest(unittest.TestCase):
     def test_cancel_at_every_step_no_local_mutation(self):
         state = self.existing()
         for seq, expected_reads in (
-            (["17", "CANCEL"], 0),
-            (["17", body((B,)), "", ""], 1),
-            (["17", body((B,)), "", "ALL", ""], 1),
-            (["17", body((B,)), "", "ALL", "SUGGESTED KEEP", ""], 1),
-            (["17", body((B,)), "", "ALL", "SUGGESTED 30"], 1),
+            (["17", "CANCEL P21TEST"], 0),
+            (["17", body((B,)), "END P21TEST", ""], 1),
+            (["17", body((B,)), "END P21TEST", "ALL", ""], 1),
+            (["17", body((B,)), "END P21TEST", "ALL", "SUGGESTED KEEP", ""], 1),
+            (["17", body((B,)), "END P21TEST", "ALL", "SUGGESTED 30"], 1),
         ):
             with self.subTest(seq=seq):
                 menu, store, api, _ = self.setup_menu(state)
@@ -174,7 +180,7 @@ class MenuTest(unittest.TestCase):
         for bad in (body().replace(REPO, "evil/x"), body((A,(REPO, A[1],"pr"))),
                     body().replace('"version":1','"version":true'), "CANARY_PRIVATE_COMMAND"):
             menu, store, api, out = self.setup_menu(self.existing())
-            self.run_menu(menu, ["17", bad, "", "0"])
+            self.run_menu(menu, ["17", bad, "END P21TEST", "0"])
             self.assertEqual(api.calls, [])
             self.assertEqual(store.writes, [])
             self.assertNotIn("CANARY_PRIVATE_COMMAND", "\n".join(out))
@@ -185,7 +191,7 @@ class MenuTest(unittest.TestCase):
                     p.Observation(C, (identity(C)[0], 0), "bad", "Open", NOW)):
             menu, store, api, out = self.setup_menu(self.existing())
             api.overrides[C] = obs
-            self.run_menu(menu, ["17", body((B,C)), "", "0"])
+            self.run_menu(menu, ["17", body((B,C)), "END P21TEST", "0"])
             self.assertEqual(menu.planner.proposal, self.existing().draft)
             self.assertEqual(menu.planner.observations, {})
             self.assertEqual(menu.planner.display_observations, {})
@@ -281,7 +287,7 @@ class MenuTest(unittest.TestCase):
                 else:
                     # Initial unknown quota, first mandatory repository GET
                     # gets 59 <101 remaining needed; stop, no partial import.
-                    seq = ["17", body(keys), "", "0"]
+                    seq = ["17", body(keys), "END P21TEST", "0"]
                     count = 1
                 self.run_menu(menu, seq)
                 self.assertEqual(len(opener.calls), count)
@@ -295,13 +301,50 @@ class MenuTest(unittest.TestCase):
                                   tuple((k, frozenset(("working",))) for k in keys))
         old = p.validate(p.Proposal(policy, tuple((k,identity(k)) for k in keys)))
         menu, store, api, out = self.setup_menu(p.State(draft=old))
-        self.run_menu(menu, ["17", body((B,)), "", "0"])
+        self.run_menu(menu, ["17", body((B,)), "END P21TEST", "0"])
         self.assertEqual(api.calls, [])  # same number / other kind
         self.assertEqual(menu.planner.proposal, old)
-        self.run_menu(menu, ["17", body((C,)), "", "ALL", "0"])
+        self.run_menu(menu, ["17", body((C,)), "END P21TEST", "ALL", "0"])
         self.assertEqual(len(api.calls), 1)
         self.assertEqual(menu.planner.proposal, old)
         self.assertEqual(store.writes, [])
+
+    def test_pasted_empty_line_or_commands_never_become_menu_input(self):
+        for malicious in (
+            [body((B,)), "", "12", "DISCARD", "10", "3", "SET"],
+            ["CANARY_INVALID", "CANCEL", "12", "DISCARD"],
+            [" "*(c.MAX_CANDIDATE_BYTES+1), "12", "DISCARD"],
+        ):
+            with self.subTest(kind=len(malicious)):
+                state = self.existing()
+                menu, store, api, out = self.setup_menu(state)
+                self.run_menu(menu, ["17", *malicious, "END P21TEST", "0"])
+                self.assertEqual(menu.planner.staged(), state)
+                self.assertEqual(store.writes, [])
+                self.assertEqual(api.calls, [])
+                self.assertNotIn("CANARY_INVALID", "\n".join(out))
+        # Blank lines inside genuine JSON are accepted as data.
+        menu, store, api, _ = self.setup_menu()
+        src = json.dumps(payload((A,B)), indent=2).replace("],", "],\n\n",1)
+        self.run_menu(menu, self.candidate_input(src)+["0","DISCARD"])
+        self.assertEqual(set(menu.planner.proposal.items()), {A,B})
+
+    def test_frame_eof_interrupt_or_fake_end_stops_without_mutation(self):
+        for exc in (EOFError, KeyboardInterrupt):
+            state = self.existing()
+            menu, store, api, out = self.setup_menu(state)
+            seq = iter(("17", body((B,)), "END FORGED", "12", "DISCARD"))
+            def read(_):
+                try:
+                    return next(seq)
+                except StopIteration:
+                    raise exc from None
+            menu.read = read
+            self.assertEqual(menu.run(), 1)
+            self.assertEqual(menu.planner.staged(), state)
+            self.assertEqual(store.writes, [])
+            self.assertEqual(api.calls, [])
+            self.assertIn("中断", "\n".join(out))
 
     def test_estimates_without_network(self):
         for n, r, expected in ((1,1,2),(5,2,7),(10,2,12),(30,2,32),(100,2,102)):

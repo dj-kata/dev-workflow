@@ -6,6 +6,7 @@ from datetime import timedelta
 import hashlib
 import json
 import re
+import secrets
 
 MAX_CANDIDATES = 100
 MAX_CANDIDATE_BYTES = 16 * 1024
@@ -165,6 +166,61 @@ def _choices(raw, candidates, p, existing):
     return events, days
 
 
+def _nonce():
+    return secrets.token_hex(4).upper()
+
+
+def read_candidate(menu):
+    """Frame untrusted multiline pasted data without interpreting its lines.
+
+    Plain input() cannot distinguish terminal paste from typed commands. A
+    random owner-entered delimiter is generated *after* starting this import,
+    not included in AI data. Empty lines and arbitrary command-like lines
+    stay inside the data frame. On size/encoding failure discard the content,
+    but consume until the same delimiter (or EOF/interruption), never pass its
+    tail to the normal menu. Keep only bounded content in memory.
+    """
+    nonce = _nonce()
+    end, cancel = f"END {nonce}", f"CANCEL {nonce}"
+    menu.say("AI候補JSON v1を一括貼付（ローカル案のみ・認可なし）。空行もデータです。")
+    menu.say(f"貼付後、本人が {end} を1行入力（取消 {cancel} / Ctrl+C）。")
+    lines = []
+    length = 0
+    count = 0
+    invalid = None
+    while True:
+        # Do not use Menu.ask: a length error would leave untrusted pasted
+        # lines queued as menu commands. Drain the entire bounded frame.
+        line = menu.read("")
+        if line == cancel:
+            return None
+        if line == end:
+            if invalid:
+                raise CandidateError(invalid)
+            return "\n".join(lines)
+        if invalid:
+            continue
+        if len(line) > MAX_CANDIDATE_BYTES:
+            lines.clear()
+            invalid = "CANDIDATE_LIMIT"
+            menu.say("候補入力の上限違反。残りの貼付データは破棄します。本人の終端入力を待ちます。")
+            continue
+        try:
+            size = len(line.encode("utf-8"))
+        except UnicodeError:
+            invalid = "CANDIDATE_SCHEMA"
+        else:
+            length += size + (1 if lines else 0)
+            count += 1
+            if length > MAX_CANDIDATE_BYTES or count > 4096:
+                invalid = "CANDIDATE_LIMIT"
+        if invalid:
+            lines.clear()
+            menu.say("候補入力の上限または形式違反。残りの貼付データは破棄します。本人の終端入力を待ちます。")
+        else:
+            lines.append(line)
+
+
 def import_candidates(menu, p):
     """Drive owner confirmation via existing Menu, Planner, PublicMetadata.
 
@@ -178,11 +234,11 @@ def import_candidates(menu, p):
     history = dict(planner.history)
     repo_history = dict(planner.repo_history)
     menu.failed_add = None  # URL-retry menu must never replay a candidate import
-    raw = menu.multiline("AI候補JSON v1を一括貼付（ローカル案のみ・認可なし）", 4096, MAX_CANDIDATE_BYTES)
-    if not raw:
-        menu.say("候補取込を取り消しました。")
-        return
     try:
+        raw = read_candidate(menu)
+        if not raw:
+            menu.say("候補取込を取り消しました。")
+            return
         candidates = parse_candidates(raw, p.load_config().repositories, p.REQUEST_EVENTS)
         old_items, old_ids = (old.items(), old.ids()) if old else ({}, {})
         # Issue and PR cannot share a repository number; reject incompatible

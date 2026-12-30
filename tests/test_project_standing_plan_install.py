@@ -23,7 +23,7 @@ FILES = (
     "tools/project_request_worker.py", "tools/project_request_ledger.py",
     "tools/project_request_git.py", "tools/project_request_witness.py",
 )
-OPTIONAL_FILES = ("tools/project_standing_remote.py",)
+OPTIONAL_FILES = ("tools/project_standing_remote.py", "tools/project_standing_candidates.py")
 SCRIPT = (ROOT / "docs/project-standing-plan.md").read_text(encoding="utf-8").split(
     "bash <<'P13_INSTALL'\n", 1)[1].split("\nP13_INSTALL", 1)[0]
 
@@ -39,7 +39,7 @@ class R13Install(unittest.TestCase):
         cls.git("init", "-q")
         cls.git("config", "user.name", "Synthetic")
         cls.git("config", "user.email", "synthetic@example.invalid")
-        for name in FILES+OPTIONAL_FILES:
+        for name in FILES + OPTIONAL_FILES:
             path = cls.repo / name
             path.parent.mkdir(exist_ok=True)
             shutil.copyfile(ROOT / name, path)
@@ -94,8 +94,9 @@ class R13Install(unittest.TestCase):
     def verify(self, directory, sha, marker=True):
         self.assertEqual(set(x.name for x in directory.iterdir()),
                          {"tools", "REVIEWED_SHA"} if marker else {"tools"})
-        present = set(subprocess.check_output(["git", "ls-tree", "--name-only",sha,"--",
-                                                *OPTIONAL_FILES],cwd=self.repo,text=True).splitlines())
+        present = set(subprocess.check_output(
+            ["git", "ls-tree", "--name-only", sha, "--", *OPTIONAL_FILES], cwd=self.repo,
+            text=True).splitlines())
         expected = FILES + tuple(name for name in OPTIONAL_FILES if name in present)
         self.assertEqual({x.name for x in (directory / "tools").iterdir()},
                          {Path(x).name for x in expected})
@@ -319,7 +320,8 @@ class R13Install(unittest.TestCase):
         # be ignored. P13 installer uses stdin, where -I protects cwd imports.
         for directory in (hostile, self.home):
             for module in ("json", "pathlib", "project_api", "project_api_budget",
-                           "project_public_budget", "project_public_budget_core", "api_budget"):
+                           "project_public_budget", "project_public_budget_core", "api_budget",
+                           "project_standing_candidates"):
                 (directory / (module + ".py")).write_text(
                     'raise RuntimeError("unexpected external import")', encoding="utf-8")
         self.env.update(PYTHONPATH=str(hostile), PYTHONUSERBASE=str(hostile))
@@ -374,9 +376,19 @@ class R13Install(unittest.TestCase):
         self.assertEqual(self._git_version(sha)[1], "b4308cc51cb11e163c5e5e5dd29061597288b8d4")
         self._reviewed_r4_transition(sha)
 
-    def test_a1b1_owner_3a1d_fixed_sha_transition_and_rollback(self):
+    def test_step18_owner_3a1d7de_to_integrated_head_and_rollback(self):
         sha = "3a1d7ded0de43efc0276a0382d9fcddd359ad1c0"
         self.assertEqual(self._git_version(sha)[1], "000ee86b752ac861b40a51fc4f2eaaa469cd7d45")
+        self._reviewed_r4_transition(sha)
+
+    def test_step18_a1b1_only_to_integrated_head_and_rollback(self):
+        sha = "f41fc14fa82dd3d35f9f9b536c4538dd5898fe02"
+        self.assertEqual(self._git_version(sha)[1], "f519321129bdf0fa2295700476c6510e42e30288")
+        self._reviewed_r4_transition(sha)
+
+    def test_step18_p21_only_to_integrated_head_and_rollback(self):
+        sha = "f0997462695514d872ae9ab495ea486f74c77e84"
+        self.assertEqual(self._git_version(sha)[1], "d1855c83c3e97ffdf7e60e75667c92a1ec82d7e9")
         self._reviewed_r4_transition(sha)
 
     def test_a1b1_module_tamper_and_missing_refuse(self):
@@ -385,8 +397,10 @@ class R13Install(unittest.TestCase):
         old = f.read_bytes()
         f.write_bytes(old + b"# tamper")
         self.assertNotEqual(self.run_script("update").returncode, 0)
+        self.assertFalse(self.backup.exists())
         f.unlink()
         self.assertNotEqual(self.run_script("update").returncode, 0)
+        self.assertFalse(self.backup.exists())
         f.write_bytes(old)
         f.chmod(0o600)
         self.assert_ok(self.run_script("update"))
@@ -402,3 +416,18 @@ class R13Install(unittest.TestCase):
         self.assertIn("A1B_JOURNAL_HOLD", result.stderr)
         self.verify(self.dest, self.old)
         self.assertEqual(self.snapshot(), before)
+
+    def test_p21_new_module_missing_or_modified_stops_update(self):
+        self.install_old()
+        module = self.dest / "tools/project_standing_candidates.py"
+        good = module.read_bytes()
+        module.unlink()
+        self.assertNotEqual(self.run_script("update").returncode, 0)
+        self.assertFalse(self.backup.exists())
+        module.write_bytes(good + b"# changed")
+        module.chmod(0o600)
+        self.assertNotEqual(self.run_script("update").returncode, 0)
+        self.assertFalse(self.backup.exists())
+        module.write_bytes(good)
+        self.assert_ok(self.run_script("update"))
+        self.verify(self.dest, self.new)

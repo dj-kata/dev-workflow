@@ -1,9 +1,12 @@
 # P13 A1a：standing policy の本人専用ローカル管理（未適用案）
 
+P21-1のメニュー17（AI候補JSON一括ローカル取込）と権限・API予算は
+[候補取込手順](project-standing-candidates.md)を参照。既存URL貼付・保存確認を維持する。
+
 関連：#60、#25。今回の CLI は **設定案の作成・読込・確認・ローカル保存のみ**。
 Environment Secret への反映・削除、停止／drain／復元、本人の認可そのもの、
 Project・Private L/W の参照、P9/P11/P12/P10 の変更は実装しない。
-GitHub の状態は匿名公開 GET で限定的に確認し、資格情報を発行・探索・利用しない。
+通常の公開対象確認は匿名公開 GET のみ。資格情報の発行・探索・実設定は行わない。
 A1b-1 の読取専用観測、未設定認証時の固定停止、開始境界再設定UIは
 [独立ガイドと設計追補](project-standing-a1b.md) を参照。
 専用認証providerの実設定・guided/autoの書込みは別レビュー・本人承認後。既存の手動運用は変わらない。
@@ -68,6 +71,7 @@ GitHub Projects 自動更新管理（A1a・ローカル案のみ）
 11. 未保存変更破棄    12. ローカル案破棄
 13. 本人適用記録表示    14. 直前失敗入力の再試行
 15. 安全上の注意・ヘルプ    16. 前回観測一覧（API使用なし）
+17. AI候補JSON一括取込（ローカル案のみ）
 18. 本人用remote状態観測（読取のみ）
 0. 終了
 ```
@@ -86,6 +90,10 @@ GitHub Projects 自動更新管理（A1a・ローカル案のみ）
   `https://github.com/dj-kata/dev-workflow/issues/1`、`https://github.com/dj-kata/sdvx_helper/pull/2`。
   同一targetの重複はまとめ、既存イベントは保持する。同じ番号でも別repoなら別対象。
   IssueとPRの同repo同番号の混同は拒否する。
+- AI候補は17でJSONを一括貼付し、画面に表示された一時END文字列を本人が入力する。選択・差分確認・
+  IMPORT_CANDIDATES後のfresh再取得までローカル案のみ。18は本人用の専用読取adapterで独立観測し、
+  認証未設定なら0GET停止。17→18→7（差分）→8（SAVE）→0（終了）の順でもローカル案のみ保存する。
+  [候補取込手順](project-standing-candidates.md)／[remote観測手順](project-standing-a1b.md)。
 - 16は同一セッション内の前回の公開観測をAPI呼出しなしで表示する。追加成功直後に
   一覧を開く場合にも16を使用できる。観測時刻・経過・取得不能・期限切れを区別し、
   現在の公開情報や認可の証拠とは見なさない。1は従来どおり公開情報をfresh再取得する。
@@ -259,6 +267,9 @@ UTCで有効な停止期限は表示不能でも内部のserver fenceとして�
 メニュー概要、差分、日時、取消、local-onlyの表示ではGETしない。
 追加・保存時のfresh確認は維持する。5件2repoなら追加7GET、保存前確認7GET、通常の一括追加＋保存14GET。
 明示一覧は別途7GET。残量0観測後は抑止、診断用GETは0。
+メニュー17は初回全候補・選択対象の再確認・8の保存の3回の独立したfresh観測。
+空案5件2repoを全選択なら7+7+7=21匿名GET。18は未設定0GET、合成専用認証で最小9 GET（最大32）。
+両認証の予算は別表示し、18の観測で17/8の公開freshを代替しない。
 既存開始時刻の保護、期限切れ、期限延長は長い注意を常時繰り返さず、差分・期限案確認・
 安全上の注意（15）に残す。長文URL貼付は最初に説明を表示し、各行の `> ` プロンプトを省略する。
 空行・CANCEL・EOF・Ctrl+Cの扱いは維持。全操作後に日本語の結果・対象件数を表示し、
@@ -281,6 +292,10 @@ checkoutに未取得のcommitは先に公開repoから取得する。読み取�
 |---|---|---|
 | #68 独立レビュー版 | `43e401b8df10cf351e83e697158e74fe86ad0ff2` | `0530d3f10ade4f7bf5e18aade5c862b8e32a6750` |
 | #67/#68 マージ後の統合版 | `c72eb61ee51433dfaeebf51cfba9e3b5c28d0c8f` | `723a30e17d85278de5d5b2dad4a18b5163b6ac1c` |
+| P19導入版 | `3a1d7ded0de43efc0276a0382d9fcddd359ad1c0` | `000ee86b752ac861b40a51fc4f2eaaa469cd7d45` |
+| #77単独レビュー版 | `f41fc14fa82dd3d35f9f9b536c4538dd5898fe02` | `f519321129bdf0fa2295700476c6510e42e30288` |
+| #77マージ後main | `3ecbb0dffed30da0ae852f27177ad5bed2780a06` | `f519321129bdf0fa2295700476c6510e42e30288` |
+| #76単独レビュー版 | `f0997462695514d872ae9ab495ea486f74c77e84` | `d1855c83c3e97ffdf7e60e75667c92a1ec82d7e9` |
 
 P19 PR1ではP17と共有する予算・時刻・ヘッダー検証コードを開発時の同一生成範囲として
 両CLIへ組み込み、回帰試験で一致を確認する。実行時に新たな共通helperをimportする方式より、
@@ -330,7 +345,7 @@ files = (
     "tools/project_request_worker.py", "tools/project_request_ledger.py",
     "tools/project_request_git.py", "tools/project_request_witness.py",
 )
-optional_files = ("tools/project_standing_remote.py",)
+optional_files = ("tools/project_standing_remote.py", "tools/project_standing_candidates.py")
 home = Path.home()
 lib = home / ".local/lib"
 dest = lib / "dev-workflow-p13-plan"

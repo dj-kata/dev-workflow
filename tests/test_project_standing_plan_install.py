@@ -381,14 +381,26 @@ class R13Install(unittest.TestCase):
         self.assertEqual(self._git_version(sha)[1], "000ee86b752ac861b40a51fc4f2eaaa469cd7d45")
         self._reviewed_r4_transition(sha)
 
+    def test_step18_a1b1_only_to_integrated_head_and_rollback(self):
+        sha = "f41fc14fa82dd3d35f9f9b536c4538dd5898fe02"
+        self.assertEqual(self._git_version(sha)[1], "f519321129bdf0fa2295700476c6510e42e30288")
+        self._reviewed_r4_transition(sha)
+
+    def test_step18_p21_only_to_integrated_head_and_rollback(self):
+        sha = "f0997462695514d872ae9ab495ea486f74c77e84"
+        self.assertEqual(self._git_version(sha)[1], "d1855c83c3e97ffdf7e60e75667c92a1ec82d7e9")
+        self._reviewed_r4_transition(sha)
+
     def test_a1b1_module_tamper_and_missing_refuse(self):
         self.install_old()
         f = self.dest / "tools/project_standing_remote.py"
         old = f.read_bytes()
         f.write_bytes(old + b"# tamper")
         self.assertNotEqual(self.run_script("update").returncode, 0)
+        self.assertFalse(self.backup.exists())
         f.unlink()
         self.assertNotEqual(self.run_script("update").returncode, 0)
+        self.assertFalse(self.backup.exists())
         f.write_bytes(old)
         f.chmod(0o600)
         self.assert_ok(self.run_script("update"))
@@ -416,3 +428,6 @@ class R13Install(unittest.TestCase):
         module.chmod(0o600)
         self.assertNotEqual(self.run_script("update").returncode, 0)
         self.assertFalse(self.backup.exists())
+        module.write_bytes(good)
+        self.assert_ok(self.run_script("update"))
+        self.verify(self.dest, self.new)

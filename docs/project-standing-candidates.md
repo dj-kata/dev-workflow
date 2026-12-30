@@ -173,7 +173,8 @@ P19先行設計の本人認証による状態snapshot/停止drain/復旧確認�
 ## 配布・更新・rollback
 
 新規の専用モジュール project_standing_candidates.py をレビュー済みSHAの既知ファイル集合に追加。
-旧11ファイル版と新12ファイル版で、固定commit/treeごとの正規ファイル集合を確認する
+基本11ファイル、単独版12ファイル、A1b-1統合版13ファイル（remote/candidates双方）で、
+固定commit/treeごとの正規ファイル集合を確認する
 [P13手順](project-standing-plan.md)。P20は必須依存ではない。state schemaは変更なし、
 owner.lock/既存記録/資格情報と独立の固定パス・Windowsショートカットを保全する。
 承認前の本人環境更新、実候補投稿、Project操作、設定/Secret操作なし。

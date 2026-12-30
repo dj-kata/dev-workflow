@@ -335,6 +335,57 @@ class OwnerTests(unittest.TestCase):
         self.assertFalse(self.state.exists())
 
 
+    def test_integrated_candidate_remote_diff_save_and_restart(self):
+        from unittest.mock import patch
+        from test_project_standing_plan import B
+        from test_project_standing_candidates import body, c
+
+        before = self.snapshot()
+        public = FakeAPI()
+        remote = adapter(FakeOpener(fixture()[0]))
+        commands = iter(["17", body((A, B)), "END P21TEST", "ALL",
+                         "SUGGESTED SUGGESTED", "IMPORT_CANDIDATES",
+                         "18", "7", "8", "SAVE", "16", "0"])
+        out = []
+        with patch.object(c, "_nonce", return_value="P21TEST"), p.LocalStore(self.p13) as store:
+            menu = p.Menu(store, public, read=lambda _: next(commands), write=out.append,
+                          now=lambda: NOW, remote_adapter=remote, remote_home=self.home)
+            self.assertEqual(menu.run(), 0)
+            self.assertEqual(list(commands), [])
+            saved = store.load()
+            self.assertEqual(set(saved.draft.items()), {A, B})
+            self.assertIsNone(saved.known)
+            self.assertIsNone(saved.last_applied)
+            self.assertFalse((self.p13 / r.FUTURE_JOURNAL).exists())
+        self.assertEqual(remote.calls, 9)
+        self.assertEqual([set(keys) for keys in public.calls], [{A, B}] * 3)
+        text = "\n".join(out)
+        self.assertIn("DISABLED_LOCAL_OR_REMOTE_RECHECK", text)
+        self.assertIn("ローカル案を保存", text)
+        self.assertNotIn(TOKEN, text)
+        self.assertIn("17. AI候補JSON一括取込（ローカル案のみ）", text)
+        self.assertIn("18. 本人用remote状態観測（読取のみ）", text)
+
+        # A new menu process/session sees the saved draft but not old
+        # public observations; no provider must stop without remote GET.
+        public2 = FakeAPI()
+        remote2 = adapter(FakeOpener(fixture()[0]), credential=r.dedicated_credential)
+        commands = iter(["16", "18", "0"])
+        out = []
+        with p.LocalStore(self.p13) as store:
+            menu = p.Menu(store, public2, read=lambda _: next(commands), write=out.append,
+                          now=lambda: NOW, remote_adapter=remote2, remote_home=self.home)
+            self.assertEqual(menu.run(), 0)
+            self.assertEqual(store.load(), saved)
+            self.assertEqual(list(commands), [])
+        text = "\n".join(out)
+        self.assertEqual(text.count("前回観測なし"), 2)
+        self.assertIn("REMOTE_AUTH_NOT_CONFIGURED", text)
+        self.assertEqual(remote2.calls, 0)
+        self.assertEqual(public2.calls, [])
+        self.assertEqual(before, self.snapshot())
+
+
 class BoundaryTests(unittest.TestCase):
     def test_boundary_only_maintains_end_scope_identity_and_cancellation(self):
         api=FakeAPI()

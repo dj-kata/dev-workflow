@@ -23,6 +23,7 @@ FILES = (
     "tools/project_request_worker.py", "tools/project_request_ledger.py",
     "tools/project_request_git.py", "tools/project_request_witness.py",
 )
+OPTIONAL_FILES = ("tools/project_standing_remote.py",)
 SCRIPT = (ROOT / "docs/project-standing-plan.md").read_text(encoding="utf-8").split(
     "bash <<'P13_INSTALL'\n", 1)[1].split("\nP13_INSTALL", 1)[0]
 
@@ -38,7 +39,7 @@ class R13Install(unittest.TestCase):
         cls.git("init", "-q")
         cls.git("config", "user.name", "Synthetic")
         cls.git("config", "user.email", "synthetic@example.invalid")
-        for name in FILES:
+        for name in FILES+OPTIONAL_FILES:
             path = cls.repo / name
             path.parent.mkdir(exist_ok=True)
             shutil.copyfile(ROOT / name, path)
@@ -93,9 +94,12 @@ class R13Install(unittest.TestCase):
     def verify(self, directory, sha, marker=True):
         self.assertEqual(set(x.name for x in directory.iterdir()),
                          {"tools", "REVIEWED_SHA"} if marker else {"tools"})
+        present = set(subprocess.check_output(["git", "ls-tree", "--name-only",sha,"--",
+                                                *OPTIONAL_FILES],cwd=self.repo,text=True).splitlines())
+        expected = FILES + tuple(name for name in OPTIONAL_FILES if name in present)
         self.assertEqual({x.name for x in (directory / "tools").iterdir()},
-                         {Path(x).name for x in FILES})
-        for name in FILES:
+                         {Path(x).name for x in expected})
+        for name in expected:
             self.assertEqual((directory / name).read_bytes(),
                              subprocess.check_output(["git", "show", sha + ":" + name],
                                                      cwd=self.repo))
@@ -369,3 +373,32 @@ class R13Install(unittest.TestCase):
         sha = "88d70c09cefd4177f94665674121d526d2ef9e12"
         self.assertEqual(self._git_version(sha)[1], "b4308cc51cb11e163c5e5e5dd29061597288b8d4")
         self._reviewed_r4_transition(sha)
+
+    def test_a1b1_owner_3a1d_fixed_sha_transition_and_rollback(self):
+        sha = "3a1d7ded0de43efc0276a0382d9fcddd359ad1c0"
+        self.assertEqual(self._git_version(sha)[1], "000ee86b752ac861b40a51fc4f2eaaa469cd7d45")
+        self._reviewed_r4_transition(sha)
+
+    def test_a1b1_module_tamper_and_missing_refuse(self):
+        self.install_old()
+        f = self.dest / "tools/project_standing_remote.py"
+        old = f.read_bytes()
+        f.write_bytes(old + b"# tamper")
+        self.assertNotEqual(self.run_script("update").returncode, 0)
+        f.unlink()
+        self.assertNotEqual(self.run_script("update").returncode, 0)
+        f.write_bytes(old)
+        f.chmod(0o600)
+        self.assert_ok(self.run_script("update"))
+
+    def test_a1b1_future_journal_blocks_install_changes(self):
+        self.install_old()
+        hold = self.state / "a1b-transaction.json"
+        hold.write_text("{}", encoding="utf-8")
+        hold.chmod(0o600)
+        before = self.snapshot()
+        result = self.run_script("update")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("A1B_JOURNAL_HOLD", result.stderr)
+        self.verify(self.dest, self.old)
+        self.assertEqual(self.snapshot(), before)

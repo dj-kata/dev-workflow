@@ -4,7 +4,9 @@
 Environment Secret への反映・削除、停止／drain／復元、本人の認可そのもの、
 Project・Private L/W の参照、P9/P11/P12/P10 の変更は実装しない。
 GitHub の状態は匿名公開 GET で限定的に確認し、資格情報を発行・探索・利用しない。
-A1b の実運用は別レビュー・本人承認後に検討する。既存の手動運用は変わらない。
+A1b-1 の読取専用観測、未設定認証時の固定停止、開始境界再設定UIは
+[独立ガイドと設計追補](project-standing-a1b.md) を参照。
+専用認証providerの実設定・guided/autoの書込みは別レビュー・本人承認後。既存の手動運用は変わらない。
 
 ## 独立配置（本人が独立レビュー後に行う）
 
@@ -16,12 +18,14 @@ CLIは同一OS主体やrootを防御する署名認証ではない。
 
 owner専用WSLの reviewed repository checkout から、末尾の「固定SHA導入・更新・rollback」の
 一括手順を使う。初回は `MODE=install`、本人が独立レビュー済みの完全SHA/treeを指定する。
-11ファイルと版記録 `REVIEWED_SHA` を一緒に配置し、固定パスで起動検査する。
+基本11ファイル・その固定SHAに存在する明示追加モジュールと版記録 `REVIEWED_SHA` を一緒に配置し、固定パスで起動検査する。
 このPRでは実環境へのインストールは行わない。
 
 現行 `StandingPolicy.parse` と event/allowlist/timestamp の検証を再利用するため
 上記の管理元モジュールを独立配置に含める。それらの worker/ledger 実行関数には到達しない。
-Python 標準ライブラリのみ。PAT、gh、専用GH_CONFIG_DIR、P12のjournal/lock、P10のreader/floorは使用しない。
+Python 標準ライブラリのみ。A1aはPAT、gh、専用GH_CONFIG_DIR、P12のjournal/lock、P10のreader/floorを使用しない。
+A1b-1観測だけは既存P12 owner.lockとpending状態を読取・排他確認する（新規作成/変更なし）。
+実credential providerの登録は未実装、初期状態では認証不明のまま0GETで停止する。
 状態は owner の WSL home 内の `~/.local/state/dev-workflow-p13-plan/state.json`、
 専用の `owner.lock` のみ。P13専用dirを 0700、ファイルを0600で新規作成する。
 symlink、hardlink、owner/permission不一致、破損、別プロセスlockを拒否する。
@@ -64,6 +68,7 @@ GitHub Projects 自動更新管理（A1a・ローカル案のみ）
 11. 未保存変更破棄    12. ローカル案破棄
 13. 本人適用記録表示    14. 直前失敗入力の再試行
 15. 安全上の注意・ヘルプ    16. 前回観測一覧（API使用なし）
+18. 本人用remote状態観測（読取のみ）
 0. 終了
 ```
 
@@ -225,6 +230,14 @@ GET省略は未照会として明示します。過去の固定コード
 共有枠の予約ではありません。不足時は不要なGETを抑制し、期限経過後等の再取得は
 本人の明示操作によります。認証へfallbackしません。
 進捗表示、固定診断のために追加GETは行いません。
+R8では見積り開始時に残量・上限と最終観測からの経過秒数を併記し、確定残量ではないと明示します。
+不明時には従来の `QUOTA_*` 診断に加え、未観測、5分超過、リセット予定経過、
+時計変化、ヘッダー欠落・不正、resource不一致を固定文言で区別します。
+スリープ等によるwall clockとmonotonicの不整合は安全側の不明扱いとし、
+次の正常な必須GETで改めて観測します（server fenceは解除しません）。
+通常時は制限種別・Retry-After・再試行時刻の不明表示を省略し、残量、観測時刻、
+リセット予定、取得量を表示します。制限・異常時の診断は維持します。
+同一セッションの見積り不足時の0GET停止、RECHECKの明示確認、保存時のfresh確認は変更しません。
 UTCとJSTの両方で表示可能な時刻のみを予算情報に採用します。範囲外の時刻は固定診断・残量不明とし、
 UTCで有効な停止期限は表示不能でも内部のserver fenceとして維持します。
 他のヘッダーが不正でも、有効な残量0・Retry-Afterによる停止を解除しません。
@@ -271,7 +284,7 @@ checkoutに未取得のcommitは先に公開repoから取得する。読み取�
 
 P19 PR1ではP17と共有する予算・時刻・ヘッダー検証コードを開発時の同一生成範囲として
 両CLIへ組み込み、回帰試験で一致を確認する。実行時に新たな共通helperをimportする方式より、
-P13の既存11ファイル・P17の単一ファイル、固定パス、既存起動引数、別版の独立配置、
+P13の基本11ファイル＋版ごとの明示追加モジュール・P17の単一ファイル、固定パス、既存起動引数、別版の独立配置、
 旧版切り戻しを小さな変更で維持できる。既存P13の実行引数 `-E -s -B` は変えない。
 インストーラ本体の標準入力コードだけは `-I -B` で起動し、cwdやPYTHONPATHを隔離する。
 既存の検証済みディレクトリからのみ明示的に旧LocalStoreを読み込み、
@@ -281,7 +294,7 @@ P13の既存11ファイル・P17の単一ファイル、固定パス、既存起
 - 初回：MODE=install、OLD_SHA/OLD_TREEは使用しない。
   既存配置も専用stateディレクトリも存在しない場合だけ初回処理する。
 - 更新：MODE=update、OLD_*は実際の承認済み旧版、NEW_*は承認済み新版。
-  旧版の版記録あり・なし両方に対応し、全11ファイルの内容は常に照合する。
+  旧版の版記録あり・なし両方に対応し、全配布ファイルの内容は常に照合する。
 - rollback：MODE=rollback、OLD_*に現在の新版、NEW_*に戻す承認済み旧版を指定。
   置換前に保存した同一SHAのbackupを全照合し、同じ方式で新しい旧版stageを生成する。
   バージョン遡行が状態schemaと安全性の面で許容されることを本人が先に判断する。
@@ -293,7 +306,7 @@ P13の既存11ファイル・P17の単一ファイル、固定パス、既存起
 あることを要求する。未知ファイル（`__pycache__` を含む）や内容差分、壊れたmarker、
 symlink、hardlink、不正owner/permissionは停止理由であり、除外や一括chmodで回避しない。
 確認用の旧SHA/archiveに対し、markerが存在する場合だけ完全SHA＋末尾LFを正確に要求する。
-旧版の従来手順によりmarkerがない場合も11ファイルの照合は省略しない。
+旧版の従来手順によりmarkerがない場合も配布ファイル全体の照合は省略しない。
 
 ```bash
 bash <<'P13_INSTALL'
@@ -317,6 +330,7 @@ files = (
     "tools/project_request_worker.py", "tools/project_request_ledger.py",
     "tools/project_request_git.py", "tools/project_request_witness.py",
 )
+optional_files = ("tools/project_standing_remote.py",)
 home = Path.home()
 lib = home / ".local/lib"
 dest = lib / "dev-workflow-p13-plan"
@@ -367,15 +381,20 @@ def pinned(sha, tree):
 def archive(sha):
     # Do not extract arbitrary member paths or links. Materialize only the
     # exact reviewed distribution from git archive into private stages.
+    # Old approved versions do not have the A1b module; only explicitly
+    # named additions are allowed for a pinned tree. No directory glob.
+    present = set(git("ls-tree", "--name-only", sha, "--", *optional_files).decode("ascii").splitlines())
+    require(present <= set(optional_files), "ARCHIVE_UNSAFE")
+    wanted = files + tuple(name for name in optional_files if name in present)
     result = {}
-    with tarfile.open(fileobj=io.BytesIO(git("archive", sha, *files)), mode="r:") as tar:
+    with tarfile.open(fileobj=io.BytesIO(git("archive", sha, *wanted)), mode="r:") as tar:
         for member in tar:
             if member.name == "tools" and member.isdir():
                 continue
-            require(member.name in files and member.isfile() and member.name not in result,
+            require(member.name in wanted and member.isfile() and member.name not in result,
                     "ARCHIVE_UNSAFE")
             result[member.name] = tar.extractfile(member).read()
-    require(set(result) == set(files), "ARCHIVE_INCOMPLETE")
+    require(set(result) == set(wanted), "ARCHIVE_INCOMPLETE")
     return result
 
 def verify(path, content, sha, *, legacy=False):
@@ -385,7 +404,7 @@ def verify(path, content, sha, *, legacy=False):
     entries = {entry.name for entry in path.iterdir()}
     require(entries == root_expected or legacy and entries == {"tools"}, "UNKNOWN_FILE")
     require({entry.name for entry in (path / "tools").iterdir()} ==
-            {Path(name).name for name in files}, "UNKNOWN_FILE")
+            {Path(name).name for name in content}, "UNKNOWN_FILE")
     for name, expected in content.items():
         f = path / name
         check_file(f)
@@ -434,6 +453,7 @@ elif mode == "recover":
     from project_standing_plan import LocalStore
     with LocalStore(state) as store:
         store.load()
+        require(not exists(state / "a1b-transaction.json"), "A1B_JOURNAL_HOLD")
         store.check_lock()
         lock_after = os.fstat(store.lock)
         require((lock_before.st_dev, lock_before.st_ino) ==
@@ -462,6 +482,7 @@ else:
     from project_standing_plan import LocalStore
     with LocalStore(state) as store:
         store.load()  # validates old state without any save
+        require(not exists(state / "a1b-transaction.json"), "A1B_JOURNAL_HOLD")
         store.check_lock()
         lock_after = os.fstat(store.lock)
         require((lock_before.st_dev, lock_before.st_ino) ==
@@ -501,6 +522,7 @@ P13_INSTALL
 正常終了は完全SHAの表示とhelp/statusの成功を確認する。初回statusだけは専用state dirと
 owner.lockを新規作成し得る。更新・rollbackはそれらを既存のまま利用し、`state.json` が
 未作成なら未作成のまま。保存済み案・既知policy・本人申告済み適用記録は変更しない。
+将来の取引journal名が存在する場合は更新/rollback/recoverを停止する（A1b-1は作成しない）。
 P10/P12、DPAPI、reader、journal、floor、認可設定には触れない。既存Windowsショートカット
 （固定パス、引数、Enter終了待ち）は変更不要。本人がmenuと従来の状態の再読込を確認する。
 
@@ -512,10 +534,10 @@ SHA/tree不一致、変更・余分なファイル、権限、破損state、別�
 自動復旧を保証しない。状態と実行ディレクトリは別なのでstateを上書きしない。
 destが消えた場合も空dirやmarkerを手作りせず、すべてのP13プロセスを終了し、
 上記と同じheredocで MODE=recover、NEW_* にbackupの本人承認済み完全SHA/treeを指定する
-（OLD_*は使用しない）。旧版backupを11ファイル・marker（従来版はなし）・権限まで全照合し、
+（OLD_*は使用しない）。旧版backupを配布ファイル全体・marker（従来版はなし）・権限まで全照合し、
 検証済みbackupのCLIで既存LocalStore lockを取得してstateを検証する。新規stageを同一filesystemで
 destにrenameし、backup自体は保全する。検証・復旧が不能なら保全したまま停止する。
-destが存在する場合も版と11ファイル全体を照合し、不明な状態を正常扱いしない。
+destが存在する場合も版と全配布ファイルを照合し、不明な状態を正常扱いしない。
 help/status失敗後は保全した旧版へ上記rollbackを行える（状態互換性の本人確認が必要）。
 再度の更新で同名backupが残る場合、本人が完全照合した上で別名の保全場所へ移動する。
 自動削除や上書きはしない。

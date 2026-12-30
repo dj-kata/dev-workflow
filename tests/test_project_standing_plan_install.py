@@ -23,7 +23,7 @@ FILES = (
     "tools/project_request_worker.py", "tools/project_request_ledger.py",
     "tools/project_request_git.py", "tools/project_request_witness.py",
 )
-OPTIONAL_FILES = ("tools/project_standing_candidates.py",)
+OPTIONAL_FILES = ("tools/project_standing_remote.py", "tools/project_standing_candidates.py")
 SCRIPT = (ROOT / "docs/project-standing-plan.md").read_text(encoding="utf-8").split(
     "bash <<'P13_INSTALL'\n", 1)[1].split("\nP13_INSTALL", 1)[0]
 
@@ -376,14 +376,38 @@ class R13Install(unittest.TestCase):
         self.assertEqual(self._git_version(sha)[1], "b4308cc51cb11e163c5e5e5dd29061597288b8d4")
         self._reviewed_r4_transition(sha)
 
-    def test_p21_owner_3a1d7de_to_head_and_rollback_mixed_versions(self):
+    def test_step18_owner_3a1d7de_to_integrated_head_and_rollback(self):
         sha = "3a1d7ded0de43efc0276a0382d9fcddd359ad1c0"
         self.assertEqual(self._git_version(sha)[1], "000ee86b752ac861b40a51fc4f2eaaa469cd7d45")
         self._reviewed_r4_transition(sha)
 
+    def test_a1b1_module_tamper_and_missing_refuse(self):
+        self.install_old()
+        f = self.dest / "tools/project_standing_remote.py"
+        old = f.read_bytes()
+        f.write_bytes(old + b"# tamper")
+        self.assertNotEqual(self.run_script("update").returncode, 0)
+        f.unlink()
+        self.assertNotEqual(self.run_script("update").returncode, 0)
+        f.write_bytes(old)
+        f.chmod(0o600)
+        self.assert_ok(self.run_script("update"))
+
+    def test_a1b1_future_journal_blocks_install_changes(self):
+        self.install_old()
+        hold = self.state / "a1b-transaction.json"
+        hold.write_text("{}", encoding="utf-8")
+        hold.chmod(0o600)
+        before = self.snapshot()
+        result = self.run_script("update")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("A1B_JOURNAL_HOLD", result.stderr)
+        self.verify(self.dest, self.old)
+        self.assertEqual(self.snapshot(), before)
+
     def test_p21_new_module_missing_or_modified_stops_update(self):
         self.install_old()
-        module = self.dest / OPTIONAL_FILES[0]
+        module = self.dest / "tools/project_standing_candidates.py"
         good = module.read_bytes()
         module.unlink()
         self.assertNotEqual(self.run_script("update").returncode, 0)

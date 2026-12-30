@@ -23,6 +23,7 @@ FILES = (
     "tools/project_request_worker.py", "tools/project_request_ledger.py",
     "tools/project_request_git.py", "tools/project_request_witness.py",
 )
+OPTIONAL_FILES = ("tools/project_standing_candidates.py",)
 SCRIPT = (ROOT / "docs/project-standing-plan.md").read_text(encoding="utf-8").split(
     "bash <<'P13_INSTALL'\n", 1)[1].split("\nP13_INSTALL", 1)[0]
 
@@ -38,7 +39,7 @@ class R13Install(unittest.TestCase):
         cls.git("init", "-q")
         cls.git("config", "user.name", "Synthetic")
         cls.git("config", "user.email", "synthetic@example.invalid")
-        for name in FILES:
+        for name in FILES + OPTIONAL_FILES:
             path = cls.repo / name
             path.parent.mkdir(exist_ok=True)
             shutil.copyfile(ROOT / name, path)
@@ -93,9 +94,13 @@ class R13Install(unittest.TestCase):
     def verify(self, directory, sha, marker=True):
         self.assertEqual(set(x.name for x in directory.iterdir()),
                          {"tools", "REVIEWED_SHA"} if marker else {"tools"})
+        present = set(subprocess.check_output(
+            ["git", "ls-tree", "--name-only", sha, "--", *OPTIONAL_FILES], cwd=self.repo,
+            text=True).splitlines())
+        expected = FILES + tuple(name for name in OPTIONAL_FILES if name in present)
         self.assertEqual({x.name for x in (directory / "tools").iterdir()},
-                         {Path(x).name for x in FILES})
-        for name in FILES:
+                         {Path(x).name for x in expected})
+        for name in expected:
             self.assertEqual((directory / name).read_bytes(),
                              subprocess.check_output(["git", "show", sha + ":" + name],
                                                      cwd=self.repo))
@@ -315,7 +320,8 @@ class R13Install(unittest.TestCase):
         # be ignored. P13 installer uses stdin, where -I protects cwd imports.
         for directory in (hostile, self.home):
             for module in ("json", "pathlib", "project_api", "project_api_budget",
-                           "project_public_budget", "project_public_budget_core", "api_budget"):
+                           "project_public_budget", "project_public_budget_core", "api_budget",
+                           "project_standing_candidates"):
                 (directory / (module + ".py")).write_text(
                     'raise RuntimeError("unexpected external import")', encoding="utf-8")
         self.env.update(PYTHONPATH=str(hostile), PYTHONUSERBASE=str(hostile))
@@ -369,3 +375,20 @@ class R13Install(unittest.TestCase):
         sha = "88d70c09cefd4177f94665674121d526d2ef9e12"
         self.assertEqual(self._git_version(sha)[1], "b4308cc51cb11e163c5e5e5dd29061597288b8d4")
         self._reviewed_r4_transition(sha)
+
+    def test_p21_owner_3a1d7de_to_head_and_rollback_mixed_versions(self):
+        sha = "3a1d7ded0de43efc0276a0382d9fcddd359ad1c0"
+        self.assertEqual(self._git_version(sha)[1], "000ee86b752ac861b40a51fc4f2eaaa469cd7d45")
+        self._reviewed_r4_transition(sha)
+
+    def test_p21_new_module_missing_or_modified_stops_update(self):
+        self.install_old()
+        module = self.dest / OPTIONAL_FILES[0]
+        good = module.read_bytes()
+        module.unlink()
+        self.assertNotEqual(self.run_script("update").returncode, 0)
+        self.assertFalse(self.backup.exists())
+        module.write_bytes(good + b"# changed")
+        module.chmod(0o600)
+        self.assertNotEqual(self.run_script("update").returncode, 0)
+        self.assertFalse(self.backup.exists())

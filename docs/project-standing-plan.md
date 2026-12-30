@@ -1,5 +1,8 @@
 # P13 A1a：standing policy の本人専用ローカル管理（未適用案）
 
+P21-1のメニュー17（AI候補JSON一括ローカル取込）と権限・API予算は
+[候補取込手順](project-standing-candidates.md)を参照。既存URL貼付・保存確認を維持する。
+
 関連：#60、#25。今回の CLI は **設定案の作成・読込・確認・ローカル保存のみ**。
 Environment Secret への反映・削除、停止／drain／復元、本人の認可そのもの、
 Project・Private L/W の参照、P9/P11/P12/P10 の変更は実装しない。
@@ -16,7 +19,7 @@ CLIは同一OS主体やrootを防御する署名認証ではない。
 
 owner専用WSLの reviewed repository checkout から、末尾の「固定SHA導入・更新・rollback」の
 一括手順を使う。初回は `MODE=install`、本人が独立レビュー済みの完全SHA/treeを指定する。
-11ファイルと版記録 `REVIEWED_SHA` を一緒に配置し、固定パスで起動検査する。
+承認済み版の必須11ファイルと該当版の既知追加モジュール、版記録 `REVIEWED_SHA` を一緒に配置し、固定パスで起動検査する。
 このPRでは実環境へのインストールは行わない。
 
 現行 `StandingPolicy.parse` と event/allowlist/timestamp の検証を再利用するため
@@ -281,7 +284,7 @@ P13の既存11ファイル・P17の単一ファイル、固定パス、既存起
 - 初回：MODE=install、OLD_SHA/OLD_TREEは使用しない。
   既存配置も専用stateディレクトリも存在しない場合だけ初回処理する。
 - 更新：MODE=update、OLD_*は実際の承認済み旧版、NEW_*は承認済み新版。
-  旧版の版記録あり・なし両方に対応し、全11ファイルの内容は常に照合する。
+  旧版の版記録あり・なし両方に対応し、当該版の全配布ファイルの内容は常に照合する。
 - rollback：MODE=rollback、OLD_*に現在の新版、NEW_*に戻す承認済み旧版を指定。
   置換前に保存した同一SHAのbackupを全照合し、同じ方式で新しい旧版stageを生成する。
   バージョン遡行が状態schemaと安全性の面で許容されることを本人が先に判断する。
@@ -293,7 +296,7 @@ P13の既存11ファイル・P17の単一ファイル、固定パス、既存起
 あることを要求する。未知ファイル（`__pycache__` を含む）や内容差分、壊れたmarker、
 symlink、hardlink、不正owner/permissionは停止理由であり、除外や一括chmodで回避しない。
 確認用の旧SHA/archiveに対し、markerが存在する場合だけ完全SHA＋末尾LFを正確に要求する。
-旧版の従来手順によりmarkerがない場合も11ファイルの照合は省略しない。
+旧版の従来手順によりmarkerがない場合も当該版の全配布ファイルの照合は省略しない。
 
 ```bash
 bash <<'P13_INSTALL'
@@ -316,6 +319,9 @@ files = (
     "tools/project_diagnostics.py", "tools/project_request_ingress.py",
     "tools/project_request_worker.py", "tools/project_request_ledger.py",
     "tools/project_request_git.py", "tools/project_request_witness.py",
+)
+optional_files = (
+    "tools/project_standing_candidates.py",
 )
 home = Path.home()
 lib = home / ".local/lib"
@@ -367,15 +373,18 @@ def pinned(sha, tree):
 def archive(sha):
     # Do not extract arbitrary member paths or links. Materialize only the
     # exact reviewed distribution from git archive into private stages.
+    present = set(git("ls-tree", "--name-only", sha, "--", *optional_files).decode("ascii").splitlines())
+    require(present <= set(optional_files), "ARCHIVE_UNSAFE")
+    wanted = files + tuple(name for name in optional_files if name in present)
     result = {}
-    with tarfile.open(fileobj=io.BytesIO(git("archive", sha, *files)), mode="r:") as tar:
+    with tarfile.open(fileobj=io.BytesIO(git("archive", sha, *wanted)), mode="r:") as tar:
         for member in tar:
             if member.name == "tools" and member.isdir():
                 continue
-            require(member.name in files and member.isfile() and member.name not in result,
+            require(member.name in wanted and member.isfile() and member.name not in result,
                     "ARCHIVE_UNSAFE")
             result[member.name] = tar.extractfile(member).read()
-    require(set(result) == set(files), "ARCHIVE_INCOMPLETE")
+    require(set(result) == set(wanted), "ARCHIVE_INCOMPLETE")
     return result
 
 def verify(path, content, sha, *, legacy=False):
@@ -385,7 +394,7 @@ def verify(path, content, sha, *, legacy=False):
     entries = {entry.name for entry in path.iterdir()}
     require(entries == root_expected or legacy and entries == {"tools"}, "UNKNOWN_FILE")
     require({entry.name for entry in (path / "tools").iterdir()} ==
-            {Path(name).name for name in files}, "UNKNOWN_FILE")
+            {Path(name).name for name in content}, "UNKNOWN_FILE")
     for name, expected in content.items():
         f = path / name
         check_file(f)
@@ -512,10 +521,10 @@ SHA/tree不一致、変更・余分なファイル、権限、破損state、別�
 自動復旧を保証しない。状態と実行ディレクトリは別なのでstateを上書きしない。
 destが消えた場合も空dirやmarkerを手作りせず、すべてのP13プロセスを終了し、
 上記と同じheredocで MODE=recover、NEW_* にbackupの本人承認済み完全SHA/treeを指定する
-（OLD_*は使用しない）。旧版backupを11ファイル・marker（従来版はなし）・権限まで全照合し、
+（OLD_*は使用しない）。旧版backupを当該版の全配布ファイル・marker（従来版はなし）・権限まで全照合し、
 検証済みbackupのCLIで既存LocalStore lockを取得してstateを検証する。新規stageを同一filesystemで
 destにrenameし、backup自体は保全する。検証・復旧が不能なら保全したまま停止する。
-destが存在する場合も版と11ファイル全体を照合し、不明な状態を正常扱いしない。
+destが存在する場合も版と当該版の全配布ファイルを照合し、不明な状態を正常扱いしない。
 help/status失敗後は保全した旧版へ上記rollbackを行える（状態互換性の本人確認が必要）。
 再度の更新で同名backupが残る場合、本人が完全照合した上で別名の保全場所へ移動する。
 自動削除や上書きはしない。

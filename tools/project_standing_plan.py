@@ -32,6 +32,16 @@ except ImportError:
     from project_request_worker import StandingPolicy, Rejected, MAX_ITEMS, MAX_POLICY_BYTES, timestamp, json_exact
     from project_request_ingress import REQUEST_EVENTS
 
+# Candidate importer is a reviewed sibling in the pinned distribution.
+# Fail closed with a fixed diagnostic if it is absent.
+try:
+    if __package__:
+        from .project_standing_candidates import import_candidates
+    else:
+        from project_standing_candidates import import_candidates
+except ImportError:
+    import_candidates = None
+
 UTC = timezone.utc
 JST = timezone(timedelta(hours=9))
 START_MARGIN = timedelta(minutes=5)
@@ -1321,6 +1331,18 @@ def diff_lines(base, plan):
 
 
 ERRORS = {
+    "CANDIDATE_SCHEMA": "候補JSON v1の固定keys・型・イベント・日数を確認してください。",
+    "CANDIDATE_LIMIT": "候補は1〜100入力・UTF-8 16KiB以内。",
+    "CANDIDATE_DUPLICATE_KEY": "JSON objectの重複keyは拒否します。",
+    "CANDIDATE_NOT_ALLOWED": "allowlist外の候補を含むため全体を拒否します。",
+    "CANDIDATE_RELATION": "方式Dはexplicit / parent=nullのみ。",
+    "CANDIDATE_KIND_CONFLICT": "同じリポジトリ番号でIssue/PRが競合。",
+    "CANDIDATE_SELECTION": "新規候補番号・イベント・日数（既存期限KEEP）を明示してください。",
+    "CANDIDATE_KEEP_WINDOW": "既存の終了期限の変更はメニュー5で個別確認してください。",
+    "CANDIDATE_CHANGED": "選択・ローカル案・候補が変化しました。再確認してください。",
+    "CANDIDATE_RECHECK": "公開確認が不完全または変化。候補全体未取込。",
+    "CANDIDATE_MODULE_MISSING": "承認済み配布版を再確認してください。",
+
     "NEW_OR_IMPORT": "先に新規案作成または明示importを行ってください。",
     "IMPORT_OR_DISCARD_FIRST": "既存案が存在します。新規初期化では上書きしません。",
     "STATE_CORRUPT": "保存ファイル破損。元ファイルを保全して本人が復旧してください。自動初期化しません。",
@@ -1817,6 +1839,7 @@ class Menu:
                          "11. 未保存変更破棄    12. ローカル案破棄\n"
                          "13. 本人適用記録表示    14. 直前失敗入力の再試行\n"
                          "15. 安全上の注意・ヘルプ    16. 前回観測一覧（API使用なし）\n"
+                         "17. AI候補JSON一括取込（ローカル案のみ）\n"
                          "0. 終了")
                 action = self.ask("選択: ")
                 if action == "0":
@@ -1830,6 +1853,9 @@ class Menu:
                     self.list(refresh=True)
                 elif action == "16":
                     self.cached_list()
+                elif action == "17":
+                    need(import_candidates is not None, "CANDIDATE_MODULE_MISSING")
+                    import_candidates(self, sys.modules[__name__])
                 elif action == "2":
                     p.require_draft()
                     self.failed_add = None
@@ -1966,6 +1992,9 @@ def main(argv=None):
     # Fixed dedicated owner-only storage. Never use P12/P10 path, current
     # working tree, XDG overrides or credential directories.
     args = ap.parse_args(argv)
+    if import_candidates is None:
+        print("停止: CANDIDATE_MODULE_MISSING / 承認済み配布版を再確認してください。")
+        return 1
     try:
         with LocalStore(Path.home()/".local/state/dev-workflow-p13-plan") as store:
             menu = Menu(store, PublicMetadata())

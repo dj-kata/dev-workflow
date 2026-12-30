@@ -1432,8 +1432,12 @@ def rate_lines(info, now, *, server_fence=False):
 
 
 class Menu:
-    def __init__(self, store, api, *, read=input, write=print, now=clock):
+    def __init__(self, store, api, *, read=input, write=print, now=clock,
+                 remote_adapter=None, remote_home=None):
         self.store, self.read, self.write = store, read, write
+        # Only explicit A1b read-only observation uses these. No default
+        # credential loader and no changes to anonymous P19 or P12 transport.
+        self.remote_adapter, self.remote_home = remote_adapter, remote_home
         self.saved = store.load()
         self.planner = Planner(self.saved, api, now=now)
         self.failed_add = None
@@ -1619,7 +1623,11 @@ class Menu:
                  "1. 24時間    2. 3日間\n"
                  "3. 7日間（おすすめ）    4. 14日間\n"
                  "5. 30日間    6. 日時指定（JST）\n"
-                 "7. 日時指定（UTC）    0. キャンセル")
+                 "7. 日時指定（UTC）" +
+                 ("    8. 終了期限維持・開始境界再設定" if not new else "") +
+                 "    0. キャンセル")
+        if not new and p.require_draft().policy.not_before <= p.now():
+            self.say("開始境界は経過済み。終了期限を延長せず未来の開始境界へ再設定できます。")
         raw = self.ask("選択（従来の厳密UTC直接入力も可）: ")
         if not raw or raw == "0":
             self.say("期限を変更しませんでした（取消）。")
@@ -1627,6 +1635,8 @@ class Menu:
         if raw in ("1","2","3","4","5"):
             duration = timedelta(days=(1,3,7,14,30)[int(raw)-1])
             window = p.preview_expiry(new=new, duration=duration)
+        elif raw == "8" and not new:
+            window = p.preview_expiry(expires_at=p.require_draft().policy.expires_at)
         else:
             if raw == "6":
                 text = self.ask("JST (YYYY-MM-DD HH:MM、空欄取消): ")
@@ -1754,9 +1764,54 @@ class Menu:
         need(events_valid(events), "EVENT_INVALID")
         return tuple(events)
 
+    def remote_status(self):
+        # Import only the approved, fixed sibling module. Missing distribution
+        # is a fixed stop, not a fallback to P12/P19 credentials.
+        try:
+            sibling = Path(__file__).resolve().with_name("project_standing_remote.py")
+            if sibling.is_symlink() or not sibling.is_file():
+                raise ImportError
+            if __package__:
+                from . import project_standing_remote as remote
+            else:
+                import project_standing_remote as remote
+        except ImportError:
+            self.say("停止: REMOTE_MODULE_REQUIRED / 固定配布ファイルを確認してください。")
+            return
+        adapter = self.remote_adapter
+        if adapter is None:
+            adapter = remote.ReadOnlyAdapter(budget=ApiBudget(
+                now=self.planner.now, monotonic=time.monotonic))
+            self.remote_adapter = adapter
+        p = self.planner
+        self.say("本人用remote観測（読取のみ・認証は別途承認、実値や旧処理終了を証明しない）。")
+        try:
+            snapshot = remote.inspect(adapter, self.store, home=self.remote_home)
+        except remote.RemoteStop as exc:
+            self.say(f"停止: {exc} / remote未確認、反映準備未確認。")
+            self.say(f"専用読取 GET試行: {adapter.calls} / 上限 {remote.LIMIT}。")
+        else:
+            for line in remote.snapshot_lines(snapshot, local_draft=p.proposal is not None,
+                                               known_record=p.state.known is not None,
+                                               last_applied=p.state.last_applied is not None,
+                                               adapter=adapter):
+                self.say(line)
+        self.say("匿名一覧キャッシュ・ローカル案・本人申告の記録は変更しません。")
+
     def diff(self):
         p = self.planner
         base = p.state.known.proposal if p.state.known else None
+        self.say("比較根拠: 本人の既知コピー/適用申告（remote同一性未確認）" if base else
+                 "比較根拠: 既知記録なし。remoteが空とは判定しません。")
+        if p.proposal is not None:
+            old = base.items() if base else {}
+            new = p.proposal.items()
+            common = set(old) & set(new)
+            self.say(f"差分件数: 追加 {len(set(new)-set(old))} / 削除 {len(set(old)-set(new))} / "
+                     f"イベント追加候補 {sum(bool(new[k]-old[k]) for k in common)} / "
+                     f"イベント削除候補 {sum(bool(old[k]-new[k]) for k in common)}")
+            if base is not None and p.proposal.policy.expires_at < base.policy.expires_at:
+                self.say("全対象の期限短縮案（既存対象も変更）。実反映には別の本人承認が必要。")
         for line in diff_lines(base, p.proposal):
             self.say(line)
         self.say(BOUNDARY_WARNING)
@@ -1817,6 +1872,7 @@ class Menu:
                          "11. 未保存変更破棄    12. ローカル案破棄\n"
                          "13. 本人適用記録表示    14. 直前失敗入力の再試行\n"
                          "15. 安全上の注意・ヘルプ    16. 前回観測一覧（API使用なし）\n"
+                         "18. 本人用remote状態観測（読取のみ）\n"
                          "0. 終了")
                 action = self.ask("選択: ")
                 if action == "0":
@@ -1830,6 +1886,8 @@ class Menu:
                     self.list(refresh=True)
                 elif action == "16":
                     self.cached_list()
+                elif action == "18":
+                    self.remote_status()
                 elif action == "2":
                     p.require_draft()
                     self.failed_add = None

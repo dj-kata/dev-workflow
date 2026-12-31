@@ -51,6 +51,7 @@ class GraphQLClient:
         self._sleep = sleep
         self._attempts = attempts
         self.budget_observer = None
+        self._mutation_dispatch = None
 
     @classmethod
     def from_env(cls):
@@ -76,6 +77,11 @@ class GraphQLClient:
                 method="POST",
             )
             try:
+                # For the B1 adapter, mark the irreversible uncertainty
+                # boundary *before* transport entry. Opening can send and
+                # then throw; a missing response is not proof of no send.
+                if mutation and self._mutation_dispatch is not None:
+                    self._mutation_dispatch()
                 with self._opener.open(request, timeout=15) as response:
                     if self.budget_observer is not None:
                         self.budget_observer(response.headers)
@@ -724,6 +730,19 @@ class IndividualProjectAPI(ProjectAPI):
         self._registered = None
         self._last_item = None
         self._write_armed = False
+        self._closed = False
+        self._dispatch_started = 0
+        self._responses_checked = 0
+
+    def seal_mutations(self):
+        """Disable this capability, preserving monotonic transport evidence."""
+        self._closed = True
+        return self._dispatch_started, self._responses_checked
+
+    def _begin_dispatch(self):
+        if self._closed or not self._write_armed:
+            self._reject()
+        self._dispatch_started += 1
 
     def _reject(self, *args, **kwargs):
         raise ProjectError("TARGET_NOT_ALLOWED", 2)
@@ -758,7 +777,7 @@ class IndividualProjectAPI(ProjectAPI):
         return item
 
     def _writable(self, item, key):
-        return bool(self._request.apply and item == self._last_item
+        return bool(not self._closed and self._request.apply and item == self._last_item
                     and item.repository == self._request.repository
                     and key in ("status", "action", "next_step"))
 
@@ -774,6 +793,21 @@ class IndividualProjectAPI(ProjectAPI):
             self._last_item = None
 
     def _mutate(self, query, variables, operation, result_key, expected_id=None):
-        if not self._write_armed or query not in (UPDATE_QUERY, CLEAR_QUERY):
+        if self._closed or not self._write_armed or query not in (UPDATE_QUERY, CLEAR_QUERY):
             self._reject()
-        return super()._mutate(query, variables, operation, result_key, expected_id)
+        if type(self.client) is GraphQLClient:
+            # Only the concrete transport proves the boundary at open().
+            # Any other transport is conservatively treated as possibly
+            # sent before its mutation method is called.
+            if self.client._mutation_dispatch is not None:
+                self._reject()
+            self.client._mutation_dispatch = self._begin_dispatch
+            try:
+                result = super()._mutate(query, variables, operation, result_key, expected_id)
+            finally:
+                self.client._mutation_dispatch = None
+        else:
+            self._begin_dispatch()
+            result = super()._mutate(query, variables, operation, result_key, expected_id)
+        self._responses_checked += 1
+        return result

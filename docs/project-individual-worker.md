@@ -21,8 +21,10 @@ started単独の復旧は既存の**独立したexact abandon**を新対象で�
 
 - runtime: actor、repo、branch、workflow、attempt、mainを既存条件で照合。新対象では制御PRのmerge時刻より厳密に後に作成されたrunを要求する。job開始時刻は時間予算にのみ利用し、旧runの復活は許さない。
 - 起動からclaim前に公開要求・承認の再照合、正本検証、terminal replay除外、対象の固定identity／公開revision、制御記録／PR／main／期限、予算の検査。新規対象が認可可能でも、未登録・private化・権限低下の場合は正常なProject更新をしない。
-- claim後、既存P9の再照合・L/W・Project項目revisionを確認。新対象専用adapterは既存の対象1件に制限し、登録やcategory書込を許さない。各書込直前に制御と期限、残量を再照合し、statusは最後に変更。既に送信した書込は取消しできない。応答不明や部分更新、終了時再観測失敗はstartedのまま停止。
+- claim後、既存P9の再照合・L/W・Project項目revisionを確認。新対象専用adapterは既存の対象1件に制限し、登録やcategory書込を許さない。各書込直前に制御と期限、残量を再照合し、statusは最後に変更。既に送信した書込は取消しできない。応答不明や部分更新、送信後の終了時再観測失敗はstartedのまま停止。
+- R22: claim後でも限定adapterの送信証拠がゼロである場合のみ、Projectの予算・制御・guard等の失敗を failed で確定できる。実GraphQLではrequest構築後・transport入口直前で単調な送信開始を記録し、応答形式とIDを確認した場合に別の応答確認を記録する。その他のtransportではmutation呼出し直前から保守的に送信可能性ありとする。P3のattemptedやmutation_count、現在値不変だけを未送信の証明にしない。失敗時はadapterを閉鎖し、L/Wのterminal追記専用余力・残りjob時間・正しいclaimのfresh検証・再余力確認が必要。Project予算の欠落自体はL/Wへのfailed記録の禁則にしないが、writerヘッダー欠落・時計不連続・履歴不整合・追記失敗は全体HOLD。再送も自動abandonも行わない。
 - 新対象の制御読取不能、data不整合、権限不足はclaim前なら該当候補を拒否。共有正本の不整合・prepare未解決・started未解決・部分更新は全体停止。旧2対象だけを評価する通常起動で新規制御APIを呼ばない。P9のGit checkoutは新制御の第一親履歴検証のため履歴ありとする。REST追加とは別の負荷であり、実環境測定待ち。
+- workflowのGITHUB_TOKENは従来のcontents/issues/actions read。固定管理元のGet a pull requestは [公式REST権限](https://docs.github.com/en/rest/pulls/pulls?apiVersion=2022-11-28#get-a-pull-request) によりContents readが選択可能なため、独立のpull-requests readを追加しない。APIエラー時は停止し匿名や別の資格に切り替えない。実環境での権限確認は別承認。
 - GitHub APIの読み取り一貫性や即時失効、複数フィールドCASを仮定しない。互いに整合した古い応答の再出現を全て識別することはできないので、制御変更時の本人受入と旧run排出が必須。
 
 ## API予算（新対象、推定と合成試験を区別）

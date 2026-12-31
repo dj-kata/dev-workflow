@@ -27,13 +27,15 @@ class Budget:
         self.invalid = set()
         self.job_end = None
         self.comment_pages = None
+        self.clock_invalid = False
 
     def _now(self):
         now, mono = self.clock(), self.monotonic()
         before, prior = self.last
         self.last = (now, mono)
-        if (mono < prior or now < before
+        if (self.clock_invalid or mono < prior or now < before
                 or abs((now-before).total_seconds()-(mono-prior)) > 5):
+            self.clock_invalid = True
             raise BudgetError("B1_CLOCK_RECHECK")
         return now
 
@@ -101,3 +103,23 @@ class Budget:
         # per-query ceiling until measured against real schema complexity.
         if self.observed["project"][0] < 100+(32*25 if claiming else 8*25):
             raise BudgetError("B1_GRAPHQL_RECHECK")
+
+
+    def check_terminal(self):
+        """Reserve a failed receipt without authorizing another Project call.
+
+        Project/automatic quota failure or expired approval does not make
+        the independent ledger writers unsafe by itself. Never use this
+        narrower test to begin a claim or a mutation. Time discontinuities,
+        writer quota/header failures and insufficient terminal margin stop.
+        """
+        now = self._now()
+        until = now + timedelta(seconds=self.TERMINAL_SECONDS)
+        if self.job_end is None or until > self.job_end:
+            raise BudgetError("B1_TERMINAL_TIME_RECHECK")
+        for name in ("ledger", "witness"):
+            row = self.observed.get(name)
+            if name in self.invalid or row is None or row[1] <= until or row[0] < self.RESERVES[name]:
+                raise BudgetError("B1_TERMINAL_QUOTA_RECHECK")
+        if self.group_remaining is None or self.group_remaining < 72+100:
+            raise BudgetError("B1_TERMINAL_QUOTA_RECHECK")

@@ -280,6 +280,66 @@ def bind_private_item_revision(api, request, created_at):
     return replace(request, expected_item_revision=item.revision)
 
 
+def _execute_new_claim(ledger, api, req, envelope, config, budget, *,
+                       executor, revision_guard, revalidate,
+                       check_live, check_authorization_window, check_result):
+    """An in-process, proven-unsent failure may be closed; no recovery replay.
+
+    Ledger checks are deliberately outside the Project/control exception
+    handlers. A failure in paired history validation is a shared HOLD, not
+    a mere failed receipt. All attempted transport entries (including unknown
+    responses) preclude the no-send exception path.
+    """
+    def verify():
+        ledger.verify_claim(envelope.comment_id, envelope.digest, config.run_id)
+
+    def known_unsent():
+        started, checked = api.seal_mutations()
+        if started != 0 or checked != 0:
+            return "uncertain"
+        # Failed is bookkeeping, not authorization to retry or mutate.
+        # Require writer-specific terminal reserve, then a fresh exact
+        # paired claim verification and another reserve check.
+        try:
+            budget.check_terminal()
+        except Exception:
+            return "uncertain"
+        verify()
+        try:
+            budget.check_terminal()
+        except Exception:
+            return "uncertain"
+        return "failed"
+
+    try:
+        require(revalidate() == req)
+    except Exception:
+        return known_unsent()
+    verify()
+    try:
+        bound = revision_guard(api, req, envelope.created_at)
+    except Exception:
+        return known_unsent()
+    verify()
+    try:
+        check_authorization_window()
+        check_live()
+        result = executor(api, replace(bound, _before_mutation=check_authorization_window))
+        check_result()
+        if result.mutation_count == 0:
+            check_authorization_window()
+        state = ("succeeded" if req.apply and result.status in {"UPDATED", "UNCHANGED"}
+                 else "previewed" if not req.apply and result.status in {"DRY_RUN_CHANGE", "UNCHANGED"}
+                 else "uncertain")
+        started, checked = api.seal_mutations()
+        # Executor count is a consistency check only; never a no-send proof.
+        if started != checked or checked != result.mutation_count or state == "uncertain":
+            return "uncertain"
+        return state
+    except Exception:
+        return known_unsent()
+
+
 def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(timezone.utc),
             executor=execute, revision_guard=bind_private_item_revision,
             startup_stage=_ignore_stage, budget=None):
@@ -469,60 +529,55 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
             failed = True
             continue
         require(outcome == "CLAIMED")
-        state = "uncertain"
-        try:
-            require(revalidate() == req)
-        except (IngressError, Rejected):
-            state = "failed"  # Project not accessed.
+        if new:
+            def check_result():
+                new_grant.validate_live(ingress.control_get, config.main_sha, None, clock)
+                budget.check(new_grant.expires_at)
+
+            state = _execute_new_claim(ledger, api, req, envelope, config, budget,
+                executor=executor, revision_guard=revision_guard, revalidate=revalidate,
+                check_live=check_live, check_authorization_window=check_authorization_window,
+                check_result=check_result)
         else:
+            state = "uncertain"
             try:
-                # Even if called with a constructed envelope, never expose
-                # P3 registration, category mutation, or blind partial retry.
-                require(req.register == "none" and req.category is None
-                        and not req.retry_partial and req.event in REQUEST_EVENTS)
-                verify_claim = getattr(ledger, "verify_claim", None)
-                if verify_claim is not None:
-                    verify_claim(envelope.comment_id, envelope.digest, config.run_id)
-                if not new:
+                require(revalidate() == req)
+            except (IngressError, Rejected):
+                state = "failed"  # Project not accessed.
+            else:
+                try:
+                    # Even if called with a constructed envelope, never expose
+                    # P3 registration, category mutation, or blind partial retry.
+                    require(req.register == "none" and req.category is None
+                            and not req.retry_partial and req.event in REQUEST_EVENTS)
+                    verify_claim = getattr(ledger, "verify_claim", None)
+                    if verify_claim is not None:
+                        verify_claim(envelope.comment_id, envelope.digest, config.run_id)
                     api = api_factory()
-                bound = revision_guard(api, req, envelope.created_at)
-                if verify_claim is not None:
-                    verify_claim(envelope.comment_id, envelope.digest, config.run_id)
-                # L/W verification and P3's revision reads may straddle an
-                # authorization deadline. Recheck after the last paired read,
-                # then pass the same trusted guard into every P3 write boundary.
-                check_authorization_window()
-                if new:
-                    # Recheck at the executor boundary, including fresh
-                    # metadata and estimated reserve for terminal writes.
-                    check_live()
-                result = executor(api, replace(bound, _before_mutation=check_authorization_window))
-                if new:
-                    # A failure here after successful mutation is UNCERTAIN,
-                    # not an ordinary failed receipt.
-                    try:
-                        new_grant.validate_live(ingress.control_get, config.main_sha, None, clock)
-                        budget.check(new_grant.expires_at)
-                    except Exception:
-                        if result.mutation_count != 0:
-                            raise ProjectError("PARTIAL_OR_UNCERTAIN_UPDATE_RECHECK", 5) from None
-                        raise Rejected() from None
-                # A read-only observation is not a completed approval if
-                # its verification itself finished after expiry. Never
-                # retroactively reject a fully verified, already-sent write.
-                if result.mutation_count == 0:
+                    bound = revision_guard(api, req, envelope.created_at)
+                    if verify_claim is not None:
+                        verify_claim(envelope.comment_id, envelope.digest, config.run_id)
+                    # L/W verification and P3's revision reads may straddle an
+                    # authorization deadline. Recheck after the last paired read,
+                    # then pass the same trusted guard into every P3 write boundary.
                     check_authorization_window()
-                if req.apply and result.status in {"UPDATED", "UNCHANGED"}:
-                    state = "succeeded"
-                elif not req.apply and result.status in {"DRY_RUN_CHANGE", "UNCHANGED"}:
-                    state = "previewed"
-                # Unexpected result is uncertain, never success.
-            except ProjectError as exc:
-                state = "uncertain" if exc.exit_code == 5 else "failed"
-            except Rejected:
-                state = "failed"
-            except Exception:
-                state = "uncertain"
+                    result = executor(api, replace(bound, _before_mutation=check_authorization_window))
+                    # A read-only observation is not a completed approval if
+                    # its verification itself finished after expiry. Never
+                    # retroactively reject a fully verified, already-sent write.
+                    if result.mutation_count == 0:
+                        check_authorization_window()
+                    if req.apply and result.status in {"UPDATED", "UNCHANGED"}:
+                        state = "succeeded"
+                    elif not req.apply and result.status in {"DRY_RUN_CHANGE", "UNCHANGED"}:
+                        state = "previewed"
+                    # Unexpected result is uncertain, never success.
+                except ProjectError as exc:
+                    state = "uncertain" if exc.exit_code == 5 else "failed"
+                except Rejected:
+                    state = "failed"
+                except Exception:
+                    state = "uncertain"
         # Do not continue if an execution may have partially mutated. Leave
         # the started receipt unresolved; only direct owner recovery after
         # manual re-read can abandon it. A killed runner behaves identically.

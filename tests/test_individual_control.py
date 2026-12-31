@@ -125,8 +125,8 @@ class Approval(unittest.TestCase):
     def test_v2_and_old_v1_and_back(self):
         data = self.approve()
         self.assertEqual(data["version"], 2)
-        self.assertEqual(sum("/contents/" in p for p in self.fake.extra), 3)
-        self.assertEqual(sum("/pulls/" in p for p in self.fake.extra), 3)
+        self.assertEqual(sum("/contents/" in p for p in self.fake.extra), 4)
+        self.assertEqual(sum("/pulls/" in p for p in self.fake.extra), 4)
         self.assertEqual(self.invoke("status"), "PENDING")
         with self.assertRaises(ctl.Stop):
             self.approve()
@@ -213,6 +213,7 @@ class Approval(unittest.TestCase):
         self.fake.post_hook = lambda: (_ for _ in ()).throw(ctl.Stop("API_TRANSIENT"))
         with self.assertRaises(ctl.Stop):
             self.approve()
+        self.assertEqual(self.cli.failure_phase, "post")
         with self.store.lock():
             self.assertEqual(self.store.load()["pending"]["stage"],"secret_written")
         self.assertEqual(len(self.fake.write_log),2)
@@ -221,6 +222,7 @@ class Approval(unittest.TestCase):
         self.fake.set_hook = lambda: (_ for _ in ()).throw(ctl.Stop("GH_FAILED_OR_UNCERTAIN"))
         with self.assertRaises(ctl.Stop):
             self.approve()
+        self.assertEqual(self.cli.failure_phase, "secret_setting")
         with self.store.lock():
             self.assertEqual(self.store.load()["pending"]["stage"],"reserved")
         self.assertEqual(len(self.fake.write_log),1)

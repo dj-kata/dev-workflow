@@ -167,6 +167,12 @@ class ApprovalBudget:
         except (ValueError, KeyError):
             self.invalid = True
 
+    def charge(self, calls):
+        # Mutating gh subcommands do not supply --include headers. Future
+        # observations use min(), so this cannot increase a stale estimate.
+        if self.remaining is not None:
+            self.remaining -= calls
+
     def ready(self, reserve):
         now, tick = time.time(), time.monotonic()
         return (not self.invalid and self.remaining is not None and self.remaining >= reserve
@@ -235,9 +241,11 @@ class Gh:
                    "--repo", "github.com/" + REPOSITORY],
                   json.dumps(grant, separators=(",", ":")).encode("utf-8"),
                   json_result=False)
+        self.budget.charge(GRANT_COST)
 
     def post_approval(self, number, body):
         require(_positive_id(number) and body.startswith(APPROVAL_PREFIX))
+        self.budget.charge(1)
         return self._run(["api", "--hostname", "github.com",
                           "-H", "Accept: application/vnd.github+json",
                           "-H", "X-GitHub-Api-Version: 2022-11-28", "--method", "POST",
@@ -262,7 +270,33 @@ class Snapshot:
     conflicts: tuple
     controls: tuple = ()
     excluded: tuple = ()
+    reserve: int = 0
     # Candidate IDs describe public evidence, never actual processing state.
+
+
+# Shared owner core allowance: worker L/W claim threshold (160 + 100),
+# plus headroom for probes, concurrent use and unobserved gh overhead.
+OWNER_MARGIN = 360
+GRANT_COST = 5  # gh secret set: key, write, repository lookup and slack
+
+
+def approval_reserve(phase, count, targets, controls):
+    """Core calls *after* this phase's final gate, not a quota reservation."""
+    require(count + 1 < MAX_PAGES * 100, "COMMENTS_LIMIT")
+    pages = 1 + count // 100  # Includes the empty terminator on exact multiples.
+    confirmation = len(POST_CONFIRM_DELAYS) * (3 + 1 + (count + 1) // 100)
+    post = OWNER_MARGIN + 1 + confirmation
+    if phase == "post":
+        return post
+    # Each following scan: owner/repo/main, 2 Variable lists, intake twice,
+    # all comment pages, control queries, targets, and R21 final main.
+    scan = 3 + 2 * MAX_PAGES + 2 + pages + 3 * controls + 2 * targets + 1
+    idle = len(ACTIVE_STATUSES)
+    grant = GRANT_COST + 2 * MAX_PAGES + idle + scan + post
+    if phase == "grant":
+        return grant
+    require(phase == "reserve", "B1_BUDGET_HOLD")
+    return MAX_PAGES + idle + scan + grant
 
 
 def exact_object_pages(gh, endpoint, key, *, read=None):
@@ -414,12 +448,18 @@ class Gateway:
                 and 0 <= v["comments"] < MAX_PAGES * 100, "INTAKE_MISMATCH")
         return v["comments"]
 
-    def comments(self, cfg, *, read=None):
+    def comments(self, cfg, *, read=None, approving=False, confirming=False):
         read = self.gh.get if read is None else read
         before = self.intake(cfg, read=read)
+        if approving:
+            require(before + 1 < MAX_PAGES * 100, "COMMENTS_LIMIT")
+        guard = ("B1_BUDGET_HOLD" if approving else
+                 "APPROVAL_POST_UNCERTAIN_RATE_LIMIT" if confirming else None)
         result = []
         seen = set()
         for page in range(1, MAX_PAGES + 1):
+            if guard:
+                require(self.gh.budget.ready(max(1, 2 + before // 100 - page) + 1), guard)
             values = read(f"{ROOT}/issues/{cfg.issue_number}/comments?per_page=100&page={page}")
             require(type(values) is list and len(values) <= 100, "COMMENTS_INVALID")
             for c in values:
@@ -427,14 +467,20 @@ class Gateway:
                         and c["id"] not in seen, "COMMENTS_CHANGED")
                 seen.add(c["id"])
                 result.append(c)
+            if guard:
+                require(len(result) <= before, "COMMENTS_CHANGED")
             if len(values) < 100:
+                if guard:
+                    require(self.gh.budget.ready(1), guard)
                 require(self.intake(cfg, read=read) == before == len(result), "COMMENTS_CHANGED")
                 return tuple(result)
         raise Stop("COMMENTS_LIMIT")
 
-    def target_ok(self, env):
+    def target_ok(self, env, *, budgeted=False):
         q = env.request
         self.repo(q.repository)
+        if budgeted:
+            require(self.gh.budget.ready(1), "B1_BUDGET_HOLD")
         base = f"repos/{q.repository}"
         kind = "issues" if q.kind == "issue" else "pulls"
         path = f"{base}/{kind}/{q.number}"
@@ -455,11 +501,11 @@ class Gateway:
             return False
         return closed_complete if q.event == "complete" else v.get("state") == "open"
 
-    def snapshot(self, now, attempted, store=None):
+    def snapshot(self, now, attempted, store=None, *, phase=None):
         context = self.context()
-        comments = self.comments(context.config)
+        comments = self.comments(context.config, approving=phase is not None)
         blocked = approval_ids(comments) | set(attempted)
-        candidates = []
+        pending_checks = []
         controls = {}
         excluded = set()
         for c in comments:
@@ -480,20 +526,52 @@ class Gateway:
                     or (e.request.apply and (context.apply_not_before is None
                         or e.created_at < context.apply_not_before))):
                 continue
+            pending_checks.append(e)
+
+        # Count public target reads only after local filters and per-repo
+        # controls, but before any remote target read. Include conflicts,
+        # legacy candidates and stale targets until actually checked.
+        repos = sorted({e.request.repository for e in pending_checks
+                        if e.request.repository in b1.NEW})
+        budget_denied = False
+
+        def control_read(path):
+            nonlocal budget_denied
+            if not self.gh.budget.ready(1):
+                budget_denied = True
+                raise Stop("B1_BUDGET_HOLD")
+            return self.gh.get(path)
+        for repo in repos:
+            try:
+                controls[repo] = b1.read_proof(store, repo, context.main, control_read)
+            except (b1.ControlError, Stop):
+                require(not budget_denied, "B1_BUDGET_HOLD")
+                excluded.add(repo)
+        checks = [e for e in pending_checks if e.request.repository in TARGETS or
+                  (e.request.repository in controls and
+                   b1.eligible(controls[e.request.repository], e, context))]
+        reserve = tail = 0
+        if phase is not None:
+            reserve = approval_reserve(phase, len(comments), len(checks), len(repos))
+            # The first recheck is followed by metadata + idle before
+            # reservation; the two write gates each refresh main last.
+            tail = reserve + (MAX_PAGES + len(ACTIVE_STATUSES) if phase == "reserve" else 1)
+        candidates = []
+        for i, e in enumerate(checks):
             repo = e.request.repository
-            if repo in b1.NEW:
-                if repo in excluded:
-                    continue
-                try:
-                    if repo not in controls:
-                        controls[repo] = b1.read_proof(store, repo, context.main, self.gh.get)
-                    if b1.eligible(controls[repo], e, context) and self.target_ok(e):
-                        candidates.append(e)
-                except (b1.ControlError, Stop):
-                    # Do not select another candidate for the affected repo.
-                    excluded.add(repo)
-            elif repo in TARGETS and self.target_ok(e):
-                candidates.append(e)
+            if repo in excluded:
+                continue
+            if phase is not None or controls:
+                require(self.gh.budget.ready(tail + 2 * (len(checks) - i)), "B1_BUDGET_HOLD")
+            try:
+                if self.target_ok(e, budgeted=phase is not None or bool(controls)):
+                    candidates.append(e)
+            except Stop as exc:
+                if repo not in b1.NEW or str(exc) == "B1_BUDGET_HOLD":
+                    raise
+                excluded.add(repo)
+        if phase is not None:
+            require(self.gh.budget.ready(tail), "B1_BUDGET_HOLD")
         candidates = [e for e in candidates if e.request.repository not in excluded]
         # Never guess which competing same-item request the owner means.
         grouped = {}
@@ -502,7 +580,7 @@ class Gateway:
         unique = [v[0] for v in grouped.values() if len(v) == 1]
         conflicts = tuple(sorted(e.comment_id for v in grouped.values() if len(v) > 1 for e in v))
         return Snapshot(context, comments, tuple(sorted(unique, key=lambda e: e.comment_id)), conflicts,
-                        tuple(controls.items()), tuple(sorted(excluded)))
+                        tuple(controls.items()), tuple(sorted(excluded)), reserve)
 
     def secret_metadata(self, *, read=None):
         # List returns metadata only. A 404/auth error is NOT proof of absence.
@@ -573,6 +651,8 @@ class Gateway:
         def read(path):
             # Restrict the entire paginated snapshot (not just the sleep).
             # Each subprocess GET also receives the remaining time budget.
+            if env.request.repository in b1.NEW:
+                require(self.gh.budget.ready(1), "APPROVAL_POST_UNCERTAIN_RATE_LIMIT")
             value = self.gh.get(path, timeout=min(45, check_budget()))
             check_budget()
             return value
@@ -642,7 +722,7 @@ class Gateway:
                 reason = "APPROVAL_POST_UNCERTAIN_TIMESTAMP"
                 continue
             try:
-                comments = self.comments(cfg, read=read)
+                comments = self.comments(cfg, read=read, confirming=env.request.repository in b1.NEW)
             except Stop as exc:
                 reason = handle_read_failure(exc, direct=False)
                 continue
@@ -1092,17 +1172,38 @@ class Controller:
         self.out("本人確認によるローカル保留解除を記録しました。Project・台帳・Secretは変更していません。")
         return "RESOLVED"
 
-    def _recheck(self, state, previous, chosen):
-        snapshot = self.g.snapshot(self.clock(), attempted_ids(state), self.store)
+    def _preflight_write(self, repo, expected_meta):
+        # 旧経路の順序は維持。B1はidle中の変更もmetadata照合に含め、
+        # その後に候補・制御・mainを再走査する。
+        if repo in b1.NEW:
+            self.g.idle()
+        require(self.g.secret_metadata() == expected_meta, "SECRET_METADATA_CHANGED")
+        if repo not in b1.NEW:
+            self.g.idle()
+
+    def _recheck(self, state, previous, chosen, phase):
+        target = chosen.request.repository
+        options = {"phase": phase} if target in b1.NEW else {}
+        snapshot = self.g.snapshot(self.clock(), attempted_ids(state), self.store, **options)
         require(snapshot.context == previous.context and
                 configuration_identity(snapshot.context) == state["intake"],
                 "REQUEST_CONTEXT_CHANGED")
-        target = chosen.request.repository
         if target in b1.NEW:
             require(target in dict(previous.controls) and target not in snapshot.excluded
                     and dict(previous.controls)[target] == dict(snapshot.controls).get(target),
                     "B1_CONTROL_RECHECK")
         require(chosen in snapshot.candidates, "REQUEST_CHANGED_OR_CONFLICT")
+        if target in b1.NEW and phase in ("grant", "post"):
+            # 候補走査中のmain移動も検出。以降送信まではローカル照合のみ。
+            # 最終GETと書込みの原子性はなく、workerでも独立に再検証する。
+            require(self.g.gh.budget.ready(snapshot.reserve + 1), "B1_BUDGET_HOLD")
+            require(b1.latest(self.g.gh.get) == previous.context.main, "B1_CONTROL_RECHECK")
+            record = b1.floor(self.store, target)
+            require(record is not None and record["proof"] == dict(previous.controls)[target]
+                    and record["expiry"] is not None
+                    and time_value(record["expiry"]) >= time_value(state["pending"]["expires_at"])
+                    and self.store.load() == state, "B1_CONTROL_RECHECK")
+            require(self.g.gh.budget.ready(snapshot.reserve), "B1_BUDGET_HOLD")
         return snapshot
 
     def approve(self):
@@ -1148,7 +1249,7 @@ class Controller:
         if not self.confirm(f"表示した request={chosen.comment_id} に個別grantを設定し、直接承認を1件投稿しますか？",
                             "APPROVE"):
             return "CANCELLED"
-        self._recheck(state, first, chosen)
+        checked = self._recheck(state, first, chosen, "reserve")
         require(self.g.secret_metadata() == state["baseline"], "SECRET_METADATA_CHANGED")
         self.g.idle()
 
@@ -1162,10 +1263,7 @@ class Controller:
                  "approvals": [{"request_id": chosen.comment_id, "digest": chosen.digest,
                                 "decision": "approve"}]}
         if repo in b1.NEW:
-            # Reserve room for another snapshot, bounded POST confirmation
-            # and downstream scan. This is a lower bound, not a reservation.
-            reserve = 300 + 5*(1 + len(first.comments)//100) + 2*len(first.comments)
-            require(self.g.gh.budget.ready(reserve), "B1_BUDGET_HOLD")
+            require(self.g.gh.budget.ready(checked.reserve), "B1_BUDGET_HOLD")
             grant = b1.issue(dict(first.controls)[repo], chosen, first.context, now, expiry)
             grant_start = time_value(grant["not_before"])
         # Reserve durably BEFORE either write. No error path clears this.
@@ -1176,17 +1274,18 @@ class Controller:
         self.store.save(state)
         # Recheck after durable reservation as well; a newly visible scheduled
         # run or changed metadata must not cause a grant overwrite.
-        require(self.g.secret_metadata() == state["baseline"], "SECRET_METADATA_CHANGED")
-        self.g.idle()
+        self._preflight_write(repo, state["baseline"])
         require(self.clock() + timedelta(seconds=60) < expiry, "APPROVAL_EXPIRED_BEFORE_GRANT")
         if repo in b1.NEW:
-            require(self.g.gh.budget.ready(reserve), "B1_BUDGET_HOLD")
             record = b1.floor(self.store, repo)
             require(record is not None and record["proof"] == dict(first.controls)[repo],
                     "B1_CONTROL_RECHECK")
             record["expiry"] = stamp(max(expiry, time_value(record["expiry"]) if record["expiry"] else expiry))
             b1.save(self.store, repo, record)
             b1.mark_v2(self.store)
+            self._recheck(state, first, chosen, "grant")
+            require(now <= self.clock() < expiry - timedelta(seconds=60),
+                    "APPROVAL_EXPIRED_BEFORE_GRANT")
         self.failure_phase = "secret_setting"
         self.g.set_grant(grant)
         after = self.g.secret_metadata()
@@ -1203,12 +1302,13 @@ class Controller:
         self.store.save(state)
         self.failure_phase = "after_secret"
 
-        self._recheck(state, first, chosen)
-        require(self.g.secret_metadata() == after, "SECRET_METADATA_CHANGED")
-        self.g.idle()
+        if repo not in b1.NEW:
+            self._recheck(state, first, chosen, "post")
+        self._preflight_write(repo, after)
         require(self.clock() < expiry, "APPROVAL_EXPIRED_BEFORE_POST")
         if repo in b1.NEW:
-            require(self.g.gh.budget.ready(270 + 4*(1 + len(first.comments)//100)), "B1_BUDGET_HOLD")
+            self._recheck(state, first, chosen, "post")
+            require(now <= self.clock() < expiry, "APPROVAL_EXPIRED_BEFORE_POST")
         body = APPROVAL_PREFIX + json.dumps({"request_id": chosen.comment_id,
                 "digest": chosen.digest}, separators=(",", ":"))
         self.failure_phase = "post"

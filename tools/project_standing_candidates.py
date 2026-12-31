@@ -239,7 +239,7 @@ def import_candidates(menu, p):
         if not raw:
             menu.say("候補取込を取り消しました。")
             return
-        candidates = parse_candidates(raw, p.load_config().repositories, p.REQUEST_EVENTS)
+        candidates = parse_candidates(raw, p.draft_repositories(), p.REQUEST_EVENTS)
         old_items, old_ids = (old.items(), old.ids()) if old else ({}, {})
         # Issue and PR cannot share a repository number; reject incompatible
         # kinds before GET or accepting a proposal.
@@ -255,7 +255,7 @@ def import_candidates(menu, p):
         for key in candidates.keys:
             obs = observations[key]
             state = obs.state
-            info = f"{p.key_url(key)} / {state} / {p.safe_title(obs.title)} / 更新 {p.stamp(obs.revision)}"
+            info = f"{p.display_url(key)} / {state} / {p.safe_title(obs.title)} / 更新 {p.stamp(obs.revision)}"
             if key in old_items:
                 existing_count += 1
                 different = old_items[key] != frozenset(candidates.suggested_events)
@@ -305,7 +305,7 @@ def import_candidates(menu, p):
             start, end = planner.edit_window(items)
         else:
             start, end = planner.preview_expiry(new=True, duration=timedelta(days=days))
-        proposal = p.validate(p.Proposal(p.StandingPolicy(start, end, tuple(sorted(items.items()))),
+        proposal = p.validate(p.Proposal(p.LocalScope(start, end, tuple(sorted(items.items()))),
                                         tuple(sorted(ids.items()))))
         menu.say("【取込前ローカル差分】")
         for line in p.diff_lines(old, proposal):
@@ -347,5 +347,5 @@ def import_candidates(menu, p):
                 result = ("確認済み（未追加）" if obs.identity is not None else
                           "選択時から状態・revision・identity等が変化" if obs.diagnostic == "CANDIDATE_CHANGED" else
                           p.observation_description(obs))
-                menu.say(f"{p.key_url(obs.key)}: {result}")
+                menu.say(f"{p.display_url(obs.key)}: {result}")
         raise

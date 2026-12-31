@@ -16,6 +16,17 @@ API_URL = "https://api.github.com/graphql"
 CONFIG_PATH = Path(__file__).with_name("project_config.json")
 MAX_PAGES = 1000
 
+# Recognition never implies authority. Expanding project_config.json alone
+# cannot opt a repository into a scan, registration, repair or mutation.
+REPOSITORY_IDS = MappingProxyType({
+    "dj-kata/dev-workflow": 1513457188,
+    "dj-kata/sdvx_helper": 686557275,
+    "dj-kata/stream_helper_core": 1502753316,
+    "dj-kata/inf_daken_counter_obsw": 612624392,
+})
+HISTORY_REPOSITORIES = tuple(REPOSITORY_IDS)
+EXECUTION_REPOSITORIES = ("dj-kata/dev-workflow", "dj-kata/sdvx_helper")
+
 
 class ProjectError(Exception):
     """Only fixed, public-safe codes; never attach raw server responses."""
@@ -134,7 +145,7 @@ def load_config():
         if (set(raw) != {"owner", "project_number", "repositories", "fields", "next_steps"}
                 or raw["owner"] != "dj-kata" or raw["project_number"] != 2
                 or not isinstance(raw["repositories"], list)
-                or not raw["repositories"]
+                or tuple(raw["repositories"]) != EXECUTION_REPOSITORIES
                 or any(not isinstance(v, str) or not re.fullmatch(
                            re.escape(raw["owner"]) + r"/[A-Za-z0-9_.-]+", v)
                        for v in raw["repositories"])
@@ -273,17 +284,18 @@ class Item:
     content_id: str
     revision: str
     values: dict
+    repository: str | None = None
 
 
 CONTENT_FRAGMENT = """
 __typename
-... on Issue { id number updatedAt issueState:state stateReason parent { id repository {nameWithOwner isPrivate} }
+... on Issue { id number updatedAt issueState:state stateReason parent { id repository {nameWithOwner isPrivate databaseId owner { login } visibility} }
   subIssuesSummary { total completed }
   timelineItems(last:1,itemTypes:[REOPENED_EVENT]) { nodes {... on ReopenedEvent {createdAt}} }
-  repository { nameWithOwner isPrivate } }
+  repository { nameWithOwner isPrivate databaseId owner { login } visibility } }
 ... on PullRequest { id number updatedAt prState:state merged
   timelineItems(last:1,itemTypes:[REOPENED_EVENT]) { nodes {... on ReopenedEvent {createdAt}} }
-  repository { nameWithOwner isPrivate } }
+  repository { nameWithOwner isPrivate databaseId owner { login } visibility } }
 """
 PROJECT_QUERY = """query Project($owner:String!,$number:Int!) {
   user(login:$owner) { login projectV2(number:$number) { id number } }
@@ -296,7 +308,7 @@ FIELDS_QUERY = """query Fields($project:ID!,$cursor:String) {
   } } }
 }"""
 CONTENT_QUERY = """query Content($owner:String!,$name:String!,$number:Int!) {
-  repository(owner:$owner,name:$name) { nameWithOwner isPrivate issueOrPullRequest(number:$number) {""" + CONTENT_FRAGMENT + """}
+  repository(owner:$owner,name:$name) { nameWithOwner isPrivate databaseId owner { login } visibility issueOrPullRequest(number:$number) {""" + CONTENT_FRAGMENT + """}
   }
 }"""
 _REGISTRATION_HISTORY_FIELDS = """{
@@ -352,11 +364,23 @@ CLEAR_QUERY = """mutation Clear($input:ClearProjectV2ItemFieldValueInput!) {
 }"""
 
 
+def _verify_public_repo(raw, name):
+    if (name not in REPOSITORY_IDS or _get(raw, "nameWithOwner") != name
+            or _get(raw, "isPrivate") is not False or _get(raw, "visibility") != "PUBLIC"
+            or _get(_get(raw, "owner"), "login") != "dj-kata"
+            or type(_get(raw, "databaseId")) is not int
+            or raw["databaseId"] != REPOSITORY_IDS[name]):
+        raise ProjectError("TARGET_NOT_AVAILABLE", 3)
+
+
 class ProjectAPI:
+    _read_scope = EXECUTION_REPOSITORIES
+
     def __init__(self, client, config=None):
         self.client = client
         self.config = config or load_config()
-        if self.config.owner != "dj-kata" or self.config.project_number != 2:
+        if (self.config.owner != "dj-kata" or self.config.project_number != 2
+                or self.config.repositories != EXECUTION_REPOSITORIES):
             raise ProjectError("CENTRAL_CONFIG_INVALID", 2)
         self._schema = None
 
@@ -415,8 +439,9 @@ class ProjectAPI:
             return None
         rep = _get(raw, "repository")
         name = _string(_get(rep, "nameWithOwner"))
-        if _bool(_get(rep, "isPrivate")) or name not in self.config.repositories:
+        if _bool(_get(rep, "isPrivate")) or name not in self._read_scope:
             return None
+        _verify_public_repo(rep, name)
         kind = "issue" if _get(raw, "__typename") == "Issue" else "pr"
         number = _get(raw, "number")
         if type(number) is not int or not 0 < number <= 2**31 - 1:
@@ -438,6 +463,8 @@ class ProjectAPI:
                 parent_repo = _get(parent, "repository")
                 if (not _bool(_get(parent_repo, "isPrivate"))
                         and _get(parent_repo, "nameWithOwner") in self.config.repositories):
+                    # Keep the old parent projection even for historical reads.
+                    _verify_public_repo(parent_repo, parent_repo["nameWithOwner"])
                     parent_content_id = parent_id
             summary = _get(raw, "subIssuesSummary")
             count = _get(summary, "total")
@@ -458,7 +485,7 @@ class ProjectAPI:
                        count, completed, reopened_at, parent_content_id)
 
     def content(self, repository, number, kind):
-        if (repository not in self.config.repositories or type(number) is not int
+        if (repository not in self._read_scope or type(number) is not int
                 or not 0 < number <= 2**31 - 1 or kind not in ("issue", "pr")):
             raise ProjectError("TARGET_NOT_ALLOWED", 2)
         owner, name = repository.split("/")
@@ -466,6 +493,7 @@ class ProjectAPI:
                                                         "number": number}), "repository")
         if result is None or _get(result, "nameWithOwner") != repository or _bool(_get(result, "isPrivate")):
             raise ProjectError("TARGET_NOT_AVAILABLE", 3)
+        _verify_public_repo(result, repository)
         content = self._content(_get(result, "issueOrPullRequest"))
         if (content is None or content.repository != repository
                 or content.number != number or content.kind != kind):
@@ -495,7 +523,7 @@ class ProjectAPI:
         # For a single update, query only the target's project memberships,
         # rather than enumerate unrelated entries from the private dashboard.
         self._check_schema(schema)
-        if content.repository not in self.config.repositories:
+        if content.repository not in self._read_scope:
             raise ProjectError("TARGET_NOT_ALLOWED", 2)
 
         def fetch(cursor):
@@ -581,7 +609,8 @@ class ProjectAPI:
 
     def read_item(self, schema, registered):
         self._check_schema(schema)
-        if registered.archived or registered.content is None:
+        if (registered.archived or registered.content is None
+                or registered.content.repository not in self._read_scope):
             raise ProjectError("ITEM_NOT_ELIGIBLE", 4)
         revision = None
 
@@ -624,7 +653,8 @@ class ProjectAPI:
                 values[key] = val or None
             else:
                 raise ProjectError("FIELD_VALUE_TYPE_CHANGED", 4)
-        return Item(registered.id, registered.content.id, revision, MappingProxyType(values))
+        return Item(registered.id, registered.content.id, revision, MappingProxyType(values),
+                    registered.content.repository)
 
     def _mutate(self, query, variables, operation, result_key, expected_id=None):
         result = self.client.call(query, {"input": variables}, mutation=True)
@@ -644,6 +674,8 @@ class ProjectAPI:
         self._check_schema(schema)
         if key not in ("status", "category", "action", "next_step"):
             raise ProjectError("FIELD_NOT_WRITABLE", 2)
+        if item.repository not in EXECUTION_REPOSITORIES:
+            raise ProjectError("TARGET_NOT_ALLOWED", 2)
         spec = schema.fields[key]
         variables = {"projectId": schema.id, "itemId": item.id, "fieldId": spec.id}
         if value is None:
@@ -657,3 +689,13 @@ class ProjectAPI:
             raise ProjectError("FIELD_VALUE_NOT_ALLOWED", 2)
         return self._mutate(UPDATE_QUERY, variables, "updateProjectV2ItemFieldValue",
                             "projectV2Item", item.id)
+
+
+class HistoryProjectAPI(ProjectAPI):
+    """P10 only: current observation for a single bound historical target."""
+    _read_scope = HISTORY_REPOSITORIES
+
+    def _reject(self, *args, **kwargs):
+        raise ProjectError("TARGET_NOT_ALLOWED", 2)
+
+    items = require_fresh_registration = add = write_field = _mutate = _reject

@@ -7,14 +7,14 @@ from pathlib import Path
 import re
 
 try:
-    from .project_api import GraphQLClient, ProjectAPI, ProjectError, load_config
+    from .project_api import EXECUTION_REPOSITORIES, GraphQLClient, ProjectAPI, ProjectError, load_config
     from .project_update import execute, _timestamp
     from .project_request_ingress import IngressClient, IngressConfig, IngressError, REQUEST_EVENTS
     from .project_request_ledger import Ledger, LedgerError, target_key, canonical_created_at, ledger_mode
     from .project_request_witness import Recovery, verify_writer_separation, WriterSeparationError, ProbeFailure
     from .project_diagnostics import RequestDiagnostic as Diagnostic
 except ImportError:
-    from project_api import GraphQLClient, ProjectAPI, ProjectError, load_config
+    from project_api import EXECUTION_REPOSITORIES, GraphQLClient, ProjectAPI, ProjectError, load_config
     from project_update import execute, _timestamp
     from project_request_ingress import IngressClient, IngressConfig, IngressError, REQUEST_EVENTS
     from project_request_ledger import Ledger, LedgerError, target_key, canonical_created_at, ledger_mode
@@ -312,6 +312,8 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
     for envelope, approval in sorted(candidates.values(), key=lambda pair: (
             pair[0].created_at, pair[0].comment_id)):
         req = envelope.request
+        # Independent of ingress and policy parsing; never claim even a preview.
+        require(req.repository in EXECUTION_REPOSITORIES)
         if envelope.created_at < config.not_before:
             continue
         if req.apply and (config.apply_not_before is None or envelope.created_at < config.apply_not_before):

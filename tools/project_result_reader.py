@@ -10,7 +10,7 @@ import hashlib
 import json
 import os
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 import re
@@ -27,15 +27,15 @@ try:
     from . import project_request_ledger as l
     from . import project_request_witness as w
     from . import project_request_git as git
-    from .project_request_ingress import IngressConfig, parse_request, _load_json, _time, _positive_id, OWNER_ID, OWNER_LOGIN
-    from .project_update import _expected, _desired, _check_content
+    from .project_request_ingress import IngressConfig, _request_fields, _load_json, _time, _positive_id, OWNER_ID, OWNER_LOGIN
+    from .project_update import Request, _expected, _desired, _check_content
 except ImportError:
     import project_api as pa
     import project_request_ledger as l
     import project_request_witness as w
     import project_request_git as git
-    from project_request_ingress import IngressConfig, parse_request, _load_json, _time, _positive_id, OWNER_ID, OWNER_LOGIN
-    from project_update import _expected, _desired, _check_content
+    from project_request_ingress import IngressConfig, _request_fields, _load_json, _time, _positive_id, OWNER_ID, OWNER_LOGIN
+    from project_update import Request, _expected, _desired, _check_content
 
 REPO_ID = 1513457188
 LIMIT = 32768
@@ -92,11 +92,28 @@ def timestamp(t):
     return l.canonical_created_at(t)
 
 
+@dataclass(frozen=True, repr=False)
+class HistoricalEvidence:
+    """Deliberately not an ingress envelope or grant candidate."""
+    comment_id: int
+    digest: str
+    created_at: datetime
+    request: Request
+    reported_agent: str | None
+    authorization: str
+
+
+def historical_target_key(repository, kind, number):
+    require(repository in pa.HISTORY_REPOSITORIES, "P10_HISTORY_MISMATCH")
+    return l._canonical_target_key(repository, kind, number)
+
+
 def historic_request(comment, config, request_id, digest):
     """Parse at its historical creation time for inquiry ONLY, never execution."""
     try:
         created = _time(comment["created_at"])
-        env = parse_request(comment, config, created)
+        historical = replace(pa.load_config(), repositories=pa.HISTORY_REPOSITORIES)
+        env = HistoricalEvidence(*_request_fields(comment, config, created, historical))
         require(created <= now() and env.comment_id == request_id
                 and env.digest == digest and env.authorization == "individual",
                 "P10_HISTORY_MISMATCH")
@@ -566,7 +583,7 @@ def observe(book, floor, ident, digest, env, *, project=None,pinned_project=None
         identity="digest_only"
         if env is not None:
             q=env.request
-            if (record.target_key!=l.target_key(q.repository,q.kind,q.number)
+            if (record.target_key!=historical_target_key(q.repository,q.kind,q.number)
                     or record.request_created_at!=timestamp(env.created_at) or record.apply is not q.apply):
                 return result(identity="mismatch",hold=hold,diagnostic="P10_RECORD_MISMATCH")
             identity="exact"
@@ -722,7 +739,7 @@ def main():
                 try:
                     pt=read_credential(config,"project",home=home)
                     require(pt!=lt and pt!=wt,"P10_TOKEN_SEPARATION_REQUIRED")
-                    project=pa.ProjectAPI(ReadProjectClient(pt))
+                    project=pa.HistoryProjectAPI(ReadProjectClient(pt), pa.load_config())
                 except Exception as exc:
                     # An interrupted interactive entry stops the entire
                     # helper, rather than reading private state afterwards.

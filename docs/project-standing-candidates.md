@@ -1,5 +1,8 @@
 # P21-1 方式D：AI候補の一括ローカル取込
 
+PR-Aでは候補の許可先は[ローカル案の4対象](project-standing-plan.md)。JSON入力はv1のまま。
+新2対象の取込はローカル案だけで、実行・承認・反映は不可。104は内部上限であり匿名枠を増やさない。
+
 関連 [P21 #75](https://github.com/dj-kata/dev-workflow/issues/75)、
 [P13 #60](https://github.com/dj-kata/dev-workflow/issues/60)、
 [P19 #69](https://github.com/dj-kata/dev-workflow/issues/69)。
@@ -143,14 +146,14 @@ P21/P13が取得した数値repo/content identityの比較はローカルの取�
 
 ## API予算（R7）
 
-P19方式Aの既存PublicMetadata/ApiBudgetを再利用。匿名GET、最大102/操作、時間予算120秒、
+P19方式Aの既存PublicMetadata/ApiBudgetを再利用。匿名GET、最大104/batch、時間予算120秒、
 有効な残量観測・server fence・不足0GET停止・明示RECHECK・通信異常時のatomic拒否を維持。
 追加の残量照会は0 GET。初回候補を全部fresh（N+R）、選択S件のみ承認後fresh（S+R_s）、
 別の保存操作で全案M件fresh（M+R_m）。既存案との和集合になるため別表の単純モデルと
 実際のMは一致しない場合がある。表示cacheは0 GETの閲覧専用。
 取消・除外・重複/既存・エラー発生の段階によって必要GET数と試行数は異なる。
 
-空案/全選択・想定repo数R=1/2/2/2/2の合成モデル、実測の課金を意味しない：
+空案/全選択・想定repo数R=1/2/2/2/2/4の合成モデル、実測の課金を意味しない：
 
 | N/R | 初回候補 N+R | 承認後 fresh | P21取込計 | 保存前fresh | ローカル取込+保存計 | 後続A1b最終fresh最低1回 | 計+A1b最低 |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -159,6 +162,7 @@ P19方式Aの既存PublicMetadata/ApiBudgetを再利用。匿名GET、最大102/
 |10/2|12|12|24|12|36|12|48|
 |30/2|32|32|64|32|96|32|128|
 |100/2|102|102|204|102|306|102|408|
+|100/4|104|104|208|104|312|104|416|
 
 A1b-2以降は別設計・未実装。公開freshが2回必要なら最終列にさらにN+Rを足し、
 P19先行設計の本人認証による状態snapshot/停止drain/復旧確認の費用は別計数。

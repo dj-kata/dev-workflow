@@ -1,5 +1,11 @@
 # P13 A1a：standing policy の本人専用ローカル管理（未適用案）
 
+## Step19 PR-A：ローカル案と実行権限
+
+公開対象の読取と案作成は dj-kata の dev-workflow、sdvx_helper、stream_helper_core、inf_daken_counter_obsw。
+後二者は **実行未許可**。含む場合は外側stateとdraft.policyのみversion 2、既知・適用記録やworker v1には変換しない。
+既存の有効なv1は読込だけで再保存しない。旧版への切戻しは[固定版更新](step19-install.md)を参照。
+
 P21-1のメニュー17（AI候補JSON一括ローカル取込）と権限・API予算は
 [候補取込手順](project-standing-candidates.md)を参照。既存URL貼付・保存確認を維持する。
 
@@ -151,7 +157,7 @@ v1（1〜100件、16KiB、共通 not_before/expires_at、最大30日）を変更
 固定 `api.github.com` の許可repo・公開issue/PR GETのみ、repo名/visibility/id、URL/id/number/kind、
 公開revisionの照合。redirect・任意URL・query・credential・proxyの自動探索なし。
 時系列の正本やPrivate情報の証明、Project登録確認ではない。各操作でrepoメタデータはrepo毎1回、
-公開対象毎1回、同じbatchの重複GETなし。上限102 GET、単一GET timeout最大10秒、
+公開対象毎1回、同じbatchの重複GETなし。上限104 GET、単一GET timeout最大10秒、
 観測のsoft budget120秒（OS/DNS/レスポンス読み込みの遅延で実時間超過あり）。
 応答上限4MiB、redirect、認可拒否、レート制限、取得失敗は不明として扱い、retryを行わない。
 接続・ヘッダ・本文途中切断（IncompleteRead、BadStatusLine、RemoteDisconnected等）、timeoutは
@@ -177,7 +183,7 @@ Windows CIでは PowerShell AST による構文検査を行う（リンク作成
 state dirを移動・初期化して稼働中のlockを回避しない。既知policy・本人申告・案は
 owner管理の暗号化されたバックアップへ保全する。旧実行dirはただちに削除せず、
 新しくレビューした完全SHAを確認し、旧dirを別名へ退避して上記の独立配置を行う。
-実行dirだけを旧版へ戻せる（今後のstate schema移行がある場合は互換検証が別途必要）。
+切戻し先で現stateを読める場合のみ実行dirを戻す。v2案は旧版非対応。
 起動して `status` で案・記録が保たれることを確認する。
 既存ショートカットの固定パスは同じなので変更不要。リンクに変更が必要なら本人が
 名前・TargetPath・Argumentsを確認してP13リンクだけを退避し、再作成する。
@@ -496,7 +502,7 @@ else:
     sys.path.insert(0, str(dest / "tools"))
     from project_standing_plan import LocalStore
     with LocalStore(state) as store:
-        store.load()  # validates old state without any save
+        current = store.load()  # validates old state without any save
         require(not exists(state / "a1b-transaction.json"), "A1B_JOURNAL_HOLD")
         store.check_lock()
         lock_after = os.fstat(store.lock)
@@ -506,6 +512,17 @@ else:
         if old != new:
             require(not exists(backup), "BACKUP_EXISTS")
             stage = stage_for(newcontent, new)
+            # 交換前に移行先でも現stateを読めることを確認（v2案→旧CLIは拒否）。
+            import json
+            probe = subprocess.run(
+                ["/usr/bin/python3", "-I", "-B", "-c",
+                 "import sys; sys.path.insert(0,sys.argv[1]); "
+                 "from project_standing_plan import State; State.parse(sys.stdin.read())",
+                 str(stage / "tools")],
+                input=json.dumps(current.payload(), ensure_ascii=False).encode("utf-8"),
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            require(probe.returncode == 0, "STATE_TARGET_INCOMPATIBLE")
+            require(store.load() == current, "STATE_CHANGED")
             store.check_lock()
             try:
                 os.rename(dest, backup)

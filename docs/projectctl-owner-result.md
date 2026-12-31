@@ -26,6 +26,8 @@ P12と同じowner専用OS/VM/WSL環境。AIが同じWindows主体、WSL root、o
 
 既存CLIでstatusを実行してpendingがないことを確認。**pending中にコード更新・認証変更・初期化・旧版rollbackをしない**。不明なら既存owner手順で解決する。WindowsデスクトップショートカットとP12専用state/gh認証dirはそのまま維持する。旧版ツリーとjournalは別のowner-only保存先へ保全し、認証ファイルの無用な複製/外部移動を避ける。既存Secretは変更しない。
 
+旧配布の例外は下記の完全SHAに限定。#53の初回は6ファイル（ps1があれば検証）、#55はps1を含む8ファイル。両版の初回配布のみ版記録がない場合を許容し、存在時は必ず検証する。その他は13ファイルと版記録が必須。版記録は本人所有、通常ファイル、単一リンク、0600、確認済みSHA＋LF一つと完全一致。欠落・破損時に手入力で補わない。
+
 以下をowner管理の公開repo checkoutで **bash** に入って実行（zshからもbashに入る）。実際に導入した旧版の完全SHAを `OLD_SHA`、独立レビュー済み統合版の完全SHAを `NEW_SHA` に事前設定する。#53旧版と#55新版のいずれからも、旧ファイル一致・既存owner.lock排他・v1 journal READYを再検証する。旧版の実状態は本人が別途確認済みであること。未レビューbranchを自動採用しない。
 
 ~~~bash
@@ -36,6 +38,7 @@ set -euo pipefail
 umask 077
 : "${OLD_SHA:?旧版のレビュー済み完全SHAを設定}"
 : "${NEW_SHA:?新版のレビュー済み完全SHAを設定}"
+[[ $OLD_SHA =~ ^[0-9a-f]{40}$ && $NEW_SHA =~ ^[0-9a-f]{40}$ ]] || exit 1
 dest="$HOME/.local/lib/dev-workflow-p12"
 state="$HOME/.local/state/dev-workflow-p12"
 test -d "$dest" && test ! -L "$dest"
@@ -50,26 +53,23 @@ p10extras=(tools/project_result_client.py tools/project_result_reader.py
            tools/project_request_ledger.py tools/project_request_witness.py tools/project_request_git.py)
 old_files=("${core[@]}")
 new_files=("${core[@]}")
-# #53には診断モジュールがなく、旧ps1は配布時に省略した場合がある。
-# #55以降の診断モジュールは必須。P10版は追加5ファイル全て必須。
-for f in "${p12extras[@]}"; do
-    if git cat-file -e "$OLD_SHA:$f" 2>/dev/null; then
-        if [[ "$f" != tools/projectctl-shortcut.ps1 ]] || test -f "$dest/$f"; then
-            old_files+=("$f")
-        fi
-    fi
-    if git cat-file -e "$NEW_SHA:$f" 2>/dev/null; then
-        new_files+=("$f")
-    fi
-done
-if git cat-file -e "$OLD_SHA:tools/project_result_reader.py" 2>/dev/null; then
-    old_files+=("${p10extras[@]}")
-fi
-if git cat-file -e "$NEW_SHA:tools/project_result_reader.py" 2>/dev/null; then
-    new_files+=("${p10extras[@]}")
-    # 統合版では#55の両ファイルが必須。
-    for f in "${p12extras[@]}"; do git cat-file -e "$NEW_SHA:$f"; done
-fi
+# 旧版の省略例外は本人確認済みの2つのマージcommitのみ。
+v53=5c5048094c519d2feb0a32e2f54439a81c88ff95
+v55=e92ba63923efa628b380f300fef355894fbeb811
+case "$OLD_SHA" in
+    "$v53") # 初回6ファイル。ps1があれば正規配布物として照合
+        if [[ -e "$dest/tools/projectctl-shortcut.ps1" || -L "$dest/tools/projectctl-shortcut.ps1" ]]; then
+            old_files+=(tools/projectctl-shortcut.ps1)
+        fi ;;
+    "$v55") old_files+=("${p12extras[@]}") ;;
+    *) old_files+=("${p12extras[@]}" "${p10extras[@]}") ;;
+esac
+case "$NEW_SHA" in
+    "$v53") new_files+=(tools/projectctl-shortcut.ps1) ;;
+    "$v55") new_files+=("${p12extras[@]}") ;;
+    *) new_files+=("${p12extras[@]}" "${p10extras[@]}") ;;
+esac
+for f in "${new_files[@]}"; do git cat-file -e "$NEW_SHA:$f"; done
 stage=$(mktemp -d "$HOME/.local/lib/.p12-upgrade.XXXXXX")
 git archive -o "$stage/reviewed.tar" "$NEW_SHA" "${new_files[@]}"
 tar -xf "$stage/reviewed.tar" -C "$stage"
@@ -79,11 +79,33 @@ chmod -R go-rwx "$stage"
 printf '%s\n' "$NEW_SHA" > "$stage/REVIEWED_SHA"
 (
     flock -n 9
+    /usr/bin/python3 -I -B - "$dest" "$OLD_SHA" "$v53" "$v55" "${old_files[@]}" <<'PY'
+import os, stat, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+def check(p, directory):
+    m = p.lstat()
+    kind = stat.S_ISDIR(m.st_mode) if directory else stat.S_ISREG(m.st_mode) and m.st_nlink == 1
+    if not kind or m.st_uid != os.getuid() or m.st_mode & 0o077:
+        raise SystemExit("P12_INSTALL_UNSAFE")
+check(base, True)
+check(base / "tools", True)
+if {p.name for p in base.iterdir()} - {"tools", "REVIEWED_SHA"}:
+    raise SystemExit("P12_INSTALL_UNKNOWN")
+if {(p.relative_to(base)).as_posix() for p in (base / "tools").iterdir()} != set(sys.argv[5:]):
+    raise SystemExit("P12_INSTALL_FILES")
+for name in sys.argv[5:]:
+    check(base / name, False)
+marker = base / "REVIEWED_SHA"
+if os.path.lexists(marker):
+    check(marker, False)
+    if (stat.S_IMODE(marker.lstat().st_mode) != 0o600
+            or marker.read_bytes() != (sys.argv[2] + "\n").encode("ascii")):
+        raise SystemExit("P12_INSTALL_MARKER")
+elif sys.argv[2] not in sys.argv[3:5]:
+    raise SystemExit("P12_INSTALL_MARKER")
+PY
     # インストール済み旧版の必須ファイルの一致を再検証。
-    if test -e "$dest/REVIEWED_SHA" || test -L "$dest/REVIEWED_SHA"; then
-        test -f "$dest/REVIEWED_SHA" && test ! -L "$dest/REVIEWED_SHA"
-        test "$(cat "$dest/REVIEWED_SHA")" = "$OLD_SHA"
-    fi
     for f in "${old_files[@]}"; do
         test -f "$dest/$f" && test ! -L "$dest/$f"
         git show "$OLD_SHA:$f" | cmp - "$dest/$f"

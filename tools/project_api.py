@@ -7,7 +7,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
@@ -50,6 +50,8 @@ class GraphQLClient:
         self._opener = opener or urllib.request.build_opener(_NoRedirect())
         self._sleep = sleep
         self._attempts = attempts
+        self.budget_observer = None
+        self._mutation_dispatch = None
 
     @classmethod
     def from_env(cls):
@@ -75,7 +77,14 @@ class GraphQLClient:
                 method="POST",
             )
             try:
+                # For the B1 adapter, mark the irreversible uncertainty
+                # boundary *before* transport entry. Opening can send and
+                # then throw; a missing response is not proof of no send.
+                if mutation and self._mutation_dispatch is not None:
+                    self._mutation_dispatch()
                 with self._opener.open(request, timeout=15) as response:
+                    if self.budget_observer is not None:
+                        self.budget_observer(response.headers)
                     raw = response.read(16 * 1024 * 1024 + 1)
                     if len(raw) > 16 * 1024 * 1024:
                         raise ProjectError("API_RESPONSE_INVALID")
@@ -462,7 +471,7 @@ class ProjectAPI:
                 parent_id = _string(_get(parent, "id"))
                 parent_repo = _get(parent, "repository")
                 if (not _bool(_get(parent_repo, "isPrivate"))
-                        and _get(parent_repo, "nameWithOwner") in self.config.repositories):
+                        and _get(parent_repo, "nameWithOwner") in EXECUTION_REPOSITORIES):
                     # Keep the old parent projection even for historical reads.
                     _verify_public_repo(parent_repo, parent_repo["nameWithOwner"])
                     parent_content_id = parent_id
@@ -670,11 +679,14 @@ class ProjectAPI:
         return self._mutate(ADD_QUERY, {"projectId": schema.id, "contentId": content.id},
                             "addProjectV2ItemById", "item")
 
+    def _writable(self, item, key):
+        return item.repository in EXECUTION_REPOSITORIES
+
     def write_field(self, schema, item, key, value):
         self._check_schema(schema)
         if key not in ("status", "category", "action", "next_step"):
             raise ProjectError("FIELD_NOT_WRITABLE", 2)
-        if item.repository not in EXECUTION_REPOSITORIES:
+        if not self._writable(item, key):
             raise ProjectError("TARGET_NOT_ALLOWED", 2)
         spec = schema.fields[key]
         variables = {"projectId": schema.id, "itemId": item.id, "fieldId": spec.id}
@@ -699,3 +711,103 @@ class HistoryProjectAPI(ProjectAPI):
         raise ProjectError("TARGET_NOT_ALLOWED", 2)
 
     items = require_fresh_registration = add = write_field = _mutate = _reject
+
+
+class IndividualProjectAPI(ProjectAPI):
+    """One new repository, one approved existing content; no generic scan/add."""
+    def __init__(self, client, request, guard, config=None):
+        super().__init__(client, config)
+        repo = request.repository
+        if (repo not in HISTORY_REPOSITORIES or repo in EXECUTION_REPOSITORIES
+                or request.kind not in ("issue", "pr") or request.register != "none"
+                or request.category is not None or request.retry_partial
+                or not callable(guard)):
+            raise ProjectError("TARGET_NOT_ALLOWED", 2)
+        self._request = request
+        self._guard = guard
+        self._read_scope = (repo,)
+        self.config = replace(self.config, repositories=(repo,))
+        self._registered = None
+        self._last_item = None
+        self._write_armed = False
+        self._closed = False
+        self._dispatch_started = 0
+        self._responses_checked = 0
+
+    def seal_mutations(self):
+        """Disable this capability, preserving monotonic transport evidence."""
+        self._closed = True
+        return self._dispatch_started, self._responses_checked
+
+    def _begin_dispatch(self):
+        if self._closed or not self._write_armed:
+            self._reject()
+        self._dispatch_started += 1
+
+    def _reject(self, *args, **kwargs):
+        raise ProjectError("TARGET_NOT_ALLOWED", 2)
+
+    items = require_fresh_registration = add = _reject
+
+    def content(self, repository, number, kind):
+        if (repository, number, kind) != (self._request.repository,
+                                          self._request.number, self._request.kind):
+            self._reject()
+        return super().content(repository, number, kind)
+
+    def find(self, schema, content):
+        if (content.repository, content.number, content.kind) != (
+                self._request.repository, self._request.number, self._request.kind):
+            self._reject()
+        result = super().find(schema, content)
+        if self._registered is not None and (result is None
+                or result.id != self._registered.id
+                or result.content.id != self._registered.content.id):
+            self._reject()
+        if result is not None:
+            self._registered = result
+        return result
+
+    def read_item(self, schema, registered):
+        if self._registered is None or registered.id != self._registered.id or (
+                registered.content != self._registered.content):
+            self._reject()
+        item = super().read_item(schema, registered)
+        self._last_item = item
+        return item
+
+    def _writable(self, item, key):
+        return bool(not self._closed and self._request.apply and item == self._last_item
+                    and item.repository == self._request.repository
+                    and key in ("status", "action", "next_step"))
+
+    def write_field(self, schema, item, key, value):
+        if not self._writable(item, key):
+            self._reject()
+        self._guard()
+        self._write_armed = True
+        try:
+            return super().write_field(schema, item, key, value)
+        finally:
+            self._write_armed = False
+            self._last_item = None
+
+    def _mutate(self, query, variables, operation, result_key, expected_id=None):
+        if self._closed or not self._write_armed or query not in (UPDATE_QUERY, CLEAR_QUERY):
+            self._reject()
+        if type(self.client) is GraphQLClient:
+            # Only the concrete transport proves the boundary at open().
+            # Any other transport is conservatively treated as possibly
+            # sent before its mutation method is called.
+            if self.client._mutation_dispatch is not None:
+                self._reject()
+            self.client._mutation_dispatch = self._begin_dispatch
+            try:
+                result = super()._mutate(query, variables, operation, result_key, expected_id)
+            finally:
+                self.client._mutation_dispatch = None
+        else:
+            self._begin_dispatch()
+            result = super()._mutate(query, variables, operation, result_key, expected_id)
+        self._responses_checked += 1
+        return result

@@ -309,6 +309,10 @@ def execute(api, request):
     if registered is None and registration_category is None:
         raise ProjectError("NOT_REGISTERED_EXPLICIT_SELECTION_REQUIRED", 4)
     mutations = 0
+    # This conservative flag means entry into the adapter, not proof of
+    # a transport send. B1's worker additionally requires its own monotonic
+    # dispatch evidence before resolving a proven-unsent failure. The
+    # generic/P4/P6/legacy P9 callers retain this conservative behavior.
     attempted = False
 
     def check_context():

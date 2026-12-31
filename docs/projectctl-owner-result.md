@@ -26,7 +26,7 @@ P12と同じowner専用OS/VM/WSL環境。AIが同じWindows主体、WSL root、o
 
 既存CLIでstatusを実行してpendingがないことを確認。**pending中にコード更新・認証変更・初期化・旧版rollbackをしない**。不明なら既存owner手順で解決する。WindowsデスクトップショートカットとP12専用state/gh認証dirはそのまま維持する。旧版ツリーとjournalは別のowner-only保存先へ保全し、認証ファイルの無用な複製/外部移動を避ける。既存Secretは変更しない。
 
-旧配布の例外は下記の完全SHAに限定。#53の初回は6ファイル（ps1があれば検証）、#55はps1を含む8ファイル。両版の初回配布のみ版記録がない場合を許容し、存在時は必ず検証する。その他は13ファイルと版記録が必須。版記録は本人所有、通常ファイル、単一リンク、0600、確認済みSHA＋LF一つと完全一致。欠落・破損時に手入力で補わない。
+旧配布の例外は下記の完全SHAに限定。#53の初回は6ファイル（ps1があれば検証）、#55はps1を含む8ファイル。両版の初回配布のみ版記録がない場合を許容し、存在時は必ず検証する。その他は13ファイル（B1は制御検証器を加え14）と版記録が必須。版記録は本人所有、通常ファイル、単一リンク、0600、確認済みSHA＋LF一つと完全一致。欠落・破損時に手入力で補わない。
 
 以下をowner管理の公開repo checkoutで **bash** に入って実行（zshからもbashに入る）。実際に導入した旧版の完全SHAを `OLD_SHA`、独立レビュー済み統合版の完全SHAを `NEW_SHA` に事前設定する。#53旧版と#55新版のいずれからも、旧ファイル一致・既存owner.lock排他・v1 journal READYを再検証する。旧版の実状態は本人が別途確認済みであること。未レビューbranchを自動採用しない。
 
@@ -69,6 +69,12 @@ case "$NEW_SHA" in
     "$v55") new_files+=("${p12extras[@]}") ;;
     *) new_files+=("${p12extras[@]}" "${p10extras[@]}") ;;
 esac
+# 必須ファイルは固定commitのtreeで決定。設置先の有無を基準にしない。
+b1=tools/project_individual_control.py
+old_b1=$(git ls-tree --name-only "$OLD_SHA" -- "$b1")
+new_b1=$(git ls-tree --name-only "$NEW_SHA" -- "$b1")
+if [[ "$old_b1" == "$b1" ]]; then old_files+=("$b1"); fi
+if [[ "$new_b1" == "$b1" ]]; then new_files+=("$b1"); fi
 for f in "${new_files[@]}"; do git cat-file -e "$NEW_SHA:$f"; done
 stage=$(mktemp -d "$HOME/.local/lib/.p12-upgrade.XXXXXX")
 git archive -o "$stage/reviewed.tar" "$NEW_SHA" "${new_files[@]}"
@@ -111,7 +117,7 @@ PY
         git show "$OLD_SHA:$f" | cmp - "$dest/$f"
     done
     # 新版を起動せず、旧版のv1検証を既存lock内でローカル実施。
-    /usr/bin/python3 -I -B - "$dest/tools" "$state" <<'PY'
+    /usr/bin/python3 -I -B - "$dest/tools" "$state" "$old_b1" "$new_b1" "${B1_OFFLINE_CONFIRMED:-}" <<'PY'
 import sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
@@ -124,6 +130,17 @@ data = _load_json(store.path.read_text(encoding="utf-8"))
 store.validate(data)
 if data["pending"] is not None:
     raise SystemExit("pending exists: update refused")
+if sys.argv[3]:
+    # 既存owner.lockを外側のflockで保持したまま、追加のローカル下限も照合。
+    import project_individual_control as b1
+    store.locked = True
+    try:
+        for name in b1.NEW:
+            b1.floor(store, name)
+        if not sys.argv[4]:
+            b1.rollback_check(store, sys.argv[5] == "DRAINED_V1_VERIFIED")
+    except b1.ControlError:
+        raise SystemExit("B1_ROLLBACK_HOLD") from None
 PY
     backup=$(mktemp -d "$HOME/.local/lib/.p12-backup.XXXXXX")
     mv -T "$dest" "$backup/installed"
@@ -137,11 +154,11 @@ PY
 /usr/bin/python3 -E -s -B "$dest/tools/projectctl.py" status
 ~~~
 
-#58からの更新では現在の#56統合版（本人が確認した旧完全SHA）をOLD_SHA、独立レビュー後のマージ済み完全SHAをNEW_SHAとする。全13ファイルを同じ手順で更新し、reader.json、floor.json、DPAPI暗号化ファイル、reader.lockも既存のまま保全。再initialize・資格情報再登録・floor作り直しは不要。ショートカットの引数・配置先に変更はない。
+#58からの更新では現在の#56統合版（本人が確認した旧完全SHA）をOLD_SHA、独立レビュー後のマージ済み完全SHAをNEW_SHAとする。B1移行時は14ファイルに同じ手順で更新し、reader.json、floor.json、DPAPI暗号化ファイル、reader.lockも既存のまま保全。再initialize・資格情報再登録・floor作り直しは不要。ショートカットの引数・配置先に変更はない。
 
-統合版のarchiveはcore 6ファイル、P12診断・ショートカット2ファイル、P10 reader/clientとL/W検証3ファイル（計13）を含む。旧版P12専用の更新コマンドはP10追加ファイルを省くため、統合版では上記を使用する。更新中に他CLIを使わない。stage/backupはowner専用の別名ディレクトリ、既存state/owner.lock/gh認証/既存Secret/診断sidecarは移動・削除・初期化しない。失敗時は既存installを保持し、入替途中にdest不在なら退避先のSHAと内容を確認し同じ排他・READY条件で復旧する。
+統合版のarchiveはcore 6ファイル、P12診断・ショートカット2ファイル、P10 reader/clientとL/W検証3ファイル、B1のみproject_individual_control.py（B1計14）を含む。旧版P12専用の更新コマンドはP10追加ファイルを省くため、統合版では上記を使用する。更新中に他CLIを使わない。stage/backupはowner専用の別名ディレクトリ、既存state/owner.lock/gh認証/既存Secret/診断sidecarは移動・削除・初期化しない。失敗時は既存installを保持し、入替途中にdest不在なら退避先のSHAと内容を確認し同じ排他・READY条件で復旧する。
 
-ロールバックも同じ手順でOLD/NEWを逆に指定し、既存v1 journalを保持する（pending中不可）。#53へ戻す場合は `--hold-on-exit` 非対応なので、#55で保存した既知旧リンクを安全に戻すか、WSL端末で直接実行する。#55以降への更新では固定先と `--hold-on-exit menu` を保つ。[P12のショートカット更新・UNCエラー回避](projectctl-owner-approval.md#unc経由の署名エラーショートカット更新) を参照。
+B1の更新・停止・切戻しは先に[世代管理の受入条件](project-individual-control.md)を確認する。ロールバックも同じ手順でOLD/NEWを逆に指定し、既存v1 journalを保持する（pending中不可）。#53へ戻す場合は `--hold-on-exit` 非対応なので、#55で保存した既知旧リンクを安全に戻すか、WSL端末で直接実行する。#55以降への更新では固定先と `--hold-on-exit menu` を保つ。[P12のショートカット更新・UNCエラー回避](projectctl-owner-approval.md#unc経由の署名エラーショートカット更新) を参照。
 
 新規アプリを起動するのにinitializeを再実行しない。P12 journalのschema v1は不変、after_meta/attempted/pending等も引継がれる。shortcutの更新/UNC署名エラーの回避とウィンドウ保持は先行するP12 R7/R8の手順を使い、PowerShellの実行ポリシーを恒久変更しない。
 

@@ -7,6 +7,8 @@ import tempfile
 JST = timezone(timedelta(hours=9))
 # Only enumerated codes and fixed Japanese text may escape the CLI boundary.
 DESCRIPTIONS = {
+    "B1_BUDGET_HOLD": "新対象のAPI残量不足・不明または時計変化。保留を確認し、再投稿しないでください。",
+    "B1_CONTROL_RECHECK": "対象別世代・制御履歴・停止条件を照合できません。本人が再確認してください。",
     "SECRET_SET_UNCERTAIN": "個別grantの設定結果が不明です。再設定しないでください。",
     "SECRET_METADATA_CHANGED": "Secretメタデータが想定と一致しません。",
     "SECRET_METADATA_INVALID": "Secretメタデータの形式を確認できません。",

@@ -241,6 +241,7 @@ class GitHubLedgerAPI:
         self._repository_id = _id(repository_id)
         self._opener = opener or urllib.request.build_opener(_NoRedirect())
         self._git_workspace = None
+        self.budget_observer = None
 
     def _verify_repository(self):
         # The repository name alone is not durable identity (delete/recreate
@@ -275,6 +276,8 @@ class GitHubLedgerAPI:
             before_send()
         try:
             with self._opener.open(request, timeout=20) as response:
+                if self.budget_observer is not None:
+                    self.budget_observer(response.headers)
                 raw = response.read(MAX_RESPONSE + 1)
                 require(len(raw) <= MAX_RESPONSE, "LEDGER_RESPONSE_INVALID")
                 value = json.loads(raw)

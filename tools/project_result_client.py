@@ -18,11 +18,13 @@ import time
 
 try:
     from . import project_result_reader as reader
+    from .project_api import HISTORY_REPOSITORIES
     from .project_request_ingress import (API, REPOSITORY, OWNER_ID, OWNER_LOGIN,
         APPROVAL_PREFIX, MAX_COMMENT_BYTES, IngressConfig, IngressError, _positive_id, _time,
         parse_approval, _load_json)
 except ImportError:
     import project_result_reader as reader
+    from project_api import HISTORY_REPOSITORIES
     from project_request_ingress import (API, REPOSITORY, OWNER_ID, OWNER_LOGIN,
         APPROVAL_PREFIX, MAX_COMMENT_BYTES, IngressConfig, IngressError, _positive_id, _time,
         parse_approval, _load_json)
@@ -268,7 +270,7 @@ def validate_result(value):
         if (type(binding) is not dict or set(binding)!={"request_id","digest","repository","kind","number","revision"}
                 or not _positive_id(binding["request_id"]) or not _positive_id(binding["number"])
                 or binding["kind"] not in ("issue","pr")
-                or binding["repository"] not in ("dj-kata/dev-workflow","dj-kata/sdvx_helper")
+                or binding["repository"] not in HISTORY_REPOSITORIES
                 or not isinstance(binding["digest"],str) or not re.fullmatch(r"[0-9a-f]{64}",binding["digest"])):
             raise ValueError("P10_BAD_RESULT")
         _time(binding["revision"])

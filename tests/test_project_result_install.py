@@ -22,6 +22,7 @@ ROOT=Path(__file__).resolve().parents[1]
 OLD53="5c5048094c519d2feb0a32e2f54439a81c88ff95"
 OLD55="e92ba63923efa628b380f300fef355894fbeb811"
 OLD56="fb57f28edc5b3712b60d44198ad47739aba9ddc4"
+OLD59="40b41a5e52f2c84ab9b6427dbfebc3c997ca0269"
 CORE=("tools/projectctl.py","tools/project_request_ingress.py","tools/project_update.py",
       "tools/project_api.py","tools/project_diagnostics.py","tools/project_config.json")
 P12=("tools/projectctl_diagnostics.py","tools/projectctl-shortcut.ps1")
@@ -63,13 +64,13 @@ class IndependentInstall(unittest.TestCase):
         gh=home/".config/dev-workflow-p12-gh";gh.mkdir(parents=True,mode=0o700)
         marker=gh/"synthetic-auth-marker";marker.write_text("synthetic only")
         marker.chmod(0o600)
-        files=CORE+tuple(f for f in P12 if (old in (OLD55,OLD56) or f.endswith(".ps1")))
-        if old==OLD56: files+=P10
+        files=CORE+tuple(f for f in P12 if (old in (OLD55,OLD56,OLD59) or f.endswith(".ps1")))
+        if old in (OLD56,OLD59): files+=P10
         with tarfile.open(fileobj=io.BytesIO(git("archive",old,*files))) as t:
             t.extractall(dest,filter="data")
         for p in dest.rglob("*"):
             p.chmod(0o700 if p.is_dir() else 0o600)
-        if old in (OLD55,OLD56):
+        if old in (OLD55,OLD56,OLD59):
             sha=dest/"REVIEWED_SHA";sha.write_text(old+"\n");sha.chmod(0o600)
         store=ctl.StateStore(state)
         journal=dict(version=1,intake=[INTAKE,IID],baseline=META,attempted=[],pending=None)
@@ -82,7 +83,7 @@ class IndependentInstall(unittest.TestCase):
         # The CI's synthetic merge commit or reviewed local commit contains all files.
         for f in CORE+P12+P10:
             git("cat-file","-e",f"{new}:{f}")
-        for old in (OLD53,OLD55,OLD56):
+        for old in (OLD53,OLD55,OLD56,OLD59):
             with self.subTest(old=old),tempfile.TemporaryDirectory() as tmp:
                 home=Path(tmp)
                 dest,state,marker,store,journal=self.setup_case(home,old)
@@ -117,6 +118,17 @@ class IndependentInstall(unittest.TestCase):
                     rc,_=upgrade(new,old)
                     self.assertNotEqual(rc,0)
                 preserved()
+                if old==OLD59:
+                    extra=dest/"tools/unknown.py"
+                    extra.write_bytes(b"")
+                    self.assertNotEqual(upgrade(new,old)[0],0)
+                    extra.unlink()
+                    unsafe=dest/CORE[1]
+                    unsafe.chmod(0o666)
+                    self.assertNotEqual(upgrade(new,old)[0],0)
+                    unsafe.chmod(0o600)
+                    self.assertEqual((dest/"REVIEWED_SHA").read_text().strip(),new)
+                    preserved()
                 dirty=dest/CORE[0];original=dirty.read_bytes()
                 dirty.write_bytes(original+b"\n# synthetic dirty\n")
                 rc,_=upgrade(new,old)

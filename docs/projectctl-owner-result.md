@@ -79,6 +79,29 @@ chmod -R go-rwx "$stage"
 printf '%s\n' "$NEW_SHA" > "$stage/REVIEWED_SHA"
 (
     flock -n 9
+    /usr/bin/python3 -I -B - "$dest" "${old_files[@]}" <<'PY'
+import os, stat, sys
+from pathlib import Path
+base = Path(sys.argv[1])
+def check(p, directory):
+    m = p.lstat()
+    kind = stat.S_ISDIR(m.st_mode) if directory else stat.S_ISREG(m.st_mode) and m.st_nlink == 1
+    if not kind or m.st_uid != os.getuid() or m.st_mode & 0o077:
+        raise SystemExit("P12_INSTALL_UNSAFE")
+check(base, True)
+check(base / "tools", True)
+if {p.name for p in base.iterdir()} - {"tools", "REVIEWED_SHA"}:
+    raise SystemExit("P12_INSTALL_UNKNOWN")
+if {(p.relative_to(base)).as_posix() for p in (base / "tools").iterdir()} != set(sys.argv[2:]):
+    raise SystemExit("P12_INSTALL_FILES")
+for name in sys.argv[2:]:
+    check(base / name, False)
+marker = base / "REVIEWED_SHA"
+if os.path.lexists(marker):
+    check(marker, False)
+elif "tools/project_result_reader.py" in sys.argv[2:]:
+    raise SystemExit("P12_INSTALL_MARKER")
+PY
     # インストール済み旧版の必須ファイルの一致を再検証。
     if test -e "$dest/REVIEWED_SHA" || test -L "$dest/REVIEWED_SHA"; then
         test -f "$dest/REVIEWED_SHA" && test ! -L "$dest/REVIEWED_SHA"

@@ -36,7 +36,7 @@ def raw(items=(A,), *, events=("working",), start=START, end=END):
 
 
 def identity(key):
-    return (501 if key[0] == REPO else 502, key[1] + (10000 if key[2] == "pr" else 0))
+    return (p.REPOSITORY_IDS[key[0]], key[1] + (10000 if key[2] == "pr" else 0))
 
 
 class FakeAPI:
@@ -77,7 +77,7 @@ class Opener:
             if isinstance(value, Exception):
                 raise value
         elif len(parts) == 2:
-            value = {"full_name": repo, "id": rid, "html_url": f"https://github.com/{repo}",
+            value = {"full_name": repo, "id": rid, "owner": {"login": "dj-kata"}, "html_url": f"https://github.com/{repo}",
                      "private": False, "visibility": "public"}
         else:
             num = int(parts[-1])
@@ -209,8 +209,8 @@ class ApiTest(unittest.TestCase):
     def test_repository_private_renamed_and_deleted(self):
         for change in ({"private": True}, {"visibility": "private"}, {"full_name": "other/repo"}, {"id": True}):
             fake = Opener()
-            fake.overrides[REPO] = {"full_name": REPO, "id": 501, "html_url": f"https://github.com/{REPO}",
-                                     "private": False, "visibility": "public", **change}
+            fake.overrides[REPO] = {"full_name": REPO, "id": p.REPOSITORY_IDS[REPO], "html_url": f"https://github.com/{REPO}",
+                                     "private": False, "visibility": "public", "owner": {"login":"dj-kata"}, **change}
             result = p.PublicMetadata(opener=fake).observe([A, B])
             self.assertTrue(all(r.identity is None for r in result.values()))
             self.assertEqual(len(fake.calls), 1)
@@ -254,7 +254,7 @@ class ApiTest(unittest.TestCase):
             self.assertEqual(p.PublicMetadata(opener=fake).observe([A])[A].completed, completed)
         url = f"https://api.github.com/repos/{REPO}/pulls/2"
         base = {"url": url, "html_url": p.key_url(B), "number": 2, "id": 10002, "state": "closed",
-                "title": "safe", "updated_at": p.stamp(NOW), "base": {"repo": {"full_name": REPO, "id": 501, "private": False}}}
+                "title": "safe", "updated_at": p.stamp(NOW), "base": {"repo": {"full_name": REPO, "id": p.REPOSITORY_IDS[REPO], "private": False}}}
         for merged in (True, False):
             fake = Opener()
             fake.overrides[REPO+"/pulls/2"] = {**base, "merged": merged, "merged_at": p.stamp(NOW) if merged else None}
@@ -387,7 +387,7 @@ class PlannerTest(unittest.TestCase):
 
     def test_unknown_and_changed_identity_never_silently_bound(self):
         plan = self.imported(keys=(A, B))
-        self.api.overrides[A] = p.Observation(A, (501, 1999), "replacement", "Open", NOW)
+        self.api.overrides[A] = p.Observation(A, (p.REPOSITORY_IDS[REPO], 1999), "replacement", "Open", NOW)
         plan.expiry(NOW+timedelta(days=2))
         with self.assertRaises(p.PlanError):
             plan.validate_saving()
@@ -404,7 +404,7 @@ class PlannerTest(unittest.TestCase):
         plan.new(END)
         plan.add([A], ("working",))
         plan.remove([A])
-        self.api.overrides[A] = p.Observation(A, (501, 999), "replacement", "Open", NOW)
+        self.api.overrides[A] = p.Observation(A, (p.REPOSITORY_IDS[REPO], 999), "replacement", "Open", NOW)
         self.api.overrides[B] = p.Observation(B, (777, 10002), "repo replacement", "Open", NOW)
         for key in (A, B):
             with self.assertRaisesRegex(p.PlanError, "PUBLIC_IDENTITY"):
@@ -1214,7 +1214,7 @@ class R11StructuredDiagnostics(unittest.TestCase):
     def test_identity_fence_structured_and_atomic(self):
         api=FakeAPI(); planner=p.Planner(p.State(),api,now=lambda:NOW)
         planner.new(END);planner.add([A],("working",));planner.remove([A])
-        api.overrides[A]=p.Observation(A,(501,888),"other","Open",NOW)
+        api.overrides[A]=p.Observation(A,(p.REPOSITORY_IDS[REPO],888),"other","Open",NOW)
         before=planner.staged()
         with self.assertRaisesRegex(p.PlanError,"PUBLIC_IDENTITY") as caught:
             planner.add([A,B],("review",))

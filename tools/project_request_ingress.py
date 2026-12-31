@@ -162,6 +162,12 @@ def _comment_metadata(comment, config, now, *, approval=False):
 
 
 def parse_request(comment, config, now):
+    """The only parser returning an executable ingress envelope."""
+    return RequestEnvelope(*_request_fields(comment, config, now, load_config()))
+
+
+def _request_fields(comment, config, now, project_config):
+    """Validate wire data without issuing a RequestEnvelope."""
     ident, created = _comment_metadata(comment, config, now)
     fields, digest = _body(comment, REQUEST_PREFIX)
     _require(REQUEST_REQUIRED <= fields.keys() <= REQUEST_REQUIRED | REQUEST_OPTIONAL)
@@ -171,7 +177,6 @@ def parse_request(comment, config, now):
     _require(fields["expected_status"] in STATUSES + ("clear",)
              and fields["expected_action"] in OWNER_ACTIONS + ("clear",)
              and fields["expected_category"] in CATEGORIES + ("clear",))
-    project_config = load_config()
     _require(fields["repository"] in project_config.repositories
              and type(fields["number"]) is int and 0 < fields["number"] <= 2**31 - 1)
     _require(fields["expected_next_step_code"] in tuple(project_config.next_steps) + ("clear",))
@@ -208,7 +213,7 @@ def parse_request(comment, config, now):
         _validate(project_config, req)
     except (ProjectError, TypeError, ValueError):
         raise IngressError("INGRESS_REQUEST_INVALID") from None
-    return RequestEnvelope(ident, digest, created, req, agent, authorization)
+    return ident, digest, created, req, agent, authorization
 
 
 def parse_approval(comment, config, now):

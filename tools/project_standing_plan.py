@@ -24,11 +24,11 @@ import urllib.error
 import urllib.request
 
 try:
-    from .project_api import load_config
+    from .project_api import REPOSITORY_IDS, EXECUTION_REPOSITORIES
     from .project_request_worker import StandingPolicy, Rejected, MAX_ITEMS, MAX_POLICY_BYTES, timestamp, json_exact
     from .project_request_ingress import REQUEST_EVENTS
 except ImportError:
-    from project_api import load_config
+    from project_api import REPOSITORY_IDS, EXECUTION_REPOSITORIES
     from project_request_worker import StandingPolicy, Rejected, MAX_ITEMS, MAX_POLICY_BYTES, timestamp, json_exact
     from project_request_ingress import REQUEST_EVENTS
 
@@ -47,7 +47,7 @@ JST = timezone(timedelta(hours=9))
 START_MARGIN = timedelta(minutes=5)
 STATE_BYTES = 256 * 1024
 MAX_RESPONSE = 4 * 1024 * 1024
-MAX_GETS = MAX_ITEMS + 2
+MAX_GETS = MAX_ITEMS + 4
 API_TIMEOUT = 10
 API_BUDGET = 120
 EVENT_LABELS = dict(zip(REQUEST_EVENTS, ("作業開始", "レビュー", "実機確認", "本人判断", "作業再開", "完了")))
@@ -174,9 +174,22 @@ def policy_parse(raw):
         raise PlanError("POLICY_INVALID") from None
 
 
+def draft_repositories():
+    return tuple(REPOSITORY_IDS)
+
+
+def draft_only(key):
+    return key[0] not in EXECUTION_REPOSITORIES
+
+
+def display_url(key):
+    return key_url(key) + ("（ローカル案のみ・実行未許可）" if draft_only(key) else "")
+
+
 def policy_dict(policy):
     return {
-        "version": 1, "not_before": stamp(policy.not_before), "expires_at": stamp(policy.expires_at),
+        "version": 2 if any(draft_only(k) for k, _ in policy.items) else 1,
+        "not_before": stamp(policy.not_before), "expires_at": stamp(policy.expires_at),
         "items": [
             {"repository": repo, "number": number, "kind": kind,
              "events": [e for e in REQUEST_EVENTS if e in events]}
@@ -192,7 +205,7 @@ def key_url(key):
 
 def key_valid(key):
     repo, number, kind = key
-    return (repo in load_config().repositories and type(number) is int and
+    return (repo in draft_repositories() and type(number) is int and
             0 < number <= 2**31-1 and kind in ("issue", "pr"))
 
 
@@ -203,7 +216,7 @@ def parse_url(raw):
     need(match is not None, "URL_INVALID")
     repo, path, number = match.groups()
     key = repo, int(number), "issue" if path == "issues" else "pr"
-    need(repo in load_config().repositories, "URL_NOT_ALLOWED")
+    need(repo in draft_repositories(), "URL_NOT_ALLOWED")
     need(0 < key[1] <= 2**31-1, "URL_INVALID")
     return key
 
@@ -551,7 +564,7 @@ class PublicMetadata:
     def get(self, path):
         need(any(path == f"/repos/{repo}" or re.fullmatch(
             re.escape(f"/repos/{repo}") + r"/(?:issues|pulls)/[1-9][0-9]{0,9}", path)
-            for repo in load_config().repositories), "PUBLIC_PATH")
+            for repo in draft_repositories()), "PUBLIC_PATH")
         self.quota_before_get(max(1, self.required-self.calls))
         if self.calls >= MAX_GETS:
             raise public_error("PUBLIC_BUDGET", "PUBLIC_CALL_LIMIT", attempted=False)
@@ -634,10 +647,12 @@ class PublicMetadata:
             self.notify_progress()
 
     def repository(self, repo):
-        need(repo in load_config().repositories, "URL_NOT_ALLOWED")
+        need(repo in draft_repositories(), "URL_NOT_ALLOWED")
         r = self.get(f"/repos/{repo}")
         if not (r.get("full_name") == repo and r.get("html_url") == f"https://github.com/{repo}" and
-                r.get("private") is False and r.get("visibility") == "public" and ident_number(r.get("id"))):
+                r.get("private") is False and r.get("visibility") == "public" and
+                type(r.get("owner")) is dict and r["owner"].get("login") == repo.split("/")[0] and
+                ident_number(r.get("id")) and r["id"] == REPOSITORY_IDS[repo]):
             raise public_error("PUBLIC_IDENTITY", "PUBLIC_REPOSITORY_IDENTITY")
         return r["id"]
 
@@ -755,8 +770,16 @@ def batch_error(api, keys, fresh, observations):
 
 
 @dataclass(frozen=True)
+class LocalScope:
+    """Draft data only. No worker authorization method."""
+    not_before: datetime
+    expires_at: datetime
+    items: tuple
+
+
+@dataclass(frozen=True)
 class Proposal:
-    policy: StandingPolicy
+    policy: StandingPolicy | LocalScope
     identities: tuple = ()
 
     def items(self):
@@ -775,7 +798,23 @@ class Proposal:
 
 def local_policy(obj):  # empty is *only* a locally editable non-policy.
     need(type(obj) is dict and set(obj) == {"version", "not_before", "expires_at", "items"})
-    need(type(obj["version"]) is int and obj["version"] == 1)
+    need(type(obj["version"]) is int and obj["version"] in (1, 2))
+    if obj["version"] == 2:
+        # Local v2 is never accepted by the worker, known import or applied records.
+        entries = obj["items"]
+        need(type(entries) is list and 0 < len(entries) <= MAX_ITEMS)
+        need(len(compact(obj).encode()) <= MAX_POLICY_BYTES, "POLICY_INVALID")
+        start, end = parse_time(obj["not_before"]), parse_time(obj["expires_at"])
+        need(timedelta(0) < end - start <= timedelta(days=30))
+        items = {}
+        for entry in entries:
+            need(type(entry) is dict and set(entry) == {"repository", "number", "kind", "events"})
+            key = entry["repository"], entry["number"], entry["kind"]
+            need(key_valid(key) and key not in items)
+            need(type(entry["events"]) is list and events_valid(entry["events"]))
+            items[key] = frozenset(entry["events"])
+        need(any(draft_only(key) for key in items))
+        return LocalScope(start, end, tuple(items.items()))
     if obj["items"] == []:
         start, end = parse_time(obj["not_before"]), parse_time(obj["expires_at"])
         try:
@@ -798,6 +837,8 @@ def checked_proposal(raw):
         need(key_valid(key) and key in items and key not in ids)
         pair = entry["repo_id"], entry["content_id"]
         need(all(ident_number(i) for i in pair) and pair not in used)
+        if isinstance(policy, LocalScope):
+            need(pair[0] == REPOSITORY_IDS[key[0]], "PUBLIC_IDENTITY")
         ids[key] = pair
         used.add(pair)
     # Existing worker rejects exact repo/num/kind duplicates. CLI additionally
@@ -842,7 +883,7 @@ def checked_record(raw):
     need(type(raw) is dict and set(raw) == {"proposal", "noted_at", "source"})
     need(raw["source"] in ("known_import", "owner_reported_applied"))
     proposal = checked_proposal(raw["proposal"])
-    need(bool(proposal.policy.items))
+    need(isinstance(proposal.policy, StandingPolicy) and bool(proposal.policy.items))
     return Record(proposal, parse_time(raw["noted_at"]), raw["source"])
 
 
@@ -870,21 +911,27 @@ class State:
     draft: Proposal | None = None
 
     def payload(self):
-        return {"version": 1, "known": self.known.payload() if self.known else None,
+        draft = self.draft.payload() if self.draft else None
+        return {"version": draft["policy"]["version"] if draft else 1,
+                "known": self.known.payload() if self.known else None,
                 "last_applied": self.last_applied.payload() if self.last_applied else None,
-                "draft": self.draft.payload() if self.draft else None}
+                "draft": draft}
 
     @classmethod
     def parse(cls, raw):
         try:
             data = exact_json(raw)
             need(type(data) is dict and set(data) == {"version", "known", "last_applied", "draft"}
-                 and type(data["version"]) is int and data["version"] == 1)
+                 and type(data["version"]) is int and data["version"] in (1, 2))
             known, applied = checked_record(data["known"]), checked_record(data["last_applied"])
             need(applied is None or applied.source == "owner_reported_applied")
             if known and known.source == "owner_reported_applied":
                 need(known == applied)
             draft = checked_proposal(data["draft"]) if data["draft"] is not None else None
+            need(data["version"] == (2 if draft and isinstance(draft.policy, LocalScope) else 1))
+            if data["version"] == 2:
+                ids = draft.ids()
+                need(all(k in ids for k in draft.items() if draft_only(k)))
             state = cls(known, applied, draft)
             identity_fences(state_proposals(state))
             return state
@@ -1102,12 +1149,12 @@ class Planner:
         need(timedelta(0) < end-start <= timedelta(days=30), "WINDOW_INVALID")
         if new:
             need(self.state.known is None and self.proposal is None, "IMPORT_OR_DISCARD_FIRST")
-            self.proposal = validate(Proposal(StandingPolicy(start, end, ())))
+            self.proposal = validate(Proposal(LocalScope(start, end, ())))
         else:
             old = self.require_draft()
             need(start >= max(old.policy.not_before, self.known_start() or old.policy.not_before),
                  "BOUNDARY_BEFORE_KNOWN")
-            plan = validate(Proposal(StandingPolicy(start, end, old.policy.items), old.identities))
+            plan = validate(Proposal(LocalScope(start, end, old.policy.items), old.identities))
             self.remember(plan)
             self.proposal = plan
             self.display_observations.clear()
@@ -1168,7 +1215,7 @@ class Planner:
             return False
         start, until = self.edit_window(items, expiry)
         # Keep the existing end unless the owner explicitly edits it.
-        plan = validate(Proposal(StandingPolicy(start, until, tuple(sorted(items.items()))),
+        plan = validate(Proposal(LocalScope(start, until, tuple(sorted(items.items()))),
                                  tuple(sorted(ids.items()))))
         self.remember(plan)
         self.proposal = plan
@@ -1190,7 +1237,7 @@ class Planner:
         preview = dict(items)
         preview.update({k: frozenset(events) for k in fresh})
         start, until = self.edit_window(preview)
-        validate(Proposal(StandingPolicy(start, until, tuple(sorted(preview.items()))),
+        validate(Proposal(LocalScope(start, until, tuple(sorted(preview.items()))),
                           tuple(sorted(ids.items()))))
         observations = self.fresh_rows(fresh)
         checked = {}
@@ -1319,10 +1366,10 @@ def diff_lines(base, plan):
     for k in sorted(set(old) | set(new)):
         if old.get(k) != new.get(k):
             change = "追加" if k not in old else "削除" if k not in new else "イベント変更"
-            lines.append(f"{change} {key_url(k)}: {labeled(old.get(k, ()))} → "
+            lines.append(f"{change} {display_url(k)}: {labeled(old.get(k, ()))} → "
                          f"{labeled(new.get(k, ()))}")
         elif extended:
-            lines.append(f"期限延長（イベント維持） {key_url(k)}")
+            lines.append(f"期限延長（イベント維持） {display_url(k)}")
     if base == plan:
         lines.append("変更なし")
     if not new:
@@ -1524,7 +1571,7 @@ class Menu:
         self.say("前回観測一覧（API使用なし）: 以前の公開観測、最新未確認。認可・整理候補・保存前確認には使いません。")
         now, mono = p.now(), p.display_clock()
         for key in sorted(plan.items()):
-            prefix = f"{key_url(key)} [{labeled(plan.items()[key])}]"
+            prefix = f"{display_url(key)} [{labeled(plan.items()[key])}]"
             cached = p.display_observations.get(key)
             if cached is None:
                 self.say(f"{prefix}: 前回観測なし")
@@ -1579,7 +1626,7 @@ class Menu:
         self.say(f"確認済み: {confirmed}件 / 取得失敗: {failed}件 / 未照会: {skipped}件")
         for obs in rows:
             result = "確認済み（未追加）" if obs.identity is not None else observation_description(obs)
-            self.say(f"{key_url(obs.key)}: {result}")
+            self.say(f"{display_url(obs.key)}: {result}")
         if any(obs.code == "PUBLIC_RATE_LIMIT" for obs in rows):
             for line in rate_lines(batch.rate, self.planner.now()):
                 self.say(line)
@@ -1719,6 +1766,8 @@ class Menu:
         else:
             self.say("本人適用記録なし")
         if p.proposal:
+            if isinstance(p.proposal.policy, LocalScope):
+                self.say("新規リポジトリを含むローカル案（実行未許可）。適用には使用できません。")
             self.say(f"ローカル案 {len(p.proposal.items())}件 / "
                      f"{warning(p.proposal.policy, p.now())} / 期限 {dual(p.proposal.policy.expires_at)}")
             self.say("未保存変更あり" if p.staged() != self.saved else "現在のローカル案")
@@ -1739,7 +1788,7 @@ class Menu:
             for key in keys:
                 check = obs_code(plan, p.observations.get(key), key)
                 if check != "OK":
-                    self.say(f"確認不能（整理候補にしない） {key_url(key)}: {self.describe_public_failure(p.observations.get(key)) or check}")
+                    self.say(f"確認不能（整理候補にしない） {display_url(key)}: {self.describe_public_failure(p.observations.get(key)) or check}")
             keys = [k for k in keys if obs_code(plan, p.observations.get(k), k) == "OK"
                     and p.observations[k].completed]
         last_repo = None
@@ -1752,7 +1801,7 @@ class Menu:
             # No raw API title/status unless identity matches.
             details = f"{obs.state} / {obs.title} / 更新 {stamp(obs.revision)}" if check == "OK" else self.describe_public_failure(obs) or check
             candidate = " / 整理候補（Project Doneの証拠ではない）" if check == "OK" and obs.completed else ""
-            self.say(f"{index}. {key_url(key)} [{labeled(plan.items()[key])}]"
+            self.say(f"{index}. {display_url(key)} [{labeled(plan.items()[key])}]"
                          f" {details}{candidate}")
         if refresh and any(obs.code == "PUBLIC_RATE_LIMIT" for obs in p.observations.values()):
             for line in rate_lines(getattr(p.api, "rate", RateInfo()), p.now()):
@@ -1867,7 +1916,7 @@ class Menu:
             for key in sorted(proposal.items()):
                 code = obs_code(proposal, p.observations.get(key), key)
                 if code != "OK":
-                    self.say(f"{key_url(key)}: {self.describe_public_failure(p.observations.get(key)) or code}")
+                    self.say(f"{display_url(key)}: {self.describe_public_failure(p.observations.get(key)) or code}")
             if any(obs.code == "PUBLIC_RATE_LIMIT" for obs in p.observations.values()):
                 for line in rate_lines(getattr(p.api, "rate", RateInfo()), p.now()):
                     self.say(line)
@@ -1934,7 +1983,7 @@ class Menu:
                         keys, events = self.failed_add
                         self.say("再試行候補（未保存・公開情報を再取得）:")
                         for key in sorted(set(keys)):
-                            self.say(f"{key_url(key)}: {labeled(events)}")
+                            self.say(f"{display_url(key)}: {labeled(events)}")
                         if self.ask("再検証する RETRY（その他は取消）: ") == "RETRY":
                             self.add_targets(keys, events)
                         else:
@@ -1956,7 +2005,7 @@ class Menu:
                         else:
                             self.say("イベント変更を取り消しました。")
                     else:
-                        self.say("削除候補: " + " ".join(key_url(k) for k in selected))
+                        self.say("削除候補: " + " ".join(display_url(k) for k in selected))
                         if self.ask("ローカル案から削除 REMOVE: ") == "REMOVE":
                             p.remove(selected)
                             self.say(f"ローカル案から削除: {len(selected)}件 / 残り: {len(p.proposal.items())}件。")
@@ -1986,7 +2035,7 @@ class Menu:
                             obs = p.observations.get(key)
                             check = obs_code(p.proposal, obs, key)
                             if check != "OK":
-                                self.say(f"{key_url(key)}: {self.describe_public_failure(obs) or check}")
+                                self.say(f"{display_url(key)}: {self.describe_public_failure(obs) or check}")
                         if any(obs.code == "PUBLIC_RATE_LIMIT" for obs in p.observations.values()):
                             for line in rate_lines(getattr(p.api, "rate", RateInfo()), p.now()):
                                 self.say(line)

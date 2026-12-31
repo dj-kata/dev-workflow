@@ -75,8 +75,14 @@ def _id(value):
 
 def target_key(repository, kind, number):
     """Private, canonical target key for the explicitly allowed public refs."""
-    require(repository in ("dj-kata/dev-workflow", "dj-kata/sdvx_helper")
-            and kind in ("issue", "pr") and type(number) is int and 0 < number <= 2**31 - 1,
+    require(repository in ("dj-kata/dev-workflow", "dj-kata/sdvx_helper"),
+            "LEDGER_TARGET_INVALID")
+    return _canonical_target_key(repository, kind, number)
+
+
+def _canonical_target_key(repository, kind, number):
+    """Wire encoding only. Callers must enforce their own repository scope."""
+    require(kind in ("issue", "pr") and type(number) is int and 0 < number <= 2**31 - 1,
             "LEDGER_TARGET_INVALID")
     return hashlib.sha256(json.dumps([repository, kind, number],
                                     separators=(",", ":")).encode("ascii")).hexdigest()

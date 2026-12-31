@@ -14,17 +14,23 @@ def page(nodes, *, next_cursor=None):
                                          "endCursor": next_cursor}}
 
 
+def repository_info(repo, private=False):
+    return {"nameWithOwner": repo, "isPrivate": private,
+            "owner": {"login": "dj-kata"}, "visibility": "PRIVATE" if private else "PUBLIC",
+            "databaseId": {"dj-kata/sdvx_helper": 686557275,
+                           "dj-kata/dev-workflow": 1513457188}.get(repo, 999)}
+
+
 def content(kind="issue", *, state="OPEN", reason=None, revision="2026-12-27T00:00:01Z",
             parent=False, private=False, repo="dj-kata/sdvx_helper", reopened=None):
     base = {"__typename": "Issue" if kind == "issue" else "PullRequest", "id": "C1",
             "number": 7, "updatedAt": revision,
             ("issueState" if kind == "issue" else "prState"): state,
-            "repository": {"nameWithOwner": repo, "isPrivate": private},
+            "repository": repository_info(repo, private),
             "timelineItems": {"nodes": [{"createdAt": reopened}] if reopened else []}}
     if kind == "issue":
         base.update(stateReason=reason,
-                    parent={"id": "PARENT", "repository": {"nameWithOwner": repo,
-                                                          "isPrivate": private}} if parent else None,
+                    parent={"id": "PARENT", "repository": repository_info(repo, private)} if parent else None,
                     subIssuesSummary={"total": 2, "completed": 1})
     else:
         base["merged"] = state == "MERGED"
@@ -89,7 +95,7 @@ class FakeGitHub:
         if operation == "Content":
             if self.content_hook:
                 self.content_hook(self)
-            return {"repository": {"nameWithOwner": "dj-kata/sdvx_helper", "isPrivate": False,
+            return {"repository": {**repository_info("dj-kata/sdvx_helper"),
                                    "issueOrPullRequest": self.raw_content}}
         if operation == "ContentItems":
             rows = [{"id": x["id"], "isArchived": x["isArchived"], "project": {"id": self.project_id}}

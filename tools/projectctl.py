@@ -25,7 +25,7 @@ try:
         API, REPOSITORY, OWNER_ID, OWNER_LOGIN, REQUEST_PREFIX, APPROVAL_PREFIX,
         MAX_COMMENT_BYTES, MAX_PAGES, IngressConfig, IngressError,
         parse_request, parse_approval, _load_json, _time, _positive_id)
-    from .project_api import load_config
+    from .project_api import HISTORY_REPOSITORIES, REPOSITORY_IDS, load_config
     from . import projectctl_diagnostics as diag
     from .project_update import _desired, _expected
 except ImportError:
@@ -33,7 +33,7 @@ except ImportError:
         API, REPOSITORY, OWNER_ID, OWNER_LOGIN, REQUEST_PREFIX, APPROVAL_PREFIX,
         MAX_COMMENT_BYTES, MAX_PAGES, IngressConfig, IngressError,
         parse_request, parse_approval, _load_json, _time, _positive_id)
-    from project_api import load_config
+    from project_api import HISTORY_REPOSITORIES, REPOSITORY_IDS, load_config
     import projectctl_diagnostics as diag
     from project_update import _desired, _expected
 
@@ -165,7 +165,9 @@ class Gh:
 
     def get(self, path, *, timeout=45):
         require(path == "user" or any(path == f"repos/{repo}" or
-                path.startswith(f"repos/{repo}/") for repo in TARGETS),
+                path.startswith(f"repos/{repo}/") for repo in TARGETS)
+                or any(re.fullmatch(r"repos/" + re.escape(repo) + r"(?:/(?:issues|pulls)/[1-9][0-9]{0,9})?", path)
+                       for repo in HISTORY_REPOSITORIES),
                 "GH_ENDPOINT_NOT_ALLOWED")
         # No arbitrary URLs, user interpolation into flags, or shell.
         require(".." not in path and not any(c.isspace() for c in path))
@@ -285,10 +287,11 @@ class Gateway:
                 and data.get("type") == "User", "OWNER_AUTH_REQUIRED")
 
     def repo(self, repo, *, read=None):
-        require(repo in TARGETS)
+        require(repo in HISTORY_REPOSITORIES)
         read=self.gh.get if read is None else read
         data = read("repos/" + repo)
         require(type(data) is dict and data.get("full_name") == repo
+                and type(data.get("id")) is int and data["id"] == REPOSITORY_IDS[repo]
                 and data.get("private") is False and data.get("visibility") == "public"
                 and type(data.get("owner")) is dict
                 and data["owner"].get("id") == OWNER_ID
@@ -408,7 +411,7 @@ class Gateway:
                 e = parse_request(c, context.config, now)
             except IngressError:
                 continue
-            if (e.authorization != "individual" or e.comment_id in blocked
+            if (e.request.repository not in TARGETS or e.authorization != "individual" or e.comment_id in blocked
                     or e.created_at < context.not_before
                     or now + timedelta(seconds=60) >= e.created_at + timedelta(seconds=context.config.ttl_seconds)
                     or (e.request.apply and (context.apply_not_before is None
@@ -1039,6 +1042,7 @@ class Controller:
                 return "CANCELLED"
             chosen = first.candidates[index]
             self.out("選択した候補:\n" + display_candidate(chosen, first.context.config.ttl_seconds))
+        require(chosen.request.repository in TARGETS, "TARGET_MISMATCH")
         if chosen.request.event=="resume":
             self.out("レビュー指摘による作業再開は、レビュー合格・マージ承認を意味しません。")
         self.out("旧要求の状態・本人対応の解消を本人が確認し、期待条件が妥当と判断した場合のみ承認してください。")

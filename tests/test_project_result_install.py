@@ -22,6 +22,7 @@ ROOT=Path(__file__).resolve().parents[1]
 OLD53="5c5048094c519d2feb0a32e2f54439a81c88ff95"
 OLD55="e92ba63923efa628b380f300fef355894fbeb811"
 OLD56="fb57f28edc5b3712b60d44198ad47739aba9ddc4"
+OLD78="24bbc2ed714e134da30e0b012e4f614dca4b8625"
 OLD59="40b41a5e52f2c84ab9b6427dbfebc3c997ca0269"
 CORE=("tools/projectctl.py","tools/project_request_ingress.py","tools/project_update.py",
       "tools/project_api.py","tools/project_diagnostics.py","tools/project_config.json")
@@ -64,26 +65,44 @@ class IndependentInstall(unittest.TestCase):
         gh=home/".config/dev-workflow-p12-gh";gh.mkdir(parents=True,mode=0o700)
         marker=gh/"synthetic-auth-marker";marker.write_text("synthetic only")
         marker.chmod(0o600)
-        files=CORE+tuple(f for f in P12 if (old in (OLD55,OLD56,OLD59) or f.endswith(".ps1")))
-        if old in (OLD56,OLD59): files+=P10
+        files=CORE+tuple(f for f in P12 if (old in (OLD55,OLD56,OLD59,OLD78) or f.endswith(".ps1")))
+        if old in (OLD56,OLD59,OLD78): files+=P10
         with tarfile.open(fileobj=io.BytesIO(git("archive",old,*files))) as t:
             t.extractall(dest,filter="data")
         for p in dest.rglob("*"):
             p.chmod(0o700 if p.is_dir() else 0o600)
-        if old in (OLD55,OLD56,OLD59):
+        if old in (OLD55,OLD56,OLD59,OLD78):
             sha=dest/"REVIEWED_SHA";sha.write_text(old+"\n");sha.chmod(0o600)
         store=ctl.StateStore(state)
         journal=dict(version=1,intake=[INTAKE,IID],baseline=META,attempted=[],pending=None)
         with store.lock():store.save(journal)
         return dest,state,marker,store,journal
 
+    def test_old_status_during_v2_pending_cannot_issue_a_second_grant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp)
+            dest,state,marker,store,journal=self.setup_case(home,OLD78)
+            pending=dict(request_id=101,digest=binding()["digest"],stage="posted",
+                         approval_id=222,after_meta=META,expires_at=ctl.stamp(NOW))
+            with store.lock():
+                store.save({**journal,"pending":pending})
+                ctl.b1.mark_v2(store)
+            old=store.path.read_bytes()
+            env=dict(HOME=str(home),PATH="/usr/bin:/bin",LC_ALL="C.UTF-8")
+            for action in ("status","approve"):
+                rc,out=run_pty(["/usr/bin/python3","-E","-s","-B",str(dest/CORE[0]),action],env)
+                self.assertIn("PENDING",out)
+                if action=="approve":
+                    self.assertNotEqual(rc,0)
+                self.assertEqual(store.path.read_bytes(),old)
+
     def test_documented_upgrade_from_both_and_rollback_fail_closed(self):
         script=(ROOT/"docs/projectctl-owner-result.md").read_text(encoding="utf-8").split("~~~bash\n",1)[1].split("~~~",1)[0]
         new=git("rev-parse","HEAD").decode().strip()
         # The CI's synthetic merge commit or reviewed local commit contains all files.
-        for f in CORE+P12+P10:
+        for f in CORE+P12+P10+("tools/project_individual_control.py",):
             git("cat-file","-e",f"{new}:{f}")
-        for old in (OLD53,OLD55,OLD56,OLD59):
+        for old in (OLD53,OLD55,OLD56,OLD59,OLD78):
             with self.subTest(old=old),tempfile.TemporaryDirectory() as tmp:
                 home=Path(tmp)
                 dest,state,marker,store,journal=self.setup_case(home,old)
@@ -108,7 +127,7 @@ class IndependentInstall(unittest.TestCase):
                 self.assertEqual(rc,0,out)
                 self.assertIn("READY",out)
                 preserved()
-                for f in CORE+P12+P10:
+                for f in CORE+P12+P10+("tools/project_individual_control.py",):
                     self.assertEqual((dest/f).read_bytes(),git("show",f"{new}:{f}"))
                 self.assertIn("--hold-on-exit",(dest/P12[1]).read_text(encoding="utf-8"))
                 rc,out=run_pty(["/usr/bin/python3","-E","-s","-B",str(dest/CORE[0]),"--help"],env)

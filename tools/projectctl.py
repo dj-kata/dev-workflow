@@ -24,17 +24,19 @@ try:
     from .project_request_ingress import (
         API, REPOSITORY, OWNER_ID, OWNER_LOGIN, REQUEST_PREFIX, APPROVAL_PREFIX,
         MAX_COMMENT_BYTES, MAX_PAGES, IngressConfig, IngressError,
-        parse_request, parse_approval, _load_json, _time, _positive_id)
+        parse_request, parse_new_request, parse_approval, _load_json, _time, _positive_id)
     from .project_api import HISTORY_REPOSITORIES, REPOSITORY_IDS, load_config
     from . import projectctl_diagnostics as diag
+    from . import project_individual_control as b1
     from .project_update import _desired, _expected
 except ImportError:
     from project_request_ingress import (
         API, REPOSITORY, OWNER_ID, OWNER_LOGIN, REQUEST_PREFIX, APPROVAL_PREFIX,
         MAX_COMMENT_BYTES, MAX_PAGES, IngressConfig, IngressError,
-        parse_request, parse_approval, _load_json, _time, _positive_id)
+        parse_request, parse_new_request, parse_approval, _load_json, _time, _positive_id)
     from project_api import HISTORY_REPOSITORIES, REPOSITORY_IDS, load_config
     import projectctl_diagnostics as diag
+    import project_individual_control as b1
     from project_update import _desired, _expected
 
 
@@ -127,6 +129,51 @@ def http_json_body(result):
     return body
 
 
+class ApprovalBudget:
+    """P12 individual v2 only. Observe gh --include, never query /rate_limit."""
+    def __init__(self):
+        self.remaining = self.reset = self.observed = self.tick = None
+        self.invalid = False
+
+    def observe(self, raw):
+        now, tick = time.time(), time.monotonic()
+        try:
+            block = re.split(rb"\r?\n\r?\n", raw[:32772], maxsplit=1)
+            if len(block) != 2:
+                raise ValueError
+            h = {}
+            for line in block[0].splitlines()[1:]:
+                name, _, value = line.partition(b":")
+                name = name.lower()
+                if name == b"retry-after" or name in h:
+                    raise ValueError
+                if name.startswith(b"x-ratelimit-"):
+                    h[name] = value.strip()
+            if h[b"x-ratelimit-resource"] != b"core":
+                raise ValueError
+            def number(key):
+                v = h[b"x-ratelimit-" + key]
+                if not re.fullmatch(rb"(0|[1-9][0-9]{0,10})", v):
+                    raise ValueError
+                return int(v)
+            left, reset = number(b"remaining"), number(b"reset")
+            if not (0 <= left <= number(b"limit") <= 100000 and now < reset <= now+3605):
+                raise ValueError
+            if self.reset is not None:
+                if reset != self.reset or not self.ready(1):
+                    raise ValueError
+                left = min(left, self.remaining - 1)
+            self.remaining, self.reset, self.observed, self.tick = left, reset, now, tick
+        except (ValueError, KeyError):
+            self.invalid = True
+
+    def ready(self, reserve):
+        now, tick = time.time(), time.monotonic()
+        return (not self.invalid and self.remaining is not None and self.remaining >= reserve
+                and self.observed <= now < self.reset and tick >= self.tick
+                and abs((now-self.observed)-(tick-self.tick)) < 2)
+
+
 class Gh:
     """Fixed host, owner auth context, no environment token or raw output."""
 
@@ -135,6 +182,7 @@ class Gh:
         self.executable = str(executable)
         self.directory = str(directory)
         self.runner = runner
+        self.budget = ApprovalBudget()
         self.env = {
             "PATH": "/usr/bin:/bin:/usr/local/bin",
             "HOME": str(home or Path.home()),
@@ -151,7 +199,12 @@ class Gh:
                 cwd=self.directory, env=self.env, timeout=timeout,
                 check=False, shell=False)
             if http:
-                body = http_json_body(result)
+                try:
+                    body = http_json_body(result)
+                except Stop:
+                    self.budget.invalid = True
+                    raise
+                self.budget.observe(result.stdout)
             else:
                 require(result.returncode == 0, "GH_FAILED_OR_UNCERTAIN")
                 body = result.stdout
@@ -159,6 +212,7 @@ class Gh:
                 require(len(body) <= MAX_JSON, "GH_RESPONSE_TOO_LARGE")
                 return _load_json(body.decode("utf-8", errors="strict"))
         except (OSError, subprocess.TimeoutExpired):
+            self.budget.invalid = True
             raise Stop("API_TRANSIENT" if read_only else "GH_FAILED_OR_UNCERTAIN") from None
         except (subprocess.SubprocessError, IngressError, ValueError):
             raise Stop("GH_FAILED_OR_UNCERTAIN") from None
@@ -206,6 +260,8 @@ class Snapshot:
     comments: tuple
     candidates: tuple
     conflicts: tuple
+    controls: tuple = ()
+    excluded: tuple = ()
     # Candidate IDs describe public evidence, never actual processing state.
 
 
@@ -399,33 +455,54 @@ class Gateway:
             return False
         return closed_complete if q.event == "complete" else v.get("state") == "open"
 
-    def snapshot(self, now, attempted):
+    def snapshot(self, now, attempted, store=None):
         context = self.context()
         comments = self.comments(context.config)
         blocked = approval_ids(comments) | set(attempted)
         candidates = []
+        controls = {}
+        excluded = set()
         for c in comments:
             if type(c.get("body")) is not str or not c["body"].startswith(REQUEST_PREFIX):
                 continue
             try:
                 e = parse_request(c, context.config, now)
             except IngressError:
-                continue
-            if (e.request.repository not in TARGETS or e.authorization != "individual" or e.comment_id in blocked
+                if store is None:
+                    continue
+                try:
+                    e = parse_new_request(c, context.config, now)
+                except IngressError:
+                    continue
+            if (e.authorization != "individual" or e.comment_id in blocked
                     or e.created_at < context.not_before
                     or now + timedelta(seconds=60) >= e.created_at + timedelta(seconds=context.config.ttl_seconds)
                     or (e.request.apply and (context.apply_not_before is None
                         or e.created_at < context.apply_not_before))):
                 continue
-            if self.target_ok(e):
+            repo = e.request.repository
+            if repo in b1.NEW:
+                if repo in excluded:
+                    continue
+                try:
+                    if repo not in controls:
+                        controls[repo] = b1.read_proof(store, repo, context.main, self.gh.get)
+                    if b1.eligible(controls[repo], e, context) and self.target_ok(e):
+                        candidates.append(e)
+                except (b1.ControlError, Stop):
+                    # Do not select another candidate for the affected repo.
+                    excluded.add(repo)
+            elif repo in TARGETS and self.target_ok(e):
                 candidates.append(e)
+        candidates = [e for e in candidates if e.request.repository not in excluded]
         # Never guess which competing same-item request the owner means.
         grouped = {}
         for e in candidates:
             grouped.setdefault(candidate_key(e), []).append(e)
         unique = [v[0] for v in grouped.values() if len(v) == 1]
         conflicts = tuple(sorted(e.comment_id for v in grouped.values() if len(v) > 1 for e in v))
-        return Snapshot(context, comments, tuple(sorted(unique, key=lambda e: e.comment_id)), conflicts)
+        return Snapshot(context, comments, tuple(sorted(unique, key=lambda e: e.comment_id)), conflicts,
+                        tuple(controls.items()), tuple(sorted(excluded)))
 
     def secret_metadata(self, *, read=None):
         # List returns metadata only. A 404/auth error is NOT proof of absence.
@@ -935,6 +1012,16 @@ class Controller:
         state = self.get_state()
         self.show_pending(state)
         self.show_last_stop()
+        for name in b1.NEW:
+            try:
+                rec = b1.floor(self.store, name)
+                if rec is not None:
+                    row = rec["proof"]["row"]
+                    status = ("停止完了（本人確認時点）" if rec["drained"] else
+                              "停止開始・未排出" if row["phase"] == "disabled" else "世代受入済み")
+                    self.out(f"{name} G{row['generation']} {row['phase']} {status}（ローカル記録のみ）")
+            except b1.ControlError:
+                self.out(f"{name}: B1_CONTROL_RECHECK 世代記録を確認できません。")
         # status is local only: no secret fetch, no actual receipt inference.
         return "PENDING" if state["pending"] else "READY"
 
@@ -1006,10 +1093,15 @@ class Controller:
         return "RESOLVED"
 
     def _recheck(self, state, previous, chosen):
-        snapshot = self.g.snapshot(self.clock(), attempted_ids(state))
+        snapshot = self.g.snapshot(self.clock(), attempted_ids(state), self.store)
         require(snapshot.context == previous.context and
                 configuration_identity(snapshot.context) == state["intake"],
                 "REQUEST_CONTEXT_CHANGED")
+        target = chosen.request.repository
+        if target in b1.NEW:
+            require(target in dict(previous.controls) and target not in snapshot.excluded
+                    and dict(previous.controls)[target] == dict(snapshot.controls).get(target),
+                    "B1_CONTROL_RECHECK")
         require(chosen in snapshot.candidates, "REQUEST_CHANGED_OR_CONFLICT")
         return snapshot
 
@@ -1020,14 +1112,20 @@ class Controller:
             self.show_pending(state)
             raise Stop("PENDING_GRANT_BLOCKS_APPROVAL")
         require(len(state["attempted"]) < MAX_ATTEMPTS, "JOURNAL_LIMIT")
-        first = self.g.snapshot(self.clock(), attempted_ids(state))
+        first = self.g.snapshot(self.clock(), attempted_ids(state), self.store)
         require(configuration_identity(first.context) == state["intake"], "INTAKE_CHANGED")
         require(self.g.secret_metadata() == state["baseline"], "SECRET_METADATA_CHANGED")
         self.out("公開情報上の承認候補（未処理・未適用の証明ではありません）。")
+        for name in first.excluded:
+            self.out(f"{name}: B1_CONTROL_RECHECK 制御未受入・停止中または照合不能、承認対象外。")
         for ident in first.conflicts:
             self.out(f"同一項目に複数の有効候補のため除外: request={ident}")
         for idx, e in enumerate(first.candidates, 1):
             self.out(f"[{idx}] " + display_candidate(e, first.context.config.ttl_seconds))
+            if e.request.repository in b1.NEW:
+                proof = dict(first.controls)[e.request.repository]
+                self.out(f"個別限定 G{proof['row']['generation']} {proof['row']['phase']} "
+                         f"境界 {proof['merged_at']} / main {first.context.main}")
         if not first.candidates:
             self.out("承認可能な公開候補なし。Private状態は未確認です。")
             return "NO_CANDIDATE"
@@ -1042,7 +1140,8 @@ class Controller:
                 return "CANCELLED"
             chosen = first.candidates[index]
             self.out("選択した候補:\n" + display_candidate(chosen, first.context.config.ttl_seconds))
-        require(chosen.request.repository in TARGETS, "TARGET_MISMATCH")
+        repo = chosen.request.repository
+        require(repo in TARGETS or (repo in b1.NEW and repo in dict(first.controls)), "TARGET_MISMATCH")
         if chosen.request.event=="resume":
             self.out("レビュー指摘による作業再開は、レビュー合格・マージ承認を意味しません。")
         self.out("旧要求の状態・本人対応の解消を本人が確認し、期待条件が妥当と判断した場合のみ承認してください。")
@@ -1062,6 +1161,13 @@ class Controller:
         grant = {"version": 1, "not_before": stamp(grant_start), "expires_at": stamp(expiry),
                  "approvals": [{"request_id": chosen.comment_id, "digest": chosen.digest,
                                 "decision": "approve"}]}
+        if repo in b1.NEW:
+            # Reserve room for another snapshot, bounded POST confirmation
+            # and downstream scan. This is a lower bound, not a reservation.
+            reserve = 300 + 5*(1 + len(first.comments)//100) + 2*len(first.comments)
+            require(self.g.gh.budget.ready(reserve), "B1_BUDGET_HOLD")
+            grant = b1.issue(dict(first.controls)[repo], chosen, first.context, now, expiry)
+            grant_start = time_value(grant["not_before"])
         # Reserve durably BEFORE either write. No error path clears this.
         pending = {"request_id": chosen.comment_id, "digest": chosen.digest,
                    "stage": "reserved", "approval_id": None, "after_meta": None,
@@ -1073,6 +1179,14 @@ class Controller:
         require(self.g.secret_metadata() == state["baseline"], "SECRET_METADATA_CHANGED")
         self.g.idle()
         require(self.clock() + timedelta(seconds=60) < expiry, "APPROVAL_EXPIRED_BEFORE_GRANT")
+        if repo in b1.NEW:
+            require(self.g.gh.budget.ready(reserve), "B1_BUDGET_HOLD")
+            record = b1.floor(self.store, repo)
+            require(record is not None and record["proof"] == dict(first.controls)[repo],
+                    "B1_CONTROL_RECHECK")
+            record["expiry"] = stamp(max(expiry, time_value(record["expiry"]) if record["expiry"] else expiry))
+            b1.save(self.store, repo, record)
+            b1.mark_v2(self.store)
         self.failure_phase = "secret_setting"
         self.g.set_grant(grant)
         after = self.g.secret_metadata()
@@ -1093,6 +1207,8 @@ class Controller:
         require(self.g.secret_metadata() == after, "SECRET_METADATA_CHANGED")
         self.g.idle()
         require(self.clock() < expiry, "APPROVAL_EXPIRED_BEFORE_POST")
+        if repo in b1.NEW:
+            require(self.g.gh.budget.ready(270 + 4*(1 + len(first.comments)//100)), "B1_BUDGET_HOLD")
         body = APPROVAL_PREFIX + json.dumps({"request_id": chosen.comment_id,
                 "digest": chosen.digest}, separators=(",", ":"))
         self.failure_phase = "post"
@@ -1100,6 +1216,9 @@ class Controller:
         self.record_post_response(pending, self.g.post_response_id(response, body))
         approved = self.g.confirm_post(first.context.config, response, body, chosen, self.clock, grant_start, expiry)
         require(grant_start <= approved.created_at < expiry, "APPROVAL_POST_UNCERTAIN_WINDOW")
+        if repo in b1.NEW:
+            require(b1.GrantV2.parse(json.dumps(grant)).allows(chosen, approved, self.clock()),
+                    "APPROVAL_POST_UNCERTAIN_WINDOW")
         ident = approved.comment_id
         pending["stage"] = "posted"
         pending["approval_id"] = ident
@@ -1160,7 +1279,7 @@ class Controller:
             try:
                 return self._run_locked(action)
             except (Exception, KeyboardInterrupt) as exc:
-                code = diag.fixed_code(str(exc)) if isinstance(exc, Stop) else "UNKNOWN_RECHECK"
+                code = diag.fixed_code(str(exc)) if isinstance(exc, (Stop, b1.ControlError)) else "UNKNOWN_RECHECK"
                 # Never let optional diagnostics change the journal or failure
                 # disposition. Status itself remains local read-only.
                 if action != "status":
@@ -1175,6 +1294,8 @@ class Controller:
                 raise Stop(code) from None
 
     def _run_locked(self, action):
+        if action in ("control-accept", "control-recover", "control-drained"):
+            return b1.accept(self, action)
         if action == "menu":
             # Normal shortcut: no ID copy, default approve for ready state.
             state = self.store.load()
@@ -1257,7 +1378,8 @@ def main(argv=None, *, entrypoint=run_entrypoint, ask_close=input):
     parser.add_argument("--hold-on-exit", action="store_true",
                         help="本人ショートカット用：終了結果をEnterまで表示")
     parser.add_argument("action", nargs="?", default="menu",
-                        choices=("menu", "initialize", "status", "approve", "resolve", "result", "wait"))
+                        choices=("menu", "initialize", "status", "approve", "resolve", "result", "wait",
+                                 "control-accept", "control-recover", "control-drained"))
     args = parser.parse_args(argv)
     result = entrypoint(args)
     # Only the reviewed shortcut passes this flag. No waiting in the direct

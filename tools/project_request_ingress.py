@@ -4,7 +4,7 @@ An App-authored request is not owner approval. The separate approval route
 must be independently protected by the owner; REST null App metadata alone
 does not prove human intent. No standing policy is enabled here.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
@@ -13,10 +13,10 @@ from urllib import request as urllib_request
 
 try:
     from .project_update import Request, OWNER_ACTIONS, STATUSES, CATEGORIES, _timestamp, _validate
-    from .project_api import load_config, ProjectError
+    from .project_api import load_config, ProjectError, HISTORY_REPOSITORIES, EXECUTION_REPOSITORIES
 except ImportError:
     from project_update import Request, OWNER_ACTIONS, STATUSES, CATEGORIES, _timestamp, _validate
-    from project_api import load_config, ProjectError
+    from project_api import load_config, ProjectError, HISTORY_REPOSITORIES, EXECUTION_REPOSITORIES
 
 
 API = "https://api.github.com"
@@ -166,6 +166,18 @@ def parse_request(comment, config, now):
     return RequestEnvelope(*_request_fields(comment, config, now, load_config()))
 
 
+def parse_new_request(comment, config, now):
+    """New-repository individual candidate, *never* execution authority."""
+    view = replace(load_config(), repositories=HISTORY_REPOSITORIES)
+    envelope = RequestEnvelope(*_request_fields(comment, config, now, view))
+    _require(envelope.request.repository not in EXECUTION_REPOSITORIES
+             and envelope.authorization == "individual", "INGRESS_TARGET_NOT_ALLOWED")
+    # Unlike old wire compatibility, the new route must be explicit.
+    fields, _ = _body(comment, REQUEST_PREFIX)
+    _require(fields.get("authorization") == "individual")
+    return envelope
+
+
 def _request_fields(comment, config, now, project_config):
     """Validate wire data without issuing a RequestEnvelope."""
     ident, created = _comment_metadata(comment, config, now)
@@ -253,6 +265,23 @@ class IngressClient:
         self._clock = now or (lambda: datetime.now(timezone.utc))
         self._repo_url = f"{API}/repos/{REPOSITORY}"
         self._issue_url = f"{self._repo_url}/issues/{config.issue_number}"
+        # Worker enables this narrowly only for a parsed, single v2 grant.
+        self.new_repository = None
+        self.budget_observer = None
+
+    def _parse_candidate(self, comment, now):
+        try:
+            return parse_request(comment, self.config, now)
+        except IngressError:
+            if self.new_repository is None:
+                raise
+            value = parse_new_request(comment, self.config, now)
+            _require(value.request.repository == self.new_repository)
+            return value
+
+    def control_get(self, path):
+        _require(re.fullmatch(r"repos/dj-kata/dev-workflow/(?:git/ref/heads/main|pulls/[1-9][0-9]*|commits/[a-f0-9]{40}|actions/runs/[1-9][0-9]*(?:/attempts/1/jobs\?per_page=100)?)", path))
+        return self._get(f"{API}/{path}")
 
     def _now(self):
         value = self._clock()
@@ -271,6 +300,8 @@ class IngressClient:
             with self._open(req, timeout=20) as response:
                 _require(response.geturl() == url and response.status == 200,
                          "INGRESS_HTTP_INVALID")
+                if self.budget_observer is not None:
+                    self.budget_observer(response.headers)
                 payload = response.read(MAX_RESPONSE_BYTES + 1)
             _require(len(payload) <= MAX_RESPONSE_BYTES, "INGRESS_RESPONSE_TOO_LARGE")
             return _load_json(payload.decode("utf-8", errors="strict"))
@@ -353,6 +384,7 @@ class IngressClient:
                 _require(type(after.get("comments")) is int
                          and after["comments"] == count == len(result),
                          "INGRESS_PAGINATION_UNSTABLE")
+                self.comment_pages = page
                 return tuple(result)
         raise IngressError("INGRESS_PAGINATION_LIMIT")
 
@@ -367,7 +399,7 @@ class IngressClient:
                 continue
             try:
                 if body.startswith(REQUEST_PREFIX):
-                    requests.append(parse_request(comment, self.config, now))
+                    requests.append(self._parse_candidate(comment, now))
                 elif body.startswith(APPROVAL_PREFIX):
                     approval = parse_approval(comment, self.config, now)
                     approvals.setdefault(approval.request_id, []).append(approval)
@@ -447,7 +479,7 @@ class IngressClient:
         request_comment = self.get_comment(env.comment_id)
         approval_comment = self.get_comment(approval.comment_id)
         now = self._now()
-        _require(parse_request(request_comment, self.config, now) == env
+        _require(self._parse_candidate(request_comment, now) == env
                  and parse_approval(approval_comment, self.config, now) == approval,
                  "INGRESS_APPROVAL_CHANGED")
         return env.request

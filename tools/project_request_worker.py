@@ -7,17 +7,17 @@ from pathlib import Path
 import re
 
 try:
-    from .project_api import EXECUTION_REPOSITORIES, GraphQLClient, ProjectAPI, ProjectError, load_config
+    from .project_api import EXECUTION_REPOSITORIES, GraphQLClient, ProjectAPI, IndividualProjectAPI, ProjectError, load_config
     from .project_update import execute, _timestamp
     from .project_request_ingress import IngressClient, IngressConfig, IngressError, REQUEST_EVENTS
-    from .project_request_ledger import Ledger, LedgerError, target_key, canonical_created_at, ledger_mode
+    from .project_request_ledger import Ledger, LedgerError, target_key, _canonical_target_key, canonical_created_at, ledger_mode
     from .project_request_witness import Recovery, verify_writer_separation, WriterSeparationError, ProbeFailure
     from .project_diagnostics import RequestDiagnostic as Diagnostic
 except ImportError:
-    from project_api import EXECUTION_REPOSITORIES, GraphQLClient, ProjectAPI, ProjectError, load_config
+    from project_api import EXECUTION_REPOSITORIES, GraphQLClient, ProjectAPI, IndividualProjectAPI, ProjectError, load_config
     from project_update import execute, _timestamp
     from project_request_ingress import IngressClient, IngressConfig, IngressError, REQUEST_EVENTS
-    from project_request_ledger import Ledger, LedgerError, target_key, canonical_created_at, ledger_mode
+    from project_request_ledger import Ledger, LedgerError, target_key, _canonical_target_key, canonical_created_at, ledger_mode
     from project_request_witness import Recovery, verify_writer_separation, WriterSeparationError, ProbeFailure
     from project_diagnostics import RequestDiagnostic as Diagnostic
 
@@ -169,6 +169,7 @@ class Settings:
     apply_not_before: datetime | None
     standing: StandingPolicy | None
     individual: IndividualPolicy | None = None
+    individual_v2: object = None
 
 
 def _ignore_stage(_):
@@ -235,11 +236,26 @@ def settings(env, event, *, startup_stage=_ignore_stage):
     if env.get("PROJECT_REQUESTS_STANDING_ENABLED") == "true":
         standing = StandingPolicy.parse(env.get("PROJECT_REQUEST_STANDING_POLICY"))
         require(standing.not_before >= start)
+
     individual = None
-    if env.get("PROJECT_REQUEST_INDIVIDUAL_APPROVALS"):
-        individual = IndividualPolicy.parse(env["PROJECT_REQUEST_INDIVIDUAL_APPROVALS"])
-        require(individual.not_before >= start)
-    return Settings(run_id, issue_number, issue_id, sha, start, apply_start, standing, individual)
+    individual_v2 = None
+    raw = env.get("PROJECT_REQUEST_INDIVIDUAL_APPROVALS")
+    if raw:
+        require(type(raw) is str and len(raw.encode("utf-8")) <= MAX_POLICY_BYTES)
+        document = json_exact(raw)
+        require(type(document) is dict and type(document.get("version")) is int)
+        if document["version"] == 2:
+            try:
+                from .project_individual_control import GrantV2
+            except ImportError:
+                from project_individual_control import GrantV2
+            individual_v2 = GrantV2.parse(raw)
+            require(individual_v2.not_before >= start)
+        else:
+            individual = IndividualPolicy.parse(raw)
+            require(individual.not_before >= start)
+    return Settings(run_id, issue_number, issue_id, sha, start, apply_start, standing,
+                    individual, individual_v2)
 
 
 def bind_private_item_revision(api, request, created_at):
@@ -266,7 +282,24 @@ def bind_private_item_revision(api, request, created_at):
 
 def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(timezone.utc),
             executor=execute, revision_guard=bind_private_item_revision,
-            startup_stage=_ignore_stage):
+            startup_stage=_ignore_stage, budget=None):
+    new_grant = config.individual_v2
+    if new_grant is not None:
+        require(config.individual is None)
+        ingress.new_repository = new_grant.repository
+        # Observe responses from existing transports, never query /rate_limit.
+        # A malformed quota for a new path cannot authorize its claim/write.
+        if budget is None:
+            try:
+                from .project_individual_budget import Budget
+            except ImportError:
+                from project_individual_budget import Budget
+            budget = Budget(clock)
+        ingress.budget_observer = budget.observer("automatic")
+        if hasattr(ledger, "api"):
+            ledger.api.budget_observer = budget.observer("ledger")
+        if hasattr(ledger, "witness"):
+            ledger.witness.api.budget_observer = budget.observer("witness")
     # All API and ledger state must be complete and authenticated before any
     # attempt, including recovery of orphaned claims from deleted comments.
     startup_stage(Diagnostic.PUBLIC_INGRESS_RECHECK)
@@ -298,13 +331,23 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
         # mutations. Next wake will scan fresh state.
         return True
     startup_stage(Diagnostic.PUBLIC_INGRESS_RECHECK)
+    approved = ingress.approved_requests()
+    require(all(e.request.repository in EXECUTION_REPOSITORIES or (
+                    new_grant is not None and e.request.repository == new_grant.repository)
+                for e, _ in approved))
     candidates = {envelope.comment_id: (envelope, owner)
-                  for envelope, owner in ingress.approved_requests()
-                  if envelope.authorization == "individual" and config.individual is not None
-                  and config.individual.allows(owner, "approve", clock())}
+                  for envelope, owner in approved
+                  if envelope.authorization == "individual" and
+                  ((envelope.request.repository in EXECUTION_REPOSITORIES
+                    and config.individual is not None
+                    and config.individual.allows(owner, "approve", clock()))
+                   or (new_grant is not None and
+                       envelope.request.repository == new_grant.repository
+                       and new_grant.allows(envelope, owner, clock())))}
     if config.standing is not None:
         for envelope in ingress.valid_requests():
             if envelope.comment_id not in candidates and config.standing.allows(envelope, clock()):
+                require(envelope.request.repository in EXECUTION_REPOSITORIES)
                 candidates[envelope.comment_id] = (envelope, None)
     startup_stage(Diagnostic.UNKNOWN_RECHECK)
     failed = False
@@ -312,13 +355,18 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
     for envelope, approval in sorted(candidates.values(), key=lambda pair: (
             pair[0].created_at, pair[0].comment_id)):
         req = envelope.request
-        # Independent of ingress and policy parsing; never claim even a preview.
-        require(req.repository in EXECUTION_REPOSITORIES)
+        # Independent of parser, including a synthesized envelope.
+        new = req.repository not in EXECUTION_REPOSITORIES
+        if new and not (new_grant is not None and approval is not None
+                and new_grant.repository == req.repository
+                and new_grant.allows(envelope, approval, clock())):
+            continue
         if envelope.created_at < config.not_before:
             continue
         if req.apply and (config.apply_not_before is None or envelope.created_at < config.apply_not_before):
             continue
-        metadata = dict(target_key=target_key(req.repository, req.kind, req.number),
+        metadata = dict(target_key=(_canonical_target_key if new else target_key)(
+                            req.repository, req.kind, req.number),
                         request_created_at=canonical_created_at(envelope.created_at),
                         apply=req.apply)
         # A complete verified ledger snapshot precedes this scan. Terminal
@@ -341,9 +389,28 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
         def check_authorization_window():
             if approval is None:
                 require(config.standing is not None and config.standing.allows(envelope, clock()))
+            elif new:
+                require(new_grant.allows(envelope, approval, clock()))
+                boundary = max(config.not_before, new_grant.merged_at,
+                               config.apply_not_before if req.apply else config.not_before)
+                require(envelope.created_at.replace(microsecond=0) > boundary.replace(microsecond=0))
             else:
                 require(envelope.authorization == "individual" and config.individual is not None
                         and config.individual.allows(approval, "approve", clock()))
+
+        def check_live(*, first=False, claiming=False, final=False):
+            check_authorization_window()
+            if new:
+                created = new_grant.validate_live(ingress.control_get, config.main_sha,
+                                        config.run_id if first else None, clock)
+                if first:
+                    boundary = max(config.not_before, new_grant.merged_at,
+                                   config.apply_not_before if req.apply else config.not_before)
+                    require(created.replace(microsecond=0) > boundary.replace(microsecond=0))
+                    require(created <= budget.job_end - timedelta(minutes=15))
+                if not final:
+                    budget.check(new_grant.expires_at, claiming=claiming)
+                check_authorization_window()
 
         def revalidate():
             ingress.check_main_head(config.main_sha)
@@ -351,9 +418,43 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
             return (ingress.revalidate_request(envelope) if approval is None
                     else ingress.revalidate(envelope, approval))
 
+        # All new-target-only checks must happen before claiming. A failed
+        # observation cannot affect a different repository's valid candidate.
+        api = None
         try:
             require(revalidate() == req)
-        except (IngressError, Rejected):
+            if new:
+                require(req.register == "none" and req.category is None
+                        and not req.retry_partial and req.event in REQUEST_EVENTS)
+                # New API only; preserve existing adapter and old projection.
+                def write_guard():
+                    check_live()
+                base_api = api_factory()
+                require(hasattr(ledger, "witness"))
+                base_api.client.budget_observer = budget.observer("project")
+                if isinstance(base_api.client, GraphQLClient):
+                    base_api.client._attempts = 1  # B1 unknown/limit: no retry
+                api = IndividualProjectAPI(base_api.client, req, write_guard)
+                observed = api.content(req.repository, req.number, req.kind)
+                require(_timestamp(observed.revision) == _timestamp(req.expected_revision))
+                jobs = ingress.control_get(f"repos/{REPO}/actions/runs/{config.run_id}/attempts/1/jobs?per_page=100")
+                require(type(jobs) is dict and type(jobs.get("jobs")) is list
+                        and type(jobs.get("total_count")) is int
+                        and jobs["total_count"] == len(jobs["jobs"]) < 100)
+                matching = [j for j in jobs["jobs"] if j.get("name") == "process"]
+                require(len(matching) == 1)
+                job = matching[0]
+                require(type(job.get("id")) is int and job["id"] > 0
+                        and type(job.get("run_id")) is int and job["run_id"] == config.run_id
+                        and type(job.get("run_attempt")) is int and job["run_attempt"] == 1 and job.get("status") == "in_progress"
+                        and job.get("head_sha") == config.main_sha)
+                started = timestamp(job.get("started_at"))
+                require(started <= clock() < started + timedelta(minutes=15))
+                budget.set_job(started, ingress.comment_pages)
+                check_live(first=True, claiming=True)
+        except Exception as exc:
+            if not new and not isinstance(exc, (IngressError, Rejected)):
+                raise
             failed = True
             continue
         outcome = ledger.claim(envelope.comment_id, envelope.digest, config.run_id, **metadata)
@@ -382,7 +483,8 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
                 verify_claim = getattr(ledger, "verify_claim", None)
                 if verify_claim is not None:
                     verify_claim(envelope.comment_id, envelope.digest, config.run_id)
-                api = api_factory()
+                if not new:
+                    api = api_factory()
                 bound = revision_guard(api, req, envelope.created_at)
                 if verify_claim is not None:
                     verify_claim(envelope.comment_id, envelope.digest, config.run_id)
@@ -390,7 +492,21 @@ def process(ingress, ledger, api_factory, config, *, clock=lambda: datetime.now(
                 # authorization deadline. Recheck after the last paired read,
                 # then pass the same trusted guard into every P3 write boundary.
                 check_authorization_window()
+                if new:
+                    # Recheck at the executor boundary, including fresh
+                    # metadata and estimated reserve for terminal writes.
+                    check_live()
                 result = executor(api, replace(bound, _before_mutation=check_authorization_window))
+                if new:
+                    # A failure here after successful mutation is UNCERTAIN,
+                    # not an ordinary failed receipt.
+                    try:
+                        new_grant.validate_live(ingress.control_get, config.main_sha, None, clock)
+                        budget.check(new_grant.expires_at)
+                    except Exception:
+                        if result.mutation_count != 0:
+                            raise ProjectError("PARTIAL_OR_UNCERTAIN_UPDATE_RECHECK", 5) from None
+                        raise Rejected() from None
                 # A read-only observation is not a completed approval if
                 # its verification itself finished after expiry. Never
                 # retroactively reject a fully verified, already-sent write.

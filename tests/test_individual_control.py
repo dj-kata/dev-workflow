@@ -1,5 +1,6 @@
 """B1: local git + synthetic public data only, no credentials, no network."""
 import base64
+import hashlib
 from dataclasses import replace
 from datetime import timedelta
 import json
@@ -40,6 +41,130 @@ def pr(number=101, main=MERGE, head=HEAD, when=START):
                 state="closed", merged_at=b.stamp(when), merge_commit_sha=main,
                 merged_by=dict(id=b.OWNER_ID, login=b.OWNER),
                 head=dict(repo=central(), sha=head), base=dict(repo=central(), ref="main"))
+
+
+# #79導入時 (c8f1901f) の固定fixture。現行JSON・productionのNEW/initialから生成しない。
+G0 = (
+    b'{"repositories":{"dj-kata/inf_daken_counter_obsw":{"control_pr":null,"generation":0,'
+    b'"phase":"disabled","previous_record_hash":null,"repository_id":612624392},'
+    b'"dj-kata/stream_helper_core":{"control_pr":null,"generation":0,"phase":"disabled",'
+    b'"previous_record_hash":null,"repository_id":1502753316}},"version":1}\n'
+)
+
+
+def packed(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def successor(before, name, phase, number):
+    old = before[name]
+    row = dict(old, generation=old["generation"] + 1, phase=phase, control_pr=number,
+               previous_record_hash=hashlib.sha256(packed(old)).hexdigest())
+    return {**before, name: row}
+
+
+class ControlGenerations(unittest.TestCase):
+    def setUp(self):
+        self.zero = json.loads(G0)["repositories"]
+
+    def test_frozen_introduction(self):
+        self.assertEqual(hashlib.sha256(G0).hexdigest(),
+                         "22bacef36125c4523f88b934d0f24ac6bf4af97c063e0459690b707d3f9a074e")
+        self.assertEqual(b.NEW, {name: row["repository_id"] for name, row in self.zero.items()})
+        self.assertEqual(b.rows(G0), self.zero)
+        self.assertEqual(wire({name: b.initial(name) for name in b.NEW}), G0)
+
+    def check_snapshot(self, raw):
+        # 単一版で確定できる条件のみ。直前版との比較はtransition、
+        # 実PR番号・親・変更範囲・世代履歴はcheck_proposal/auditの責務。
+        current = b.rows(raw)
+        self.assertEqual(set(current), set(self.zero))
+        self.assertEqual(raw, packed({"repositories": current, "version": 1}) + b"\n")
+        numbers = set()
+        for name, row in current.items():
+            initial = self.zero[name]
+            self.assertEqual(set(row), set(initial))
+            self.assertEqual(row["repository_id"], initial["repository_id"])
+            generation = row["generation"]
+            self.assertIs(type(generation), int)
+            self.assertGreaterEqual(generation, 0)
+            if generation == 0:
+                self.assertEqual(row, initial)
+                continue
+            self.assertIs(type(row["control_pr"]), int)
+            self.assertGreater(row["control_pr"], 0)
+            self.assertNotIn(row["control_pr"], numbers)
+            numbers.add(row["control_pr"])
+            self.assertRegex(row["previous_record_hash"], r"^[0-9a-f]{64}\Z")
+            self.assertIn(row["phase"], ("disabled", "dry-run", "apply"))
+            if generation == 1:
+                self.assertEqual(row["phase"], "dry-run")
+                self.assertEqual(row["previous_record_hash"], hashlib.sha256(packed(initial)).hexdigest())
+            elif generation == 2:
+                self.assertIn(row["phase"], ("disabled", "apply"))
+
+    def test_current_document(self):
+        raw = b.CONTROL_PATH.read_bytes()
+        # Windowsのcheckout変換は、indexの正規LF版との完全一致でのみ許容。
+        # LF配布・合成fixtureにはGitも履歴も不要。
+        if sys.platform == "win32" and raw.endswith(b"\r\n"):
+            indexed = subprocess.check_output(["git", "show", ":" + b.PATH],
+                                              cwd=b.CONTROL_PATH.parent.parent)
+            self.assertEqual(raw, indexed[:-1] + b"\r\n")
+            raw = indexed
+        self.check_snapshot(raw)
+
+    def test_snapshot_rejects_noncanonical_bytes(self):
+        for raw in (G0.rstrip(), G0 + b"\n", G0.replace(b"\n", b"\r\n"),
+                    b" " + G0, G0.replace(b'"version":1', b'"version":1,"version":1')):
+            with self.subTest(raw=raw), self.assertRaises((b.ControlError, AssertionError)):
+                self.check_snapshot(raw)
+
+    def test_snapshot_rejects_bad_rows(self):
+        good = successor(self.zero, CORE, "dry-run", 11)
+        for change in (dict(generation=True), dict(generation=-1), dict(phase="apply"),
+                       dict(phase="disabled"), dict(control_pr=None), dict(control_pr=0),
+                       dict(previous_record_hash=None), dict(previous_record_hash="a"*64),
+                       dict(repository_id=612624392)):
+            with self.subTest(change=change), self.assertRaises((b.ControlError, AssertionError)):
+                self.check_snapshot(wire({**good, CORE: dict(good[CORE], **change)}))
+        for rows in ({CORE: good[CORE]}, {**good, "other": good[CORE]},
+                     successor(good, IIDX, "dry-run", 11)):
+            with self.subTest(rows=rows), self.assertRaises((b.ControlError, AssertionError)):
+                self.check_snapshot(wire(rows))
+
+    def test_advance_stop_and_resume(self):
+        for name in self.zero:
+            for phases in (("dry-run", "disabled", "dry-run", "apply"),
+                           ("dry-run", "apply", "disabled", "dry-run", "disabled")):
+                before = self.zero
+                for number, phase in enumerate(phases, 10):
+                    with self.subTest(name=name, phases=phases, number=number):
+                        after = successor(before, name, phase, number)
+                        self.assertEqual(b.transition(before, after, number), name)
+                        self.check_snapshot(wire(after))
+                    before = after
+
+    def test_reject_illegal_transition(self):
+        dry = successor(self.zero, CORE, "dry-run", 10)
+        apply = successor(dry, CORE, "apply", 11)
+        for before, after, pr in (
+                (self.zero, successor(self.zero, CORE, "apply", 10), 10),
+                (dry, successor(dry, CORE, "dry-run", 11), 11),
+                (dry, dry, 10), (dry, apply, 12),
+                (self.zero, successor(dry, IIDX, "dry-run", 12), 10)):
+            with self.subTest(pr=pr, after=after), self.assertRaises(b.ControlError):
+                b.transition(before, after, pr)
+
+    def test_reject_invalid_chain(self):
+        dry = successor(self.zero, CORE, "dry-run", 10)
+        apply = successor(dry, CORE, "apply", 11)
+        stopped = successor(apply, CORE, "disabled", 12)
+        for change in (dict(generation=4), dict(generation=1), dict(generation=2),
+                       dict(repository_id=612624392), dict(control_pr=13),
+                       dict(previous_record_hash=dry[CORE]["previous_record_hash"])):
+            with self.subTest(change=change), self.assertRaises(b.ControlError):
+                b.transition(apply, {**stopped, CORE: dict(stopped[CORE], **change)}, 12)
 
 
 class Fake(FakeGh):
@@ -235,15 +360,22 @@ class Approval(unittest.TestCase):
             self.assertEqual(self.store.load()["pending"]["stage"],"reserved")
         self.assertEqual(len(self.fake.write_log),1)
 
-    def test_disabled_by_default_or_missing_floor(self):
-        self.assertEqual(b.rows(b.CONTROL_PATH.read_bytes()),{r:b.initial(r) for r in b.NEW})
+    def test_corrupt_floor_blocks_approval(self):
         with self.store.lock():
-            path = b.local_path(self.store,CORE)
-        path.write_bytes(b"{}")
-        self.assertEqual(self.invoke("approve"),"NO_CANDIDATE")
-        path.unlink()
-        self.assertEqual(self.invoke("approve"),"NO_CANDIDATE")
-        self.assertEqual(self.fake.write_log,[])
+            b.local_path(self.store, CORE).write_bytes(b"{}")
+        self.assertEqual(self.invoke("approve"), "NO_CANDIDATE")
+        self.assertEqual(self.fake.write_log, [])
+
+    def test_missing_floor_blocks_approval(self):
+        with self.store.lock():
+            b.local_path(self.store, CORE).unlink()
+        self.assertEqual(self.invoke("approve"), "NO_CANDIDATE")
+        self.assertEqual(self.fake.write_log, [])
+
+    def test_mismatched_floor_blocks_approval(self):
+        self.fake.rows = changed(self.fake.rows, CORE, "disabled", 102)
+        self.assertEqual(self.invoke("approve"), "NO_CANDIDATE")
+        self.assertEqual(self.fake.write_log, [])
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "WSL operator history verifier")

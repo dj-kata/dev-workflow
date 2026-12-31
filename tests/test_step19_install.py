@@ -15,6 +15,22 @@ P17 = "3a1d7ded0de43efc0276a0382d9fcddd359ad1c0"
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "Linux/WSL installer")
 class CombinedInstall(unittest.TestCase):
+    def test_step19_strict_preflight(self):
+        script = (r.ROOT/"docs/step19-install.md").read_text(encoding="utf-8").split(
+            "~~~bash\n", 1)[1].split("~~~", 1)[0]
+        for case in (None, *r.BAD_MARKERS):
+            with self.subTest(case=case), r.tempfile.TemporaryDirectory() as tmp:
+                for unit, old in (("p12", r.OLD59), ("p13-plan", P13), ("p17", P17)):
+                    dest = Path(tmp)/".local/lib"/("dev-workflow-"+unit)
+                    dest.mkdir(mode=0o700, parents=True)
+                    r.damage_marker(dest/"REVIEWED_SHA", old, case if unit=="p12" else None)
+                result = subprocess.run(["bash", "-c", script], cwd=r.ROOT,
+                    env=dict(HOME=tmp, PATH="/usr/bin:/bin", LC_ALL="C.UTF-8"),
+                    input=r.git("rev-parse", "HEAD", "HEAD^{tree}"), capture_output=True, timeout=10)
+                self.assertEqual(result.returncode == 0, case is None, result.stderr)
+                if case:
+                    self.assertIn(b"REVIEWED_SHA_", result.stderr)
+
     def test_schedule_independent(self):
         s.ScheduleInstall.setUpClass()
         case = s.ScheduleInstall()

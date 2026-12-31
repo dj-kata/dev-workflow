@@ -177,5 +177,80 @@ with patch.object(Path,"is_file",fixed),patch.object(c.os,"access",return_value=
                 preserved()
                 self.assertEqual((dest/CORE[0]).read_bytes(),git("show",f"{old}:{CORE[0]}"))
 
+    def check_layout(self, old, mutate, accepted=False):
+        script = (ROOT/"docs/projectctl-owner-result.md").read_text(encoding="utf-8").split(
+            "~~~bash\n", 1)[1].split("~~~", 1)[0]
+        new = git("rev-parse", "HEAD").decode().strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            dest, state, auth, store, _ = self.setup_case(home, old)
+            mutate(dest)
+            def snapshot():
+                return [(p.relative_to(dest), p.lstat().st_ino, p.lstat().st_mode,
+                         p.read_bytes() if p.is_file() else None)
+                        for p in sorted(dest.rglob("*"))]
+            before = snapshot()
+            inode = dest.stat().st_ino
+            evidence = store.path.read_bytes(), store.lock_path.stat().st_ino, auth.read_bytes()
+            rc, out = run_pty(["bash", "-c", script], dict(
+                HOME=tmp, PATH="/usr/bin:/bin", LC_ALL="C.UTF-8", OLD_SHA=old, NEW_SHA=new))
+            self.assertEqual(evidence, (store.path.read_bytes(), store.lock_path.stat().st_ino,
+                                        auth.read_bytes()))
+            if accepted:
+                self.assertEqual(rc, 0, out)
+                self.assertIn("READY", out)
+                self.assertEqual((dest/"REVIEWED_SHA").read_bytes(), (new+"\n").encode())
+            else:
+                self.assertNotEqual(rc, 0, out)
+                self.assertNotIn("READY", out)
+                self.assertEqual(dest.stat().st_ino, inode)
+                self.assertEqual(snapshot(), before)
+                self.assertFalse(list(dest.parent.glob(".p12-backup.*")))
+
+    def test_r8_required_distribution_members(self):
+        for old in (OLD53, OLD55, OLD56, OLD59):
+            with self.subTest(old=old, missing=True):
+                missing = CORE[0] if old == OLD53 else P12[1]
+                self.check_layout(old, lambda d: (d/missing).unlink())
+            with self.subTest(old=old, modified=True):
+                self.check_layout(old, lambda d: (d/P12[1]).write_bytes(b"modified"))
+        for old in (OLD56, OLD59):
+            self.check_layout(old, lambda d: (d/P10[0]).unlink())
+
+    def test_r8_legacy_initial_installs(self):
+        self.check_layout(OLD53, lambda d: (d/P12[1]).unlink(), accepted=True)
+        self.check_layout(OLD55, lambda d: (d/"REVIEWED_SHA").unlink(), accepted=True)
+
+    def test_r9_byte_exact_and_link_safety(self):
+        for old in (OLD53, OLD55, OLD56, OLD59):
+            for case in (BAD_MARKERS if old == OLD59 else ("double",)):
+                with self.subTest(old=old, case=case):
+                    self.check_layout(old, lambda d: damage_marker(d/"REVIEWED_SHA", old, case))
+        self.check_layout(OLD56, lambda d: (d/"REVIEWED_SHA").unlink())
+
+
+BAD_MARKERS = ("no-lf", "double", "many", "crlf", "leading", "trailing", "wrong",
+               "empty", "missing", "symlink", "hardlink", "permissions")
+
+
+def damage_marker(path, sha, case):
+    valid = sha + "\n"
+    values = {"no-lf": sha, "double": valid+"\n", "many": valid+"\n\n",
+              "crlf": sha+"\r\n", "leading": " "+valid, "trailing": sha+" \n",
+              "wrong": "a"*40+"\n", "empty": ""}
+    path.write_bytes(values.get(case, valid).encode("ascii"))
+    path.chmod(0o600)
+    other = path.parent.parent/"other"
+    if case == "missing":
+        path.unlink()
+    elif case == "symlink":
+        path.rename(other)
+        path.symlink_to(other)
+    elif case == "hardlink":
+        other.hardlink_to(path)
+    elif case == "permissions":
+        path.chmod(0o644)
+
+
 if __name__=="__main__":
     unittest.main()

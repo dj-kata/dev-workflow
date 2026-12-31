@@ -15,19 +15,37 @@
 本人管理のクリーンな管理元cloneで、実際の導入記録と上表を個別照合する。
 異なる版なら上表の値を流用せず、本人の導入記録と配布物を再照合する。
 NEWはレビュー対象HEADではなく、本人が確認したマージ後の完全commitと承認済みtree。
+この一括事前検査は表の3版専用。#53・#55初回の版記録なしは個別のP12/P10手順でのみ扱う。
 確認前に可変refを代入しない。以下はbashで実行し、1つでも失敗したら停止。
 
 ~~~bash
 (
 set -eu
-for unit in p12 p13-plan p17; do
-    file="$HOME/.local/lib/dev-workflow-$unit/REVIEWED_SHA"
-    test -f "$file" && test ! -L "$file" || exit 1
-    old=$(cat "$file")
-    [[ $old =~ ^[0-9a-f]{40}$ ]]
-    printf '%s %s ' "$unit" "$old"
-    git rev-parse --verify "$old^{tree}"
-done
+# 値は実物から自動採用せず、表と本人の独立した導入記録を照合してから使う。
+/usr/bin/python3 -I -B - <<'PY'
+import os, stat, subprocess
+from pathlib import Path
+versions = {
+    "p12": "40b41a5e52f2c84ab9b6427dbfebc3c997ca0269",
+    "p13-plan": "c6b4467e8f5e1089c8152f54a157b1c4faf1d078",
+    "p17": "3a1d7ded0de43efc0276a0382d9fcddd359ad1c0",
+}
+for unit, old in versions.items():
+    root = Path.home() / ".local/lib" / ("dev-workflow-" + unit)
+    file = root / "REVIEWED_SHA"
+    try:
+        folder = root.lstat()
+        m = file.lstat()
+        if (not stat.S_ISDIR(folder.st_mode) or folder.st_uid != os.getuid()
+                or not stat.S_ISREG(m.st_mode) or m.st_nlink != 1
+                or m.st_uid != os.getuid() or stat.S_IMODE(m.st_mode) != 0o600
+                or file.read_bytes() != (old + "\n").encode("ascii")):
+            raise SystemExit("REVIEWED_SHA_INVALID: " + unit)
+    except OSError:
+        raise SystemExit("REVIEWED_SHA_UNAVAILABLE: " + unit) from None
+    tree = subprocess.check_output(["git", "rev-parse", "--verify", old+"^{tree}"])
+    print(unit, old, tree.decode("ascii").strip())
+PY
 read -rp '本人確認済みのマージ後commit: ' new
 read -rp '本人確認済みのtree: ' tree
 [[ $new =~ ^[0-9a-f]{40}$ && $tree =~ ^[0-9a-f]{40}$ ]]

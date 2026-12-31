@@ -53,7 +53,7 @@ class BudgetTests(unittest.TestCase):
                 a = self.owner(n)
                 budget = self.decreasing(a)
                 a.approve()
-                gets = 78 + 4 * (n // 100) + (n + 1) // 100
+                gets = 90 + 4 * (n // 100) + (n + 1) // 100
                 self.assertEqual(len(a.fake.extra), gets)
                 self.assertEqual(budget.remaining, 5000 - gets - ctl.GRANT_COST - 1)
                 self.assertEqual([w[0] for w in a.fake.write_log], ["grant", "post"])
@@ -85,12 +85,12 @@ class BudgetTests(unittest.TestCase):
 
     def test_decreasing_boundary(self):
         # 初回14 GET、reserve時の対象照会直前まで11 GET、対象2、
-        # metadata最大100 + idle5、予約後1116。
-        self.assertEqual(ctl.approval_reserve("reserve", 1, 1, 1), 1116)
+        # metadata最大100 + idle5、予約後1326。
+        self.assertEqual(ctl.approval_reserve("reserve", 1, 1, 1), 1326)
         for delta in (-1, 0, 1):
             with self.subTest(delta=delta):
                 a = self.owner()
-                self.decreasing(a, 14 + 11 + 2 + 105 + 1116 + delta)
+                self.decreasing(a, 14 + 11 + 2 + 105 + 1326 + delta)
                 if delta < 0:
                     with self.assertRaisesRegex(ctl.Stop, "B1_BUDGET_HOLD"):
                         a.approve()
@@ -111,7 +111,7 @@ class BudgetTests(unittest.TestCase):
                         else:
                             a.fake.comments.append(t.request(300, repository=t.CORE))
                         # 旧件数ならgrant最終GET＋対象照合まで可能。
-                        a.fake.budget.ready.side_effect = lambda need: need <= 802
+                        a.fake.budget.ready.side_effect = lambda need: need <= 1012
                 a.gateway.idle = idle
                 with self.assertRaisesRegex(ctl.Stop, "B1_BUDGET_HOLD"):
                     a.approve()
@@ -123,7 +123,7 @@ class BudgetTests(unittest.TestCase):
         self.decreasing(a)
         a.fake.post_hook = lambda: a.fake.comments.append(dict(id=600, body="other"))
         a.approve()
-        self.assertEqual(len(a.fake.extra), 79)
+        self.assertEqual(len(a.fake.extra), 91)
 
     def test_http_failure_or_changed_reset(self):
         for status in (200, 403, 429):

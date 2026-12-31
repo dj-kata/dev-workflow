@@ -277,6 +277,7 @@ class Snapshot:
 # Shared owner core allowance: worker L/W claim threshold (160 + 100),
 # plus headroom for probes, concurrent use and unobserved gh overhead.
 OWNER_MARGIN = 360
+FINAL_CHECK_GETS = len(ACTIVE_STATUSES) + MAX_PAGES + 1  # idle, Secret一覧、main
 GRANT_COST = 5  # gh secret set: key, write, repository lookup and slack
 
 
@@ -289,8 +290,8 @@ def approval_reserve(phase, count, targets, controls):
     if phase == "post":
         return post
     # Each following scan: owner/repo/main, 2 Variable lists, intake twice,
-    # all comment pages, control queries, targets, and R21 final main.
-    scan = 3 + 2 * MAX_PAGES + 2 + pages + 3 * controls + 2 * targets + 1
+    # all comment pages, control queries, targets, and R24 final checks.
+    scan = 3 + 2 * MAX_PAGES + 2 + pages + 3 * controls + 2 * targets + FINAL_CHECK_GETS
     idle = len(ACTIVE_STATUSES)
     grant = GRANT_COST + 2 * MAX_PAGES + idle + scan + post
     if phase == "grant":
@@ -554,8 +555,8 @@ class Gateway:
         if phase is not None:
             reserve = approval_reserve(phase, len(comments), len(checks), len(repos))
             # The first recheck is followed by metadata + idle before
-            # reservation; the two write gates each refresh main last.
-            tail = reserve + (MAX_PAGES + len(ACTIVE_STATUSES) if phase == "reserve" else 1)
+            # reservation; each write gate repeats idle/metadata before main.
+            tail = reserve + (MAX_PAGES + len(ACTIVE_STATUSES) if phase == "reserve" else FINAL_CHECK_GETS)
         candidates = []
         for i, e in enumerate(checks):
             repo = e.request.repository
@@ -600,15 +601,34 @@ class Gateway:
         return [v["created_at"], v["updated_at"]]
 
     def idle(self):
+        self._check_idle(self.gh.get)
+
+    def _check_idle(self, read):
         # This is only a conservative public observation, not an atomic lock
         # against a newly scheduled run or proof of any receipt.
         for status in ACTIVE_STATUSES:
-            value = self.gh.get(f"{ROOT}/actions/workflows/{WORKFLOW}/runs?status={status}&per_page=1")
+            value = read(f"{ROOT}/actions/workflows/{WORKFLOW}/runs?status={status}&per_page=1")
             require(type(value) is dict and type(value.get("total_count")) is int
                     and value["total_count"] >= 0 and type(value.get("workflow_runs")) is list,
                     "RUN_STATUS_UNVERIFIED")
             require(value["total_count"] == 0 and value["workflow_runs"] == [],
                     "WORKFLOW_ACTIVE_RECHECK")
+
+    def final_write_check(self, expected_meta, main, reserve):
+        # 長い再走査後、各GETの直前にも残予算を検査。mainを最後に読む。
+        remaining = FINAL_CHECK_GETS
+
+        def read(path):
+            nonlocal remaining
+            require(remaining > 0 and self.gh.budget.ready(reserve + remaining),
+                    "B1_BUDGET_HOLD")
+            remaining -= 1
+            return self.gh.get(path)
+
+        self._check_idle(read)
+        require(self.secret_metadata(read=read) == expected_meta, "SECRET_METADATA_CHANGED")
+        remaining = 1  # 一覧は終端まで読取済み。残る遠隔照合はmainのみ。
+        require(b1.latest(read) == main, "B1_CONTROL_RECHECK")
 
     def set_grant(self, grant):
         try:
@@ -1174,7 +1194,7 @@ class Controller:
 
     def _preflight_write(self, repo, expected_meta):
         # 旧経路の順序は維持。B1はidle中の変更もmetadata照合に含め、
-        # その後に候補・制御・mainを再走査する。
+        # その後に候補・制御を再走査し、最終確認を独立に行う。
         if repo in b1.NEW:
             self.g.idle()
         require(self.g.secret_metadata() == expected_meta, "SECRET_METADATA_CHANGED")
@@ -1196,8 +1216,8 @@ class Controller:
         if target in b1.NEW and phase in ("grant", "post"):
             # 候補走査中のmain移動も検出。以降送信まではローカル照合のみ。
             # 最終GETと書込みの原子性はなく、workerでも独立に再検証する。
-            require(self.g.gh.budget.ready(snapshot.reserve + 1), "B1_BUDGET_HOLD")
-            require(b1.latest(self.g.gh.get) == previous.context.main, "B1_CONTROL_RECHECK")
+            expected = state["baseline"] if phase == "grant" else state["pending"]["after_meta"]
+            self.g.final_write_check(expected, previous.context.main, snapshot.reserve)
             record = b1.floor(self.store, target)
             require(record is not None and record["proof"] == dict(previous.controls)[target]
                     and record["expiry"] is not None
